@@ -604,6 +604,25 @@ class TestStopSidecarEnrichment:
 
 
 class TestMain:
+    def test_outbox_worker_uses_module_launcher_with_rewritten_argv(self, monkeypatch):
+        """The detached fallback must not resolve the dispatcher name as a path."""
+        from tracing.kiro.hooks import handlers
+
+        monkeypatch.setattr(handlers.sys, "argv", ["arize-hook-kiro"])
+        monkeypatch.setattr(handlers.os, "name", "nt")
+        monkeypatch.setattr(handlers.subprocess, "DETACHED_PROCESS", 8, raising=False)
+        monkeypatch.setenv("ARIZE_KIRO_OUTBOX_WORKER", "false")
+
+        with mock.patch.object(handlers.subprocess, "Popen") as popen:
+            assert handlers._spawn_outbox_process()
+
+        args, kwargs = popen.call_args
+        assert args[0] == [sys.executable, "-m", "tracing.kiro.hooks.handlers"]
+        assert kwargs["env"]["ARIZE_KIRO_OUTBOX_WORKER"] == "true"
+        assert kwargs["creationflags"] == 8
+        assert kwargs["close_fds"] is False
+        assert kwargs["start_new_session"] is False
+
     def test_unknown_event_no_crash_no_span(self, captured_spans):
         """Unknown hook_event_name returns 0, no spans emitted."""
         payload = {

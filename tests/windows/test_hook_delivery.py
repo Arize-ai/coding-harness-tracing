@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Iterator
+from unittest import mock
 
 Received = list[tuple[str, dict, dict[str, str]]]
 
@@ -293,3 +294,38 @@ class TestClaudeHookDelivery(unittest.TestCase):
         self.assertEqual(by_session[session_id]["output.value"], "Windows dispatcher response")
         self.assertEqual(by_session[thread_id]["input.value"], 'Windows "codex" prompt')
         self.assertEqual(by_session[thread_id]["output.value"], "Windows codex response")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows-only integration test")
+class TestKiroOutboxWorker(unittest.TestCase):
+    """Verify the detached Kiro worker launches from the installed package."""
+
+    def test_registered_kiro_worker_launches_module_after_argv_rewrite(self) -> None:
+        if not os.environ.get("WINDOWS_HOOK_TEST_HOME"):
+            self.skipTest("set WINDOWS_HOOK_TEST_HOME to opt into the Windows worker test")
+
+        from tracing.kiro.hooks import handlers
+
+        real_popen = subprocess.Popen
+        launches: list[tuple[tuple, dict, subprocess.Popen]] = []
+
+        def capture_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            launches.append((args, kwargs, process))
+            return process
+
+        # core.cli rewrites argv[0] to this bare legacy command before it calls
+        # a hook handler. The worker must not treat that value as a file path.
+        with (
+            mock.patch.dict(os.environ, {"ARIZE_TRACE_ENABLED": "true"}),
+            mock.patch.object(sys, "argv", ["arize-hook-kiro"]),
+            mock.patch.object(handlers.subprocess, "Popen", side_effect=capture_popen),
+        ):
+            self.assertTrue(handlers._spawn_outbox_process())
+
+        self.assertEqual(len(launches), 1)
+        args, kwargs, process = launches[0]
+        self.assertEqual(args[0], [sys.executable, "-m", "tracing.kiro.hooks.handlers"])
+        self.assertEqual(kwargs["env"]["ARIZE_KIRO_OUTBOX_WORKER"], "true")
+        self.assertTrue(kwargs["creationflags"] & subprocess.DETACHED_PROCESS)
+        self.assertEqual(process.wait(timeout=20), 0)

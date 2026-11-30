@@ -17,7 +17,6 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 from core.common import (
@@ -349,15 +348,11 @@ def _schedule_outbox_worker() -> bool:
 
 
 def _spawn_outbox_process() -> bool:
-    hook_executable = Path(sys.argv[0]).resolve()
-    if not hook_executable.is_file():
-        log(f"outbox: cannot find hook executable: {hook_executable}")
-        return False
     child_env = os.environ.copy()
     child_env[_OUTBOX_WORKER_ENV] = "true"
     try:
         subprocess.Popen(
-            [str(hook_executable)],
+            [sys.executable, "-m", "tracing.kiro.hooks.handlers"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             env=child_env,
