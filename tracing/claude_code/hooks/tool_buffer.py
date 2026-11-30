@@ -79,6 +79,20 @@ class ToolBuffer:
     """A process-safe tool observation buffer backed by one state key."""
 
     STATE_KEY = "claude.tool_observation_buffer"
+    MAX_BUFFER_ENTRIES = 200
+
+    @classmethod
+    def _prune_buffer(cls, items: Dict[str, ToolObservation]) -> None:
+        """Bound buffer size by evicting oldest unexported observations."""
+        if len(items) <= cls.MAX_BUFFER_ENTRIES:
+            return
+        excess = len(items) - cls.MAX_BUFFER_ENTRIES
+        oldest_keys = sorted(
+            items.keys(),
+            key=lambda k: items[k].started_at_ms if items[k].started_at_ms is not None else 0,
+        )[:excess]
+        for k in oldest_keys:
+            items.pop(k, None)
 
     def __init__(self, state: StateManager) -> None:
         self._state = state
@@ -103,6 +117,7 @@ class ToolBuffer:
             if hook_event_metadata is not None:
                 observation.hook_event_metadata = _json_safe(hook_event_metadata)
             items[tool_use_id] = observation
+            self._prune_buffer(items)
             return observation, True
 
         return self._mutate(update)
@@ -131,6 +146,7 @@ class ToolBuffer:
             if hook_event_metadata is not None:
                 observation.hook_event_metadata = _json_safe(hook_event_metadata)
             items[tool_use_id] = observation
+            self._prune_buffer(items)
             return observation, True
 
         return self._mutate(update)

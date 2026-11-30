@@ -201,3 +201,16 @@ def test_malformed_stored_json_fails_soft_to_empty_buffer(state):
 def test_invalid_result_status_is_rejected(buffer):
     with pytest.raises(ValueError, match="status"):
         buffer.record_result("tool-1", status="pending", ended_at_ms=2)
+
+
+def test_buffer_prunes_oldest_entries_when_capacity_exceeded(buffer, monkeypatch):
+    monkeypatch.setattr(ToolBuffer, "MAX_BUFFER_ENTRIES", 5)
+
+    for i in range(10):
+        buffer.record_start(f"tool-{i}", started_at_ms=100 + i)
+
+    observations = buffer.all()
+    assert len(observations) == 5
+    # Oldest (tool-0..tool-4) should have been pruned; tool-5..tool-9 should remain
+    assert [obs.tool_use_id for obs in observations] == [f"tool-{i}" for i in range(5, 10)]
+
