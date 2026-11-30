@@ -6,17 +6,22 @@ Span model:
                      prompt + start_ms (no span emitted yet — deferred root)
 - preToolUse:        push tool-state with span_id + start_ms (no span yet)
 - postToolUse:       pop matching tool-state, build TOOL span, emit
-- stop:              read pending turn state, build LLM span using
-                     assistant_response, emit
+- stop:              emit the LLM span from the payload (V2) or defer V3
+                     until Kiro has flushed its session record
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 from core.common import (
+    FileLock,
     StateManager,
     build_span,
     env,
@@ -27,6 +32,7 @@ from core.common import (
     redact_content,
     send_span,
 )
+from tracing.kiro.hooks import outbox
 from tracing.kiro.hooks.adapter import (
     SCOPE_NAME,
     SERVICE_NAME,
@@ -34,6 +40,8 @@ from tracing.kiro.hooks.adapter import (
     ensure_session_initialized,
     extract_sidecar_attrs,
     gc_stale_state_files,
+    is_v3_session,
+    latest_v3_turn_id,
     load_session_sidecar,
     resolve_session,
 )
@@ -42,9 +50,16 @@ from tracing.kiro.hooks.adapter import (
 # Event handlers
 # ---------------------------------------------------------------------------
 
+_OUTBOX_WORKER_ENV = "ARIZE_KIRO_OUTBOX_WORKER"
+
 
 def _handle_agent_spawn(input_json: dict, state: StateManager) -> None:
     ensure_session_initialized(state, input_json)
+
+
+def _handle_session_end(input_json: dict, state: StateManager) -> None:
+    del input_json, state  # SessionEnd is a queue-drain opportunity, not a span event.
+    log("sessionEnd: checking pending V3 turn spans")
 
 
 def _handle_user_prompt_submit(input_json: dict, state: StateManager) -> None:
@@ -145,66 +160,228 @@ def _handle_post_tool_use(input_json: dict, state: StateManager) -> None:
 
 def _handle_stop(input_json: dict, state: StateManager) -> None:
     ensure_session_initialized(state, input_json)
-
-    trace_id = state.get("pending_turn_trace_id") or generate_trace_id()
-    span_id = state.get("pending_turn_span_id") or generate_span_id()
-    start_ms_str = state.get("pending_turn_start_ms")
-    start_ms = int(start_ms_str) if start_ms_str else get_timestamp_ms()
-    end_ms = get_timestamp_ms()
-    raw_prompt = state.get("pending_turn_prompt") or ""
-    raw_response = input_json.get("assistant_response", "") or ""
-
-    redacted_input = redact_content(env.log_prompts, raw_prompt)
-    redacted_output = redact_content(env.log_prompts, raw_response)
-    output_messages = [
-        {
-            "message.role": "assistant",
-            "message.content": redacted_output,
-        }
-    ]
-
     session_id = state.get("session_id") or ""
-    project_name = state.get("project_name") or ""
-    user_id = state.get("user_id") or ""
-    trace_count = state.get("trace_count") or "?"
+    if is_v3_session(session_id):
+        turn_id = input_json.get("turnId") or input_json.get("turn_id") or latest_v3_turn_id(session_id)
+        if not state.get("pending_turn_span_id") and turn_id and state.get("last_queued_v3_turn_id") == turn_id:
+            log(f"stop: ignoring duplicate V3 Stop for turn {turn_id}")
+            return
+        job = {
+            "version": 1,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "trace_id": state.get("pending_turn_trace_id") or generate_trace_id(),
+            "span_id": state.get("pending_turn_span_id") or generate_span_id(),
+            "start_ms": state.get("pending_turn_start_ms") or str(get_timestamp_ms()),
+            "end_ms": str(get_timestamp_ms()),
+            "prompt": redact_content(env.log_prompts, state.get("pending_turn_prompt") or ""),
+            "prompt_redacted": True,
+            "assistant_response": (
+                redact_content(env.log_prompts, input_json.get("assistant_response", "") or "")
+                if input_json.get("assistant_response")
+                else ""
+            ),
+            "assistant_response_redacted": bool(input_json.get("assistant_response")),
+            "log_prompts": env.log_prompts,
+            "project_name": state.get("project_name") or "",
+            "user_id": state.get("user_id") or "",
+            "trace_count": state.get("trace_count") or "?",
+            "created_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0,
+        }
+        try:
+            outbox.enqueue(job)
+        except Exception as exc:  # noqa: BLE001 — never block Kiro on local queue errors
+            log(f"stop: could not persist V3 span to outbox: {exc!r}; attempting inline emit")
+            sidecar = load_session_sidecar(session_id, turn_id=turn_id)
+            _emit_stop_job(job, sidecar)
+        else:
+            if turn_id:
+                state.set("last_queued_v3_turn_id", str(turn_id))
+            _clear_pending_turn(state)
+            _schedule_outbox_worker()
+            log(f"stop: queued V3 turn span {job['span_id']} in {outbox.outbox_dir()}")
+        return
+
+    job = {
+        "session_id": session_id,
+        "trace_id": state.get("pending_turn_trace_id") or generate_trace_id(),
+        "span_id": state.get("pending_turn_span_id") or generate_span_id(),
+        "start_ms": state.get("pending_turn_start_ms") or str(get_timestamp_ms()),
+        "end_ms": str(get_timestamp_ms()),
+        "prompt": state.get("pending_turn_prompt") or "",
+        "assistant_response": input_json.get("assistant_response", "") or "",
+        "project_name": state.get("project_name") or "",
+        "user_id": state.get("user_id") or "",
+        "trace_count": state.get("trace_count") or "?",
+    }
+    _emit_stop_job(job, load_session_sidecar(session_id))
+    _clear_pending_turn(state)
+
+
+def _emit_stop_job(job: dict, session_data: dict | None) -> bool:
+    """Build and send a turn span from a V2 hook or a persisted V3 job."""
+    stored_response = job.get("assistant_response") or ""
+    raw_response = stored_response or (
+        session_data.get("_kiro_assistant_response", "") if isinstance(session_data, dict) else ""
+    )
+    log_prompts = job.get("log_prompts", env.log_prompts)
+    redacted_input = (
+        job.get("prompt", "") or ""
+        if job.get("prompt_redacted")
+        else redact_content(log_prompts, job.get("prompt", "") or "")
+    )
+    redacted_output = (
+        stored_response
+        if stored_response and job.get("assistant_response_redacted")
+        else redact_content(log_prompts, raw_response or "")
+    )
+    output_messages = [{"message.role": "assistant", "message.content": redacted_output}]
 
     attrs: dict[str, Any] = {
-        "session.id": session_id,
+        "session.id": job.get("session_id", ""),
         "openinference.span.kind": "LLM",
-        "trace.number": trace_count,
+        "trace.number": job.get("trace_count", "?"),
         "input.value": redacted_input,
         "output.value": redacted_output,
         "llm.output_messages": json.dumps(output_messages),
     }
-    if project_name:
-        attrs["project.name"] = project_name
-    if user_id:
-        attrs["user.id"] = user_id
-
-    # Enrich with sidecar data — always use -1 (most recent turn).
-    # trace_count can drift from the sidecar turn count, so a fixed index
-    # would pick the wrong turn or go out of bounds.
-    sidecar = load_session_sidecar(session_id)
-    attrs.update(extract_sidecar_attrs(sidecar, turn_index=-1))
+    if job.get("project_name"):
+        attrs["project.name"] = job["project_name"]
+    if job.get("user_id"):
+        attrs["user.id"] = job["user_id"]
+    attrs.update(extract_sidecar_attrs(session_data, turn_index=-1))
 
     span = build_span(
-        f"Turn {trace_count}",
+        f"Turn {job.get('trace_count', '?')}",
         "LLM",
-        span_id,
-        trace_id,
-        "",  # root
-        start_ms,
-        end_ms,
+        job["span_id"],
+        job["trace_id"],
+        "",
+        int(job.get("start_ms") or get_timestamp_ms()),
+        int(job.get("end_ms") or get_timestamp_ms()),
         attrs,
         SERVICE_NAME,
         SCOPE_NAME,
     )
-    send_span(span)
-    log(f"stop: emitted LLM span {span_id}")
+    sent = send_span(span)
+    if sent:
+        log(f"stop: emitted LLM span {job['span_id']}")
+    return sent
 
-    # Clear pending turn keys
+
+def _clear_pending_turn(state: StateManager) -> None:
     for key in ("pending_turn_trace_id", "pending_turn_span_id", "pending_turn_start_ms", "pending_turn_prompt"):
         state.set(key, "")
+
+
+def _drain_outbox() -> None:
+    """Send due V3 turn jobs, retaining failed jobs for a later hook retry."""
+    now = time.time()
+    for path in outbox.pending_paths():
+        try:
+            with FileLock(path.with_suffix(".lock"), timeout=0.05, break_on_timeout=False):
+                if not path.exists():
+                    continue
+                try:
+                    job = outbox.read(path)
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    invalid_path = path.with_suffix(".invalid")
+                    path.replace(invalid_path)
+                    log(f"outbox: quarantined invalid job {path.name}: {exc!r}")
+                    continue
+                if not isinstance(job, dict) or float(job.get("next_attempt_at", 0)) > now:
+                    continue
+                session_data = load_session_sidecar(job.get("session_id", ""), turn_id=job.get("turn_id"))
+                if _emit_stop_job(job, session_data):
+                    path.unlink(missing_ok=True)
+                    log(f"outbox: delivered turn span {job.get('span_id', '')}")
+                else:
+                    attempts = int(job.get("attempts", 0)) + 1
+                    job["attempts"] = attempts
+                    job["next_attempt_at"] = time.time() + min(300, 2 ** min(attempts, 8))
+                    outbox.write_locked(path, job)
+                    log(f"outbox: retained turn span {job.get('span_id', '')} for retry {attempts}")
+        except TimeoutError:
+            continue  # Another worker currently owns this job.
+        except Exception as exc:  # noqa: BLE001 — one bad job must not block others
+            log(f"outbox: failed to process {path.name}: {exc!r}")
+
+
+def _schedule_outbox_worker() -> bool:
+    """Drain pending jobs in a detached process, matching sibling harnesses."""
+    if not outbox.has_due_jobs():
+        return False
+    if os.environ.get("ARIZE_DISABLE_FORK", "").lower() == "true":
+        _drain_outbox()
+        return True
+
+    if os.name != "nt" and hasattr(os, "fork"):
+        try:
+            pid = os.fork()
+        except OSError:
+            return _spawn_outbox_process()
+        if pid > 0:
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            return True
+        try:
+            if os.fork() > 0:
+                os._exit(0)
+        except OSError:
+            _detach_worker_stdio()
+            try:
+                _drain_outbox()
+            finally:
+                os._exit(0)
+        _detach_worker_stdio()
+        try:
+            _drain_outbox()
+        except Exception as exc:  # noqa: BLE001 — detached worker must not crash the host
+            log(f"outbox: detached worker failed: {exc!r}")
+        finally:
+            os._exit(0)
+
+    return _spawn_outbox_process()
+
+
+def _spawn_outbox_process() -> bool:
+    hook_executable = Path(sys.argv[0]).resolve()
+    if not hook_executable.is_file():
+        log(f"outbox: cannot find hook executable: {hook_executable}")
+        return False
+    child_env = os.environ.copy()
+    child_env[_OUTBOX_WORKER_ENV] = "true"
+    try:
+        subprocess.Popen(
+            [str(hook_executable)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            env=child_env,
+            close_fds=os.name != "nt",
+            start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) if os.name == "nt" else 0,
+        )
+        return True
+    except OSError as exc:
+        log(f"outbox: could not start worker: {exc!r}")
+        return False
+
+
+def _detach_worker_stdio() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            try:
+                os.dup2(devnull, fd)
+            except OSError:
+                pass
+        os.close(devnull)
+    except OSError:
+        pass
 
 
 _DISPATCH = {
@@ -213,6 +390,17 @@ _DISPATCH = {
     "preToolUse": _handle_pre_tool_use,
     "postToolUse": _handle_post_tool_use,
     "stop": _handle_stop,
+    "sessionEnd": _handle_session_end,
+}
+
+_EVENT_ALIASES = {
+    "SessionStart": "agentSpawn",
+    "AgentSpawn": "agentSpawn",
+    "UserPromptSubmit": "userPromptSubmit",
+    "PreToolUse": "preToolUse",
+    "PostToolUse": "postToolUse",
+    "Stop": "stop",
+    "SessionEnd": "sessionEnd",
 }
 
 
@@ -226,6 +414,9 @@ def main() -> int:
     try:
         if not check_requirements():
             return 0
+        if os.environ.get(_OUTBOX_WORKER_ENV) == "true":
+            _drain_outbox()
+            return 0
         try:
             input_json = json.load(sys.stdin)
         except (json.JSONDecodeError, ValueError) as exc:
@@ -236,15 +427,18 @@ def main() -> int:
             return 0
 
         event = input_json.get("hook_event_name") or ""
-        handler = _DISPATCH.get(event)
+        canonical_event = _EVENT_ALIASES.get(event, event)
+        handler = _DISPATCH.get(canonical_event)
         if handler is None:
             log(f"Unknown hook_event_name: {event!r}")
             return 0
 
         state = resolve_session(input_json)
+        if canonical_event != "stop":
+            _schedule_outbox_worker()
         handler(input_json, state)
 
-        if event == "agentSpawn":
+        if canonical_event == "agentSpawn":
             try:
                 gc_stale_state_files()
             except OSError as exc:

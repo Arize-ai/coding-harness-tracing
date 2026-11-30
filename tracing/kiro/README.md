@@ -85,9 +85,10 @@ install.bat uninstall kiro
 | Arize AX endpoint | `otlp.arize.com:443` |
 | Default agent name | `arize-traced` |
 | Hook config file | `~/.kiro/agents/<agent>.json` |
-| Hook events registered | `agentSpawn`, `userPromptSubmit`, `preToolUse`, `postToolUse`, `stop` |
-| Session sidecar dir | `~/.kiro/sessions/cli/` |
+| Hook events registered | CLI 2.x: `agentSpawn`, `userPromptSubmit`, `preToolUse`, `postToolUse`, `stop`; CLI 3.x: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd` |
+| Session data | CLI 2.x: `~/.kiro/sessions/cli/`; CLI 3.x: `~/.kiro/sessions/<workspace-hash>/<session-id>/` |
 | State directory | `~/.arize/harness/state/kiro/` |
+| Pending V3 spans | `~/.arize/harness/state/kiro/outbox/` |
 | Log file | `~/.arize/harness/logs/kiro.log` |
 
 ## Usage
@@ -101,7 +102,7 @@ kiro-cli chat --agent arize-traced
 
 ## Verifying tracing
 
-Run a Kiro session with the traced agent (see [Usage](#usage) above). The installed hooks fire on `agentSpawn`, `userPromptSubmit`, `preToolUse`/`postToolUse`, and `stop`.
+Run a Kiro session with the traced agent (see [Usage](#usage) above). The installed hooks fire on the lifecycle events supported by your CLI version. CLI 3.x uses PascalCase trigger names, including `SessionStart` in place of `agentSpawn`; `SessionEnd` retries any pending turn spans.
 
 - Errors land in `~/.arize/harness/logs/kiro.log` always; set `export ARIZE_VERBOSE=true` before launching Kiro to also see routine hook activity.
 - Confirm spans appear in your configured project in Arize AX or Phoenix.
@@ -120,7 +121,7 @@ See the [main README's Environment variables section](../../README.md#environmen
 | `input.value` | User prompt |
 | `output.value` | Assistant response |
 | `llm.output_messages` | Structured assistant response |
-| `llm.model_name` | Model ID from the session sidecar (e.g. `auto`) |
+| `llm.model_name` | Model ID from Kiro session data (e.g. `auto`) |
 | `llm.token_count.prompt` | Prompt token count (when reported, omitted when 0) |
 | `llm.token_count.completion` | Completion token count (when reported, omitted when 0) |
 | `llm.token_count.total` | Total token count (when reported, omitted when 0) |
@@ -130,7 +131,7 @@ See the [main README's Environment variables section](../../README.md#environmen
 | `kiro.agent_name` | Name of the Kiro agent |
 | `kiro.context_usage_percentage` | Context window usage percentage |
 
-LLM spans are enriched from the session sidecar at `~/.kiro/sessions/cli/<session_id>.json`. Enrichment is fail-soft — if the sidecar is unavailable, the span is emitted with basic attributes only.
+LLM spans are enriched from Kiro's local session data. CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x reads `session.json` and `messages.jsonl` from the matching workspace session directory. Since V3 may write usage after the Stop hook returns, tracing atomically saves the span job under `~/.arize/harness/state/kiro/outbox/` before returning. A detached worker waits up to five seconds for the session record, sends the span, and removes the job only after a successful send. Later hooks, including V3 `SessionEnd`, retry pending jobs with backoff.
 
 ### TOOL span
 
@@ -147,7 +148,8 @@ TOOL spans are parented to the LLM turn they belong to.
 
 - **Token counts are 0.** `input_token_count` and `output_token_count` are reported as 0 in current Kiro CLI versions. Kiro meters in credits instead — see `kiro.cost.credits`. Token count attributes are omitted when 0.
 - **FIFO tool matching.** Kiro does not expose a tool-call ID, so pre/post tool events are matched using a FIFO stack. This assumes serial tool execution within a session.
-- **Sidecar read is fail-soft.** The session sidecar may not exist or may lag behind hook events due to a flush race. When this happens, the LLM span is emitted without enrichment attributes (model name, cost, duration).
+- **Session data read is fail-soft.** V3 session files are an internal storage format that may change between Kiro releases. If the local session record is unavailable or changes shape, the LLM span is still emitted. Cost and duration may be absent when usage is delayed past the worker's five-second window.
+- **Outbox delivery is at-least-once.** Failed sends remain in the outbox and are retried on later hooks. A process crash after AX accepts a span but before its job is removed can resend the same span ID.
 
 ## Uninstall
 

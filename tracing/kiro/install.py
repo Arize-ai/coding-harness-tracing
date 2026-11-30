@@ -21,6 +21,7 @@ from core.setup import (
     hook_command_for,
     info,
     install_skills,
+    is_our_hook_command,
     merge_harness_entry,
     non_interactive,
     prompt_backend,
@@ -41,6 +42,7 @@ from tracing.kiro.constants import (
     HARNESS_NAME,
     HOOK_BIN_NAME,
     HOOK_EVENTS,
+    HOOK_EVENTS_V3,
     KIRO_AGENTS_DIR,
 )
 
@@ -145,10 +147,32 @@ def _save_agent(path: Path, data: dict) -> None:
 
 
 def _register_kiro_hooks(agent_path: Path, name: str) -> None:
-    """Add an entry for each HOOK_EVENT pointing at our hook binary."""
+    """Add tracing hooks, preserving the Kiro 2.x or 3.x hooks format."""
     data = _load_agent(agent_path, name)
     hook_cmd = hook_command_for(HARNESS_NAME, HOOK_BIN_NAME, shell="cmd")
     hooks = data.setdefault("hooks", {})
+    if isinstance(hooks, list):
+        # Kiro CLI 3.x upgrades the legacy event map to an array of Hook
+        # definitions. Keep unrelated hooks and replace our own idempotently.
+        data["hooks"] = [hook for hook in hooks if not _is_our_v3_hook(hook)]
+        hooks = data["hooks"]
+        for legacy_event, trigger in HOOK_EVENTS_V3.items():
+            hooks.append(
+                {
+                    "name": f"arize-tracing-{legacy_event}",
+                    "trigger": trigger,
+                    "action": {"type": "command", "command": hook_cmd},
+                }
+            )
+        if dry_run():
+            info(f"would write Kiro agent config to {agent_path}")
+            return
+        _save_agent(agent_path, data)
+        _validate_agent(agent_path)
+        return
+    if not isinstance(hooks, dict):
+        hooks = {}
+        data["hooks"] = hooks
     # Clear our old entries from events we no longer register.
     for event in list(hooks):
         if event not in HOOK_EVENTS and isinstance(hooks[event], list):
@@ -166,7 +190,11 @@ def _register_kiro_hooks(agent_path: Path, name: str) -> None:
         return
     _save_agent(agent_path, data)
 
-    # Best-effort validation; non-fatal if Kiro CLI isn't on PATH.
+    _validate_agent(agent_path)
+
+
+def _validate_agent(agent_path: Path) -> None:
+    """Best-effort validation; non-fatal if Kiro CLI isn't on PATH."""
     kiro_bin = shutil.which(HARNESS_BIN) or _macos_app_kiro_path()
     if kiro_bin:
         result = subprocess.run(
@@ -177,6 +205,14 @@ def _register_kiro_hooks(agent_path: Path, name: str) -> None:
         )
         if result.returncode != 0:
             info(f"Warning: kiro-cli reported validation issue:\n{result.stderr}")
+
+
+def _is_our_v3_hook(hook: object) -> bool:
+    if not isinstance(hook, dict):
+        return False
+    action = hook.get("action")
+    command = action.get("command") if isinstance(action, dict) else None
+    return is_our_hook_command(command, HARNESS_NAME)
 
 
 def _unregister_all_kiro_hooks() -> None:
@@ -194,6 +230,22 @@ def _unregister_all_kiro_hooks() -> None:
             continue
 
         hooks = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks, list):
+            filtered = [hook for hook in hooks if not _is_our_v3_hook(hook)]
+            if filtered == hooks:
+                continue
+            modified = True
+            hooks[:] = filtered
+            we_created = data.get("description") == skeleton_desc and not hooks
+            if we_created and not dry_run():
+                agent_file.unlink(missing_ok=True)
+                info(f"Removed agent file {agent_file} (created by Arize tracing install)")
+            elif not dry_run():
+                _save_agent(agent_file, data)
+                info(f"Cleaned tracing hooks from {agent_file}")
+            else:
+                info(f"would clean tracing hooks from {agent_file}")
+            continue
         if not isinstance(hooks, dict):
             continue
 

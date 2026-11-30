@@ -5,7 +5,7 @@ description: Set up and configure Arize tracing for Kiro CLI sessions. Use when 
 
 # Setup Kiro Tracing
 
-Configure OpenInference tracing for **Kiro CLI** sessions to Arize AX (cloud) or Phoenix (self-hosted). Spans are sent directly to the backend from hooks — no background process or backend-specific dependencies are needed in the user's environment. Each traced session emits LLM turns, tool calls, cost in credits, model information, and turn duration.
+Configure OpenInference tracing for **Kiro CLI** sessions to Arize AX (cloud) or Phoenix (self-hosted). CLI 3.x turn spans are queued on disk and sent by a detached worker after Kiro flushes session data. Each traced session emits LLM turns, tool calls, cost in credits, model information, and turn duration.
 
 ## How to Use This Skill
 
@@ -145,6 +145,8 @@ If the user has a custom OTLP endpoint, set it in `harnesses.kiro.endpoint`.
 
 Kiro registers hooks per agent. Each agent is a JSON file under `~/.kiro/agents/<name>.json`. The installer either creates the file fresh (default agent: `arize-traced`) or merges hooks into an existing agent the user picks.
 
+Kiro CLI 2.x uses the object form shown below. CLI 3.x uses an array of hook definitions with PascalCase `trigger` values (for example, `SessionStart` and `PreToolUse`). The installer preserves the format already present in the agent file, including files auto-upgraded by Kiro CLI 3.x. The runtime accepts both the 2.x and 3.x event names.
+
 A freshly-created `arize-traced` agent looks like:
 
 ```json
@@ -213,7 +215,7 @@ Tell the user:
 - Backend config saved to `~/.arize/harness/config.json`
 - Tracing hooks registered in `~/.kiro/agents/<agent>.json`
 - Run a session with `kiro-cli chat` (if you set it as default) or `kiro-cli chat --agent <agent>`
-- Spans are sent directly to the backend from hooks — no background process needed
+- CLI 3.x Stop hooks persist turn spans to `~/.arize/harness/state/kiro/outbox/`; detached workers retry failed deliveries on later hooks
 - Traces will appear in their Phoenix UI or Arize AX dashboard under the project name
 - Mention `ARIZE_DRY_RUN=true` to test without sending data (set as env var before launching Kiro)
 - Mention `ARIZE_VERBOSE=true` for debug output
@@ -221,7 +223,7 @@ Tell the user:
 
 ## Hook Events
 
-Kiro fires 5 hook events. The first three accumulate state; only `postToolUse` and `stop` emit spans.
+Kiro CLI 2.x fires 5 hook events. CLI 3.x uses PascalCase names and adds `SessionEnd` to retry pending outbox jobs. The first three core events accumulate state; only `postToolUse` and `stop` emit spans.
 
 | Event | Emits span? | Span name | Kind | Description |
 |-------|-------------|-----------|------|-------------|
@@ -229,7 +231,8 @@ Kiro fires 5 hook events. The first three accumulate state; only `postToolUse` a
 | `userPromptSubmit` | No | — | — | Starts a turn: generates `trace_id` and `span_id`, saves raw prompt |
 | `preToolUse` | No | — | — | Pushes tool input + start time to a FIFO stack (Kiro doesn't expose a tool-call id) |
 | `postToolUse` | Yes | `Tool: {name}` | TOOL | Pops matching tool slot, builds TOOL span with serialized input/output |
-| `stop` | Yes | LLM turn span | LLM | Builds the parent LLM span for the turn, enriched from the session sidecar at `~/.kiro/sessions/cli/<session_id>.json` (model, cost, duration, context usage) |
+| `stop` | Yes | LLM turn span | LLM | Persists the turn span job to the outbox. A detached worker builds and sends it after Kiro flushes session data. |
+| `sessionEnd` (V3 only) | No | — | — | Triggers a retry of due outbox jobs at session shutdown. |
 
 ### Span attributes (LLM span)
 
@@ -239,7 +242,7 @@ Kiro fires 5 hook events. The first three accumulate state; only `postToolUse` a
 | `openinference.span.kind` | `LLM` |
 | `input.value` | User prompt |
 | `output.value` | Assistant response |
-| `llm.model_name` | Model ID from the session sidecar (e.g. `auto`) |
+| `llm.model_name` | Model ID from Kiro session data (e.g. `auto`) |
 | `llm.token_count.prompt` / `.completion` / `.total` | Token counts when reported (omitted when 0) |
 | `kiro.cost.credits` | Cost in credits from metering data |
 | `kiro.metering_usage` | Full metering usage JSON |
@@ -262,7 +265,8 @@ TOOL spans are parented to the LLM turn they belong to via the FIFO tool-state s
 
 - **Token counts are typically 0.** Kiro currently meters in credits, not tokens. Token count attributes are omitted when the value is 0. See `kiro.cost.credits` for usage tracking instead.
 - **FIFO tool matching.** Kiro does not expose a tool-call ID, so pre/post tool events are matched using a FIFO stack. This assumes serial tool execution within a session — concurrent tool calls would mismatch.
-- **Sidecar read is fail-soft.** The session sidecar at `~/.kiro/sessions/cli/<session_id>.json` may not exist or may lag behind hook events due to a flush race. When this happens, the LLM span is emitted with basic attributes only (no model name, cost, or duration).
+- **Session data reads are fail-soft.** CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x uses a per-session directory under `~/.kiro/sessions/`. A detached V3 worker waits up to five seconds for usage; if it is delayed longer, the response and model can still be captured without cost or duration.
+- **Outbox delivery is at-least-once.** Failed sends remain under `~/.arize/harness/state/kiro/outbox/` and are retried on later hooks, including V3 `SessionEnd`. If the machine stops first, the job remains for the next Kiro hook run. A crash after AX accepts a span but before its job is removed can resend the same span ID.
 
 ## Troubleshoot
 
@@ -271,11 +275,11 @@ Common issues and fixes:
 | Problem | Fix |
 |---------|-----|
 | Traces not appearing | Verify config exists: `cat ~/.arize/harness/config.json`. Check hook log: `tail -20 ~/.arize/harness/logs/kiro.log` |
-| Hooks not firing | Verify the agent JSON has all five hooks under `hooks` and that each `command` runs `arize-harness hook kiro` from an `arize-harness` that still exists (`arize-harness status` says so). Run `kiro-cli agent validate --path ~/.kiro/agents/<agent>.json` if `kiro-cli` is on PATH |
+| Hooks not firing | Verify the agent JSON has the expected hooks under `hooks` and that each `command` runs `arize-harness hook kiro` from an `arize-harness` that still exists (`arize-harness status` says so). Run `kiro-cli agent validate --path ~/.kiro/agents/<agent>.json` if `kiro-cli` is on PATH |
 | Wrong agent in use | Either pass `--agent <name>` to `kiro-cli chat`, or set the agent as default: `kiro-cli agent set-default <name>` |
 | Config missing | Run `./install.sh kiro` or create `~/.arize/harness/config.json` manually with a `harnesses.kiro` section |
 | Phoenix unreachable | Verify Phoenix is running: `curl -sf <endpoint>/v1/traces` |
-| LLM spans missing model name / cost | The session sidecar at `~/.kiro/sessions/cli/<session_id>.json` was unavailable when `stop` fired. Confirm the sidecar exists for the session — enrichment is fail-soft so the span is emitted without those attributes |
+| LLM spans missing model name / cost | Kiro's local session record was unavailable or its V3 usage record was not flushed within five seconds. Enrichment is fail-soft, so the span is still emitted |
 | Tool spans mismatched or orphaned | Concurrent tool execution can break the FIFO match. The handler emits an "orphan" TOOL span when the stack is empty — search the hook log for `no pending tool slot` |
 | Want to test without sending | Set `ARIZE_DRY_RUN=true` env var before launching Kiro |
 | Want verbose logging | Set `ARIZE_VERBOSE=true` env var before launching Kiro |

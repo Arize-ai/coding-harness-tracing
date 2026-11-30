@@ -1,14 +1,14 @@
-"""Kiro CLI adapter — single-mode session resolution, init, GC, sidecar mining.
+"""Kiro CLI adapter — session resolution, init, GC, and session-data mining.
 
 Kiro CLI provides KIRO_SESSION_ID as an env var on every hook invocation
 (also echoed in the stdin payload as session_id). State files are keyed by
 this UUID; no PID fallback needed because session_id is stable across all
 hooks of one CLI run.
 
-This module also exposes helpers for reading the per-session sidecar
-(`~/.kiro/sessions/cli/<session_id>.json`) used to enrich LLM spans with
-model name, token counts, and metering usage. All sidecar helpers are
-fail-soft — they return `None` on any error.
+This module also exposes helpers for reading per-session data used to enrich
+LLM spans. CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x
+uses a workspace-hash/session-id directory containing `session.json` and
+`messages.jsonl`. All session reads are fail-soft.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any
 
 from core.common import StateManager, env, get_timestamp_ms, log, redirect_stderr_to_log_file
 from core.constants import HARNESSES, STATE_BASE_DIR
-from tracing.kiro.constants import HARNESS_NAME, KIRO_SESSIONS_DIR
+from tracing.kiro.constants import HARNESS_NAME, KIRO_SESSIONS_DIR, KIRO_V3_SESSIONS_DIR
 
 # --- Module-level constants derived from HARNESSES ---
 _HARNESS = HARNESSES["kiro"]
@@ -30,6 +30,7 @@ SCOPE_NAME = _HARNESS["scope_name"]  # "arize-kiro-plugin"
 STATE_DIR: Path = STATE_BASE_DIR / _HARNESS["state_subdir"]  # ~/.arize/harness/state/kiro
 _SIDECAR_RETRY_SECS = 1.0
 _SIDECAR_POLL_INTERVAL = 0.1
+_V3_USAGE_RETRY_SECS = 5.0
 
 # Route hook stderr to a per-harness log file unless ARIZE_LOG_FILE is set.
 os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))
@@ -112,45 +113,207 @@ def gc_stale_state_files() -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_session_sidecar(session_id: str) -> dict | None:
-    """Load `~/.kiro/sessions/cli/<session_id>.json`.
+def load_session_sidecar(session_id: str, turn_id: str | None = None) -> dict | None:
+    """Load session enrichment data from Kiro CLI 2.x or 3.x storage.
 
-    Retries for up to _SIDECAR_RETRY_SECS to handle the race where Kiro
-    flushes the sidecar after the stop hook fires. Stops early once metering
-    data is present. Returns None on any unrecoverable error.
+    CLI 2.x writes a JSON sidecar. CLI 3.x writes `session.json` and
+    `messages.jsonl` below a workspace-hash/session-id directory. V3 may
+    append usage after Stop fires, so retain the response/model immediately
+    and poll briefly for usage. All paths are best-effort and fail-soft.
     """
     if not session_id:
         return None
-    path = KIRO_SESSIONS_DIR / f"{session_id}.json"
+
+    v3_dir = _find_v3_session_dir(session_id)
+    if v3_dir is not None:
+        return _load_v3_session_with_retry(v3_dir, session_id, turn_id)
+
+    v2_path = KIRO_SESSIONS_DIR / f"{session_id}.json"
     deadline = time.monotonic() + _SIDECAR_RETRY_SECS
     last_exc: Exception | None = None
     while True:
         try:
-            data = json.loads(path.read_text())
-            if not isinstance(data, dict):
-                log(f"sidecar for {session_id} is not a JSON object")
-                return None
-            # Stop retrying once metering data has been flushed
-            turns = data.get("session_state", {}).get("conversation_metadata", {}).get("user_turn_metadatas", [])
-            if turns and turns[-1].get("metering_usage"):
-                return data
+            data = json.loads(v2_path.read_text())
+            if isinstance(data, dict):
+                # Stop retrying once metering data has been flushed.
+                turns = data.get("session_state", {}).get("conversation_metadata", {}).get("user_turn_metadatas", [])
+                if turns and isinstance(turns[-1], dict) and turns[-1].get("metering_usage"):
+                    return data
+                v2_data = data
+            else:
+                v2_data = None
         except (OSError, json.JSONDecodeError) as exc:
             last_exc = exc
+            v2_data = None
 
         if time.monotonic() >= deadline:
             break
         time.sleep(_SIDECAR_POLL_INTERVAL)
 
+    # Legacy v2 sidecars remain supported, including sessions that have no
+    # metering data yet.
+    if v2_data is not None:
+        return v2_data
+
     if last_exc:
-        log(f"sidecar load failed for {session_id}: {last_exc!r}")
-    else:
-        log(f"sidecar for {session_id}: metering_usage not present after {_SIDECAR_RETRY_SECS}s")
-    # Return whatever we last successfully parsed (may lack metering), or None
-    try:
-        data = json.loads(path.read_text())
-        return data if isinstance(data, dict) else None
-    except Exception:
+        log(f"session data load failed for {session_id}: {last_exc!r}")
+    return None
+
+
+def _load_v3_session_with_retry(session_dir: Path, session_id: str, turn_id: str | None = None) -> dict | None:
+    deadline = time.monotonic() + _V3_USAGE_RETRY_SECS
+    v3_data: dict | None = None
+    last_exc: Exception | None = None
+    while True:
+        try:
+            v3_data = _load_v3_session(session_dir, session_id, turn_id)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            last_exc = exc
+        if v3_data and v3_data.get("_kiro_assistant_response") and _has_v3_usage(v3_data):
+            return v3_data
+        # Kiro may still be flushing the answer or usage summary after Stop.
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(_SIDECAR_POLL_INTERVAL)
+    if v3_data is None and last_exc:
+        log(f"V3 session data load failed for {session_id}: {last_exc!r}")
+    return v3_data
+
+
+def _find_v3_session_dir(session_id: str) -> Path | None:
+    """Find a V3 session directory without assuming its workspace hash."""
+    if Path(session_id).name != session_id or session_id in ("", ".", ".."):
         return None
+    try:
+        for workspace_dir in KIRO_V3_SESSIONS_DIR.iterdir():
+            if not workspace_dir.is_dir():
+                continue
+            session_dir = workspace_dir / session_id
+            if session_dir.is_dir():
+                return session_dir
+    except OSError:
+        pass
+    return None
+
+
+def is_v3_session(session_id: str) -> bool:
+    """Whether this session has the local V3 session directory layout."""
+    return _find_v3_session_dir(session_id) is not None
+
+
+def latest_v3_turn_id(session_id: str) -> str:
+    """Snapshot the current turn ID before a deferred Stop worker is spawned."""
+    session_dir = _find_v3_session_dir(session_id)
+    if session_dir is None:
+        return ""
+    try:
+        session = _load_v3_session(session_dir, session_id)
+        turn_id = session.get("_kiro_turn_id")
+        return turn_id if isinstance(turn_id, str) else ""
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ""
+
+
+def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = None) -> dict:
+    """Normalize Kiro CLI V3 files into the v2 enrichment shape."""
+    session = json.loads((session_dir / "session.json").read_text())
+    if not isinstance(session, dict) or session.get("id") != session_id:
+        raise ValueError("V3 session metadata does not match requested session")
+
+    records: list[tuple[dict, dict]] = []
+    messages_path = session_dir / "messages.jsonl"
+    for line in messages_path.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # Kiro may be appending the final line concurrently.
+        payload = row.get("payload") if isinstance(row, dict) else None
+        if isinstance(payload, dict):
+            records.append((row, payload))
+
+    assistant_turns = [
+        (row, payload)
+        for row, payload in records
+        if payload.get("type") == "assistant" and payload.get("operationType") == "Say"
+    ]
+    latest_turn_id = turn_id or (assistant_turns[-1][1].get("turnId") if assistant_turns else None)
+    selected_assistant = next(
+        (payload for _, payload in reversed(assistant_turns) if payload.get("turnId") == latest_turn_id),
+        None,
+    )
+    response = _v3_content_text(selected_assistant.get("content")) if selected_assistant else ""
+
+    # Keep Kiro's selected model ID; use the Reasoning model ID if absent.
+    model_id = session.get("modelId") or ""
+    for _, payload in reversed(records):
+        if payload.get("type") == "assistant" and payload.get("turnId") == latest_turn_id:
+            model_id = model_id or payload.get("reasoningModelId") or ""
+            if model_id:
+                break
+
+    summaries = [
+        payload
+        for _, payload in records
+        if payload.get("type") == "usage_summary" and payload.get("turnId") == latest_turn_id
+    ]
+    turn: dict[str, Any] = {"metering_usage": []}
+    elapsed_ms = None
+    if summaries:
+        summary = summaries[-1]
+        elapsed_ms = summary.get("elapsedTime")
+        prompt_summaries = summary.get("promptTurnSummaries")
+        if isinstance(prompt_summaries, list):
+            for item in prompt_summaries:
+                if isinstance(item, dict) and isinstance(item.get("usage"), (int, float)):
+                    turn["metering_usage"].append(
+                        {"value": item["usage"], "unit": item.get("unit"), "unit_plural": item.get("unitPlural")}
+                    )
+    if isinstance(elapsed_ms, (int, float)) and elapsed_ms >= 0:
+        whole_ms = int(elapsed_ms)
+        turn["turn_duration"] = {"secs": whole_ms // 1000, "nanos": (whole_ms % 1000) * 1_000_000}
+
+    normalized = {
+        "session_state": {
+            "agent_name": _v3_agent_name(session),
+            "rts_model_state": {"model_info": {"model_id": model_id}} if model_id else {},
+            "conversation_metadata": {"user_turn_metadatas": [turn]},
+        },
+        "_kiro_v3": True,
+        "_kiro_assistant_response": response,
+        "_kiro_turn_id": latest_turn_id,
+    }
+    return normalized
+
+
+def _v3_agent_name(session: dict) -> str:
+    meta = session.get("_meta")
+    kiro_meta = meta.get("kiro") if isinstance(meta, dict) else None
+    agent_name = kiro_meta.get("agentMode") if isinstance(kiro_meta, dict) else None
+    return agent_name if isinstance(agent_name, str) else ""
+
+
+def _has_v3_usage(session: dict) -> bool:
+    try:
+        turns = session["session_state"]["conversation_metadata"]["user_turn_metadatas"]
+        return bool(turns and turns[-1].get("metering_usage"))
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def _v3_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        pieces = []
+        for item in content:
+            if isinstance(item, str):
+                pieces.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    pieces.append(text)
+        return "".join(pieces)
+    return ""
 
 
 def extract_sidecar_attrs(sidecar: dict | None, turn_index: int = -1) -> dict[str, Any]:
