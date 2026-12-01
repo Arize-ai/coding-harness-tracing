@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -692,6 +693,85 @@ class TestMain:
         state_dir = tmp_path / "state" / "kiro"
         state_files = list(state_dir.glob("state_*.json"))
         assert len(state_files) == 0
+
+
+class TestOutboxDataGrace:
+    def _job(self, created_at: float, span_id: str) -> dict:
+        return {
+            "version": 1,
+            "session_id": SESSION_1,
+            "turn_id": "turn-1",
+            "after_turn_id": "",
+            "trace_id": "1" * 32,
+            "span_id": span_id,
+            "start_ms": "1000",
+            "end_ms": "2000",
+            "prompt": "prompt",
+            "prompt_redacted": True,
+            "assistant_response": "",
+            "assistant_response_redacted": False,
+            "log_prompts": True,
+            "project_name": "kiro-test",
+            "user_id": "",
+            "trace_count": "1",
+            "created_at": created_at,
+            "attempts": 0,
+            "next_attempt_at": 0,
+        }
+
+    def test_waits_for_complete_session_data_within_grace(self, monkeypatch):
+        from tracing.kiro.hooks import handlers
+
+        created_at = time.time()
+        handlers.outbox.enqueue(self._job(created_at, "a" * 16))
+        session_data = {
+            "_kiro_v3": True,
+            "_kiro_turn_id": "turn-1",
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": True,
+            "_kiro_turn_end_found": True,
+        }
+        retry_timeouts = []
+        monkeypatch.setattr(
+            handlers,
+            "load_session_sidecar",
+            lambda _session_id, **kwargs: retry_timeouts.append(kwargs["retry_secs"]) or session_data,
+        )
+        monkeypatch.setattr(handlers, "_emit_stop_job", lambda *_args: True)
+
+        handlers._drain_outbox()
+
+        assert len(retry_timeouts) == 1
+        assert 0 < retry_timeouts[0] <= handlers._V3_FLUSH_GRACE_SECS
+        assert handlers.outbox.pending_paths() == []
+
+    def test_emits_partial_data_after_grace_expires(self, monkeypatch):
+        from tracing.kiro.hooks import handlers
+
+        created_at = time.time() - handlers._V3_FLUSH_GRACE_SECS - 1
+        handlers.outbox.enqueue(self._job(created_at, "b" * 16))
+        incomplete = {
+            "_kiro_v3": True,
+            "_kiro_turn_id": "turn-1",
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": False,
+            "_kiro_turn_end_found": False,
+        }
+        retry_timeouts = []
+        emitted = []
+        monkeypatch.setattr(
+            handlers,
+            "load_session_sidecar",
+            lambda _session_id, **kwargs: retry_timeouts.append(kwargs["retry_secs"]) or incomplete,
+        )
+        monkeypatch.setattr(handlers, "_emit_stop_job", lambda job, data: emitted.append((job, data)) or True)
+
+        handlers._drain_outbox()
+
+        assert retry_timeouts == [0.0]
+        assert len(emitted) == 1
+        assert emitted[0][1] is incomplete
+        assert handlers.outbox.pending_paths() == []
 
 
 # ---------------------------------------------------------------------------

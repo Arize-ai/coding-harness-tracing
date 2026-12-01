@@ -265,7 +265,7 @@ TOOL spans are parented to the LLM turn they belong to via the FIFO tool-state s
 
 - **Token counts are typically 0.** Kiro currently meters in credits, not tokens. Token count attributes are omitted when the value is 0. See `kiro.cost.credits` for usage tracking instead.
 - **FIFO tool matching.** Kiro does not expose a tool-call ID, so pre/post tool events are matched using a FIFO stack. This assumes serial tool execution within a session — concurrent tool calls would mismatch.
-- **Session data reads are fail-soft.** CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x uses a per-session directory under `~/.kiro/sessions/`. A detached V3 worker waits up to five seconds for usage; if it is delayed longer, the response and model can still be captured without cost or duration.
+- **Session data reads are fail-soft.** CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x uses a per-session directory under `~/.kiro/sessions/`. A detached V3 worker waits up to ten seconds for the matching assistant, usage summary, and turn-end records. If they remain incomplete, it emits a partial span with the data available then.
 - **Outbox delivery is at-least-once.** Failed sends remain under `~/.arize/harness/state/kiro/outbox/` and are retried on later hooks, including V3 `SessionEnd`. If the machine stops first, the job remains for the next Kiro hook run. A crash after AX accepts a span but before its job is removed can resend the same span ID.
 
 ## Troubleshoot
@@ -279,7 +279,7 @@ Common issues and fixes:
 | Wrong agent in use | Either pass `--agent <name>` to `kiro-cli chat`, or set the agent as default: `kiro-cli agent set-default <name>` |
 | Config missing | Run `./install.sh kiro` or create `~/.arize/harness/config.json` manually with a `harnesses.kiro` section |
 | Phoenix unreachable | Verify Phoenix is running: `curl -sf <endpoint>/v1/traces` |
-| LLM spans missing model name / cost | Kiro's local session record was unavailable or its V3 usage record was not flushed within five seconds. Enrichment is fail-soft, so the span is still emitted |
+| LLM spans missing model name / cost | Kiro's local session record was unavailable or its V3 usage record was not flushed within the ten-second grace period. Enrichment is fail-soft, so a partial span is still emitted |
 | Tool spans mismatched or orphaned | Concurrent tool execution can break the FIFO match. The handler emits an "orphan" TOOL span when the stack is empty — search the hook log for `no pending tool slot` |
 | Want to test without sending | Set `ARIZE_DRY_RUN=true` env var before launching Kiro |
 | Want verbose logging | Set `ARIZE_VERBOSE=true` env var before launching Kiro |

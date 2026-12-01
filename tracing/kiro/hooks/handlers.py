@@ -40,6 +40,7 @@ from tracing.kiro.hooks.adapter import (
     extract_sidecar_attrs,
     gc_stale_state_files,
     is_v3_session,
+    is_v3_session_data_complete,
     load_session_sidecar,
     resolve_session,
 )
@@ -49,6 +50,7 @@ from tracing.kiro.hooks.adapter import (
 # ---------------------------------------------------------------------------
 
 _OUTBOX_WORKER_ENV = "ARIZE_KIRO_OUTBOX_WORKER"
+_V3_FLUSH_GRACE_SECS = 10.0
 
 
 def _handle_agent_spawn(input_json: dict, state: StateManager) -> None:
@@ -311,11 +313,22 @@ def _drain_outbox() -> None:
                     continue
                 if not isinstance(job, dict) or float(job.get("next_attempt_at", 0)) > now:
                     continue
+                try:
+                    created_at = float(job.get("created_at", now))
+                except (TypeError, ValueError):
+                    created_at = now
+                grace_deadline = created_at + _V3_FLUSH_GRACE_SECS
+                remaining_grace = max(0.0, grace_deadline - time.time())
                 session_data = load_session_sidecar(
                     job.get("session_id", ""),
                     turn_id=job.get("turn_id") or None,
                     after_turn_id=job.get("after_turn_id") or None,
+                    retry_secs=remaining_grace,
                 )
+                if not is_v3_session_data_complete(session_data):
+                    log(
+                        f"outbox: V3 turn data incomplete after grace period; sending partial span {job.get('span_id', '')}"
+                    )
                 resolved_turn_id = session_data.get("_kiro_turn_id") if isinstance(session_data, dict) else None
                 if isinstance(resolved_turn_id, str) and resolved_turn_id:
                     if job.get("turn_id") != resolved_turn_id:

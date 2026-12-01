@@ -394,6 +394,7 @@ class TestLoadV3SessionTurnSelection:
                             "promptTurnSummaries": [{"usage": 1.0, "unit": "credits", "unitPlural": "credits"}],
                         }
                     },
+                    {"payload": {"type": "turn_end", "turnId": turn_id}},
                 ]
             )
         (session_dir / "messages.jsonl").write_text("\n".join(json.dumps(row) for row in records))
@@ -406,6 +407,7 @@ class TestLoadV3SessionTurnSelection:
 
         assert result["_kiro_turn_id"] == "turn-1"
         assert result["_kiro_assistant_response"] == "response for turn-1"
+        assert adapter.is_v3_session_data_complete(result)
 
     def test_selects_first_turn_after_last_queued_turn(self, tmp_path, monkeypatch):
         session_id = self._write_session(tmp_path, monkeypatch, ["turn-1", "turn-2", "turn-3"])
@@ -414,6 +416,52 @@ class TestLoadV3SessionTurnSelection:
 
         assert result["_kiro_turn_id"] == "turn-2"
         assert result["_kiro_assistant_response"] == "response for turn-2"
+
+    def test_retries_until_turn_end_record_arrives(self, monkeypatch, tmp_path):
+        reads = []
+        incomplete = {
+            "_kiro_v3": True,
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": True,
+            "_kiro_turn_end_found": False,
+        }
+        complete = {**incomplete, "_kiro_turn_end_found": True}
+
+        def read_session(*_args, **_kwargs):
+            reads.append(None)
+            return incomplete if len(reads) == 1 else complete
+
+        sleeps = []
+        monkeypatch.setattr(adapter, "_load_v3_session", read_session)
+        monkeypatch.setattr(adapter.time, "sleep", lambda interval: sleeps.append(interval))
+
+        result = adapter._load_v3_session_with_retry(
+            session_dir=tmp_path,
+            session_id="session",
+            retry_secs=1.0,
+        )
+
+        assert result is complete
+        assert len(reads) == 2
+        assert len(sleeps) == 1
+
+    def test_returns_incomplete_data_when_grace_timeout_expires(self, monkeypatch, tmp_path):
+        incomplete = {
+            "_kiro_v3": True,
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": False,
+            "_kiro_turn_end_found": False,
+        }
+        reads = []
+        ticks = iter([0.0, 0.6, 1.2])
+        monkeypatch.setattr(adapter, "_load_v3_session", lambda *_args, **_kwargs: reads.append(None) or incomplete)
+        monkeypatch.setattr(adapter.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(adapter.time, "sleep", lambda _interval: None)
+
+        result = adapter._load_v3_session_with_retry(session_dir=tmp_path, session_id="session", retry_secs=1.0)
+
+        assert result is incomplete
+        assert len(reads) == 2
 
     def test_unknown_boundary_does_not_guess_from_latest_turn(self, tmp_path, monkeypatch):
         session_id = self._write_session(tmp_path, monkeypatch, ["turn-1", "turn-2"])

@@ -117,6 +117,7 @@ def load_session_sidecar(
     session_id: str,
     turn_id: str | None = None,
     after_turn_id: str | None = None,
+    retry_secs: float | None = None,
 ) -> dict | None:
     """Load session enrichment data from Kiro CLI 2.x or 3.x storage.
 
@@ -127,6 +128,12 @@ def load_session_sidecar(
     """
     if not session_id:
         return None
+
+    # The V3 outbox passes an explicit timeout so its detached worker can
+    # wait until the job's grace deadline, including while the session folder
+    # itself is still being created.
+    if retry_secs is not None:
+        return _load_v3_session_with_retry(None, session_id, turn_id, after_turn_id, retry_secs)
 
     v3_dir = _find_v3_session_dir(session_id)
     if v3_dir is not None:
@@ -165,28 +172,43 @@ def load_session_sidecar(
 
 
 def _load_v3_session_with_retry(
-    session_dir: Path,
+    session_dir: Path | None,
     session_id: str,
     turn_id: str | None = None,
     after_turn_id: str | None = None,
+    retry_secs: float | None = None,
 ) -> dict | None:
-    deadline = time.monotonic() + _V3_USAGE_RETRY_SECS
+    timeout = _V3_USAGE_RETRY_SECS if retry_secs is None else max(0.0, retry_secs)
+    deadline = time.monotonic() + timeout
     v3_data: dict | None = None
     last_exc: Exception | None = None
     while True:
         try:
-            v3_data = _load_v3_session(session_dir, session_id, turn_id, after_turn_id)
+            current_dir = session_dir or _find_v3_session_dir(session_id)
+            if current_dir is not None:
+                v3_data = _load_v3_session(current_dir, session_id, turn_id, after_turn_id)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             last_exc = exc
-        if v3_data and v3_data.get("_kiro_assistant_response") and _has_v3_usage(v3_data):
+        if is_v3_session_data_complete(v3_data):
             return v3_data
-        # Kiro may still be flushing the answer or usage summary after Stop.
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(_SIDECAR_POLL_INTERVAL)
+        time.sleep(min(_SIDECAR_POLL_INTERVAL, remaining))
     if v3_data is None and last_exc:
         log(f"V3 session data load failed for {session_id}: {last_exc!r}")
     return v3_data
+
+
+def is_v3_session_data_complete(session_data: dict | None) -> bool:
+    """Whether the selected V3 turn has its assistant, usage, and end records."""
+    return bool(
+        isinstance(session_data, dict)
+        and session_data.get("_kiro_v3")
+        and session_data.get("_kiro_assistant_found")
+        and session_data.get("_kiro_usage_summary_found")
+        and session_data.get("_kiro_turn_end_found")
+    )
 
 
 def _find_v3_session_dir(session_id: str) -> Path | None:
@@ -278,6 +300,9 @@ def _load_v3_session(
         for _, payload in records
         if payload.get("type") == "usage_summary" and payload.get("turnId") == selected_turn_id
     ]
+    turn_end_found = any(
+        payload.get("type") == "turn_end" and payload.get("turnId") == selected_turn_id for _, payload in records
+    )
     turn: dict[str, Any] = {"metering_usage": []}
     elapsed_ms = None
     if summaries:
@@ -302,6 +327,9 @@ def _load_v3_session(
         },
         "_kiro_v3": True,
         "_kiro_assistant_response": response,
+        "_kiro_assistant_found": selected_assistant is not None,
+        "_kiro_usage_summary_found": bool(summaries),
+        "_kiro_turn_end_found": turn_end_found,
         "_kiro_turn_id": selected_turn_id,
     }
     return normalized
@@ -312,14 +340,6 @@ def _v3_agent_name(session: dict) -> str:
     kiro_meta = meta.get("kiro") if isinstance(meta, dict) else None
     agent_name = kiro_meta.get("agentMode") if isinstance(kiro_meta, dict) else None
     return agent_name if isinstance(agent_name, str) else ""
-
-
-def _has_v3_usage(session: dict) -> bool:
-    try:
-        turns = session["session_state"]["conversation_metadata"]["user_turn_metadatas"]
-        return bool(turns and turns[-1].get("metering_usage"))
-    except (KeyError, IndexError, TypeError, AttributeError):
-        return False
 
 
 def _v3_content_text(content: Any) -> str:

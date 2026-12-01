@@ -131,7 +131,7 @@ See the [main README's Environment variables section](../../README.md#environmen
 | `kiro.agent_name` | Name of the Kiro agent |
 | `kiro.context_usage_percentage` | Context window usage percentage |
 
-LLM spans are enriched from Kiro's local session data. CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x reads `session.json` and `messages.jsonl` from the matching workspace session directory. Since V3 may write usage after the Stop hook returns, tracing atomically saves the span job under `~/.arize/harness/state/kiro/outbox/` before returning. A detached worker waits up to five seconds for the session record, sends the span, and removes the job only after a successful send. Later hooks, including V3 `SessionEnd`, retry pending jobs with backoff.
+LLM spans are enriched from Kiro's local session data. CLI 2.x uses `~/.kiro/sessions/cli/<session_id>.json`; CLI 3.x reads `session.json` and `messages.jsonl` from the matching workspace session directory. Since V3 may write usage after the Stop hook returns, tracing atomically saves the span job under `~/.arize/harness/state/kiro/outbox/` before returning. A detached worker waits up to ten seconds for the matching assistant, usage summary, and turn-end records. If they remain incomplete, it sends the available data as a partial span. The job is removed only after a successful send; later hooks, including V3 `SessionEnd`, retry failed deliveries with backoff.
 
 ### TOOL span
 
@@ -148,7 +148,7 @@ TOOL spans are parented to the LLM turn they belong to.
 
 - **Token counts are 0.** `input_token_count` and `output_token_count` are reported as 0 in current Kiro CLI versions. Kiro meters in credits instead — see `kiro.cost.credits`. Token count attributes are omitted when 0.
 - **FIFO tool matching.** Kiro does not expose a tool-call ID, so pre/post tool events are matched using a FIFO stack. This assumes serial tool execution within a session.
-- **Session data read is fail-soft.** V3 session files are an internal storage format that may change between Kiro releases. If the local session record is unavailable or changes shape, the LLM span is still emitted. Cost and duration may be absent when usage is delayed past the worker's five-second window.
+- **Session data read is fail-soft.** V3 session files are an internal storage format that may change between Kiro releases. If the local session record is unavailable or remains incomplete after the ten-second grace period, the LLM span is still emitted with the data available at that point. Cost and duration may be absent.
 - **Outbox delivery is at-least-once.** Failed sends remain in the outbox and are retried on later hooks. A process crash after AX accepts a span but before its job is removed can resend the same span ID.
 
 ## Uninstall
