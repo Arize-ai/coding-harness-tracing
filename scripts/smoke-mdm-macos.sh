@@ -67,7 +67,8 @@ expect_exit() {
 }
 
 # broken_links KIND: a folder holding a $BROKEN_VERSION build of $WHEEL that fails to resolve
-# (unresolvable) or installs but fails to run (crashes), next to $WHEEL itself.
+# (unresolvable), installs but fails to run (crashes), or prints its version and then exits 3
+# (lies), next to $WHEEL itself.
 broken_links() {
     local kind="$1" tmp="$work/rebuild-$1" out="$work/links-$1" info
     mkdir -p "$tmp" "$out"
@@ -79,7 +80,10 @@ broken_links() {
         /^Version: / { print "Version: " v; if (kind == "unresolvable") print "Requires-Dist: arize-mdm-no-such-package"; next }
         { print }' "$info/METADATA" >"$info/METADATA.new"
     mv "$info/METADATA.new" "$info/METADATA"
-    [[ "$kind" == crashes ]] && echo 'raise SystemExit(3)' >"$tmp/core/cli.py"
+    case "$kind" in
+        crashes) echo 'raise SystemExit(3)' >"$tmp/core/cli.py" ;;
+        lies) printf 'import sys\nprint("arize-harness %s")\nsys.exit(3)\n' "$BROKEN_VERSION" >"$tmp/core/cli.py" ;;
+    esac
     (cd "$tmp" && zip -qrX "$out/coding_harness_tracing-$BROKEN_VERSION-py3-none-any.whl" .)
     cp "$WHEEL" "$out/"
     echo "$out"
@@ -97,6 +101,9 @@ snapshot() {
 step "a missing input exits 2 and installs nothing"
 expect_exit 2 "$VERSION" "$work/links" ARIZE_API_KEY=
 installed && die "a missing input left files behind"
+expect_exit 2 0.1.0-rc1 "$work/links"
+grep -q "PACKAGE_VERSION must be a normalized version" "$LOG" || die "a non-normalized version wasn't rejected"
+installed && die "a non-normalized version left files behind"
 
 step "a uv that doesn't match the pinned checksum exits 1 and installs nothing"
 case "$(uname -m)" in arm64) target=aarch64-apple-darwin ;; *) target=x86_64-apple-darwin ;; esac
@@ -124,6 +131,12 @@ grep -q "system install is current" "$LOG" || die "the re-run reinstalled"
 step "an upgrade that installs but doesn't run exits 1 and restores $VERSION"
 expect_exit 1 "$BROKEN_VERSION" "$(broken_links crashes)"
 grep -q "restored the previous $VERSION" "$LOG" || die "the previous version wasn't restored"
+reports "$VERSION" || die "after the failed upgrade, $BIN doesn't report $VERSION"
+
+step "an upgrade whose --version prints the version but exits non-zero exits 1 and restores $VERSION"
+before_log="$(wc -l <"$LOG")"
+expect_exit 1 "$BROKEN_VERSION" "$(broken_links lies)"
+tail -n +"$((before_log + 1))" "$LOG" | grep -q "restored the previous $VERSION" || die "the previous version wasn't restored"
 reports "$VERSION" || die "after the failed upgrade, $BIN doesn't report $VERSION"
 
 step "the API key is never printed"

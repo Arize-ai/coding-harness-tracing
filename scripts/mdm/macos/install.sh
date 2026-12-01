@@ -142,10 +142,12 @@ preflight() {
     done
     set +f
 
-    case "$PACKAGE_VERSION" in
-        [0-9]*) case "$PACKAGE_VERSION" in *[!0-9A-Za-z.+!-]*) false ;; esac ;;
-        *) false ;;
-    esac || fail 2 "PACKAGE_VERSION must be an exact version such as 0.1.0: $PACKAGE_VERSION"
+    # The normalized PEP 440 spelling uv installs and --version prints (no epoch), so the
+    # check after installing compares like with like.
+    local n='(0|[1-9][0-9]*)'
+    local normalized="^$n(\.$n)*((a|b|rc)$n)?(\.post$n)?(\.dev$n)?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$"
+    [[ "$PACKAGE_VERSION" =~ $normalized ]] \
+        || fail 2 "PACKAGE_VERSION must be a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
     REQ="$PACKAGE==$PACKAGE_VERSION"
 
     case "$(uname -m)" in
@@ -186,10 +188,13 @@ install_uv() {
     fi
 }
 
-# Prints the version the system arize-harness reports, or nothing if it isn't this install's or doesn't run.
+# Prints the version the system arize-harness reports, or nothing if it isn't this install's or
+# `--version` exits non-zero.
 installed_version() {
     case "$(readlink "$HARNESS_BIN" 2>/dev/null)" in "$TOOL_DIR"/*) ;; *) return 0 ;; esac
-    "$HARNESS_BIN" --version 2>/dev/null | sed -n '1s/^arize-harness //p'
+    local out
+    out="$("$HARNESS_BIN" --version 2>/dev/null)" || return 0
+    case "$out" in "arize-harness "*) echo "${out#arize-harness }" ;; esac
 }
 
 # Runs `uv tool install --python 3.12 ARGS...` with the system-wide settings.
