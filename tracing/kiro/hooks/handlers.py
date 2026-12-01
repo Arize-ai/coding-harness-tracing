@@ -61,12 +61,26 @@ def _handle_agent_spawn(input_json: dict, state: StateManager) -> None:
 
 def _capture_v3_turn_baseline(state: StateManager, *, force: bool) -> None:
     session_id = state.get("session_id") or ""
-    if is_v3_session(session_id) and (force or state.get("v3_session_start_trace_count") is None):
-        try:
-            state.set("v3_session_start_turn_id", latest_v3_turn_id(session_id) or "")
-            state.set("v3_session_start_trace_count", state.get("trace_count") or "0")
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            log(f"sessionStart: could not capture V3 turn baseline: {exc!r}")
+    if not is_v3_session(session_id):
+        return
+    try:
+        latest_turn_id = latest_v3_turn_id(session_id)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log(f"sessionStart: could not capture V3 turn baseline: {exc!r}")
+        return
+
+    baseline_trace_count = state.get("v3_session_start_trace_count")
+    baseline_turn_id = state.get("v3_session_start_turn_id") or ""
+    should_refresh = baseline_trace_count is None or (latest_turn_id and latest_turn_id != baseline_turn_id)
+    if force and latest_turn_id:
+        should_refresh = True
+    elif force and baseline_trace_count is None:
+        # The session folder can exist before Kiro writes messages.jsonl. Keep
+        # a zero-turn baseline until a later prompt can observe the last turn.
+        should_refresh = True
+    if should_refresh:
+        state.set("v3_session_start_turn_id", latest_turn_id or "")
+        state.set("v3_session_start_trace_count", state.get("trace_count") or "0")
 
 
 def _handle_session_end(input_json: dict, state: StateManager) -> None:

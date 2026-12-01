@@ -88,6 +88,23 @@ def test_resumed_session_does_not_reuse_old_turn(v3_session, sent):
     assert sent == ["answer one"]
 
 
+def test_refreshes_stale_start_baseline_before_next_prompt(v3_session, sent):
+    _hook("UserPromptSubmit", prompt="one")
+    _hook("Stop")
+
+    # SessionStart may run before Kiro has flushed the prior turn to disk.
+    _hook("SessionStart")
+    _write_turn(v3_session, "T1", "answer one")
+    handlers._drain_outbox()
+
+    _hook("UserPromptSubmit", prompt="two")
+    _hook("Stop")
+    _write_turn(v3_session, "T2", "answer two")
+    handlers._drain_outbox()
+
+    assert sent == ["answer one", "answer two"]
+
+
 def test_second_stop_before_first_worker_runs(v3_session, sent):
     for prompt in ("one", "two"):
         _hook("UserPromptSubmit", prompt=prompt)
