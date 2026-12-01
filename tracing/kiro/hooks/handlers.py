@@ -41,6 +41,7 @@ from tracing.kiro.hooks.adapter import (
     gc_stale_state_files,
     is_v3_session,
     is_v3_session_data_complete,
+    latest_v3_turn_id,
     load_session_sidecar,
     resolve_session,
 )
@@ -55,6 +56,17 @@ _V3_FLUSH_GRACE_SECS = 10.0
 
 def _handle_agent_spawn(input_json: dict, state: StateManager) -> None:
     ensure_session_initialized(state, input_json)
+    _capture_v3_turn_baseline(state, force=True)
+
+
+def _capture_v3_turn_baseline(state: StateManager, *, force: bool) -> None:
+    session_id = state.get("session_id") or ""
+    if is_v3_session(session_id) and (force or state.get("v3_session_start_trace_count") is None):
+        try:
+            state.set("v3_session_start_turn_id", latest_v3_turn_id(session_id) or "")
+            state.set("v3_session_start_trace_count", state.get("trace_count") or "0")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            log(f"sessionStart: could not capture V3 turn baseline: {exc!r}")
 
 
 def _handle_session_end(input_json: dict, state: StateManager) -> None:
@@ -64,6 +76,7 @@ def _handle_session_end(input_json: dict, state: StateManager) -> None:
 
 def _handle_user_prompt_submit(input_json: dict, state: StateManager) -> None:
     ensure_session_initialized(state, input_json)
+    _capture_v3_turn_baseline(state, force=False)
     state.increment("trace_count")
 
     trace_id = generate_trace_id()
@@ -97,7 +110,7 @@ def _handle_post_tool_use(input_json: dict, state: StateManager) -> None:
 
     pending_span_id = state.get(slot + "_span_id")
     if not pending_span_id:
-        log(f"postToolUse: no pending tool slot at tool_count={tool_count}; " f"emitting orphan span")
+        log(f"postToolUse: no pending tool slot at tool_count={tool_count}; emitting orphan span")
         pending_span_id = generate_span_id()
         start_ms = get_timestamp_ms()
         tool_name = input_json.get("tool_name", "") or ""
@@ -164,7 +177,23 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
     if is_v3_session(session_id):
         payload_turn_id = input_json.get("turnId") or input_json.get("turn_id")
         turn_id = payload_turn_id if isinstance(payload_turn_id, str) else ""
-        after_turn_id = "" if turn_id else state.get("last_queued_v3_turn_id") or ""
+        baseline_trace_count = state.get("v3_session_start_trace_count")
+        baseline_turn_id = state.get("v3_session_start_turn_id")
+        turn_offset = None
+        if not turn_id and baseline_trace_count is not None:
+            try:
+                turn_offset = max(0, int(state.get("trace_count") or "0") - int(baseline_trace_count) - 1)
+            except (TypeError, ValueError):
+                turn_offset = None
+        after_turn_id = (
+            ""
+            if turn_id
+            else (
+                (baseline_turn_id or "")
+                if baseline_trace_count is not None
+                else (state.get("last_queued_v3_turn_id") or "")
+            )
+        )
         if not state.get("pending_turn_span_id") and turn_id and state.get("last_queued_v3_turn_id") == turn_id:
             log(f"stop: ignoring duplicate V3 Stop for turn {turn_id}")
             return
@@ -173,6 +202,7 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
             "session_id": session_id,
             "turn_id": turn_id,
             "after_turn_id": after_turn_id,
+            "turn_offset": turn_offset,
             "trace_id": state.get("pending_turn_trace_id") or generate_trace_id(),
             "span_id": state.get("pending_turn_span_id") or generate_span_id(),
             "start_ms": state.get("pending_turn_start_ms") or str(get_timestamp_ms()),
@@ -197,7 +227,12 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
             outbox.enqueue(job)
         except Exception as exc:  # noqa: BLE001 — never block Kiro on local queue errors
             log(f"stop: could not persist V3 span to outbox: {exc!r}; attempting inline emit")
-            sidecar = load_session_sidecar(session_id, turn_id=turn_id or None, after_turn_id=after_turn_id or None)
+            sidecar = load_session_sidecar(
+                session_id,
+                turn_id=turn_id or None,
+                after_turn_id=after_turn_id or None,
+                turn_offset=turn_offset,
+            )
             _emit_stop_job(job, sidecar)
         else:
             if turn_id:
@@ -324,6 +359,7 @@ def _drain_outbox() -> None:
                     turn_id=job.get("turn_id") or None,
                     after_turn_id=job.get("after_turn_id") or None,
                     retry_secs=remaining_grace,
+                    turn_offset=job.get("turn_offset"),
                 )
                 if not is_v3_session_data_complete(session_data):
                     log(

@@ -118,6 +118,7 @@ def load_session_sidecar(
     turn_id: str | None = None,
     after_turn_id: str | None = None,
     retry_secs: float | None = None,
+    turn_offset: int | None = None,
 ) -> dict | None:
     """Load session enrichment data from Kiro CLI 2.x or 3.x storage.
 
@@ -133,11 +134,11 @@ def load_session_sidecar(
     # wait until the job's grace deadline, including while the session folder
     # itself is still being created.
     if retry_secs is not None:
-        return _load_v3_session_with_retry(None, session_id, turn_id, after_turn_id, retry_secs)
+        return _load_v3_session_with_retry(None, session_id, turn_id, after_turn_id, retry_secs, turn_offset)
 
     v3_dir = _find_v3_session_dir(session_id)
     if v3_dir is not None:
-        return _load_v3_session_with_retry(v3_dir, session_id, turn_id, after_turn_id)
+        return _load_v3_session_with_retry(v3_dir, session_id, turn_id, after_turn_id, turn_offset=turn_offset)
 
     v2_path = KIRO_SESSIONS_DIR / f"{session_id}.json"
     deadline = time.monotonic() + _SIDECAR_RETRY_SECS
@@ -177,6 +178,7 @@ def _load_v3_session_with_retry(
     turn_id: str | None = None,
     after_turn_id: str | None = None,
     retry_secs: float | None = None,
+    turn_offset: int | None = None,
 ) -> dict | None:
     timeout = _V3_USAGE_RETRY_SECS if retry_secs is None else max(0.0, retry_secs)
     deadline = time.monotonic() + timeout
@@ -186,7 +188,7 @@ def _load_v3_session_with_retry(
         try:
             current_dir = session_dir or _find_v3_session_dir(session_id)
             if current_dir is not None:
-                v3_data = _load_v3_session(current_dir, session_id, turn_id, after_turn_id)
+                v3_data = _load_v3_session(current_dir, session_id, turn_id, after_turn_id, turn_offset)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             last_exc = exc
         if is_v3_session_data_complete(v3_data):
@@ -232,11 +234,24 @@ def is_v3_session(session_id: str) -> bool:
     return _find_v3_session_dir(session_id) is not None
 
 
+def latest_v3_turn_id(session_id: str) -> str | None:
+    """Return the newest assistant turn currently written for a V3 session."""
+    session_dir = _find_v3_session_dir(session_id)
+    if session_dir is None:
+        return None
+    session = json.loads((session_dir / "session.json").read_text())
+    if not isinstance(session, dict) or session.get("id") != session_id:
+        return None
+    turn_ids = _v3_assistant_turn_ids(session_dir)
+    return turn_ids[-1] if turn_ids else None
+
+
 def _load_v3_session(
     session_dir: Path,
     session_id: str,
     turn_id: str | None = None,
     after_turn_id: str | None = None,
+    turn_offset: int | None = None,
 ) -> dict:
     """Normalize Kiro CLI V3 files into the v2 enrichment shape."""
     session = json.loads((session_dir / "session.json").read_text())
@@ -276,9 +291,10 @@ def _load_v3_session(
             # silently attach a previous turn's response to this span.
             selected_turn_id = None
         else:
-            selected_turn_id = (
-                assistant_turn_ids[previous_index + 1] if previous_index + 1 < len(assistant_turn_ids) else None
-            )
+            next_index = previous_index + 1 + (turn_offset or 0)
+            selected_turn_id = assistant_turn_ids[next_index] if next_index < len(assistant_turn_ids) else None
+    elif turn_offset is not None:
+        selected_turn_id = assistant_turn_ids[turn_offset] if turn_offset < len(assistant_turn_ids) else None
     else:
         selected_turn_id = assistant_turn_ids[0] if assistant_turn_ids else None
     selected_assistant = next(
@@ -333,6 +349,30 @@ def _load_v3_session(
         "_kiro_turn_id": selected_turn_id,
     }
     return normalized
+
+
+def _v3_assistant_turn_ids(session_dir: Path) -> list[str]:
+    """Return assistant turn IDs in first-seen order from a V3 message log."""
+    turn_ids: list[str] = []
+    seen: set[str] = set()
+    for line in (session_dir / "messages.jsonl").read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = row.get("payload") if isinstance(row, dict) else None
+        turn_id = payload.get("turnId") if isinstance(payload, dict) else None
+        if (
+            isinstance(payload, dict)
+            and payload.get("type") == "assistant"
+            and payload.get("operationType") == "Say"
+            and isinstance(turn_id, str)
+            and turn_id
+            and turn_id not in seen
+        ):
+            seen.add(turn_id)
+            turn_ids.append(turn_id)
+    return turn_ids
 
 
 def _v3_agent_name(session: dict) -> str:
