@@ -113,7 +113,11 @@ def gc_stale_state_files() -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_session_sidecar(session_id: str, turn_id: str | None = None) -> dict | None:
+def load_session_sidecar(
+    session_id: str,
+    turn_id: str | None = None,
+    after_turn_id: str | None = None,
+) -> dict | None:
     """Load session enrichment data from Kiro CLI 2.x or 3.x storage.
 
     CLI 2.x writes a JSON sidecar. CLI 3.x writes `session.json` and
@@ -126,7 +130,7 @@ def load_session_sidecar(session_id: str, turn_id: str | None = None) -> dict | 
 
     v3_dir = _find_v3_session_dir(session_id)
     if v3_dir is not None:
-        return _load_v3_session_with_retry(v3_dir, session_id, turn_id)
+        return _load_v3_session_with_retry(v3_dir, session_id, turn_id, after_turn_id)
 
     v2_path = KIRO_SESSIONS_DIR / f"{session_id}.json"
     deadline = time.monotonic() + _SIDECAR_RETRY_SECS
@@ -160,13 +164,18 @@ def load_session_sidecar(session_id: str, turn_id: str | None = None) -> dict | 
     return None
 
 
-def _load_v3_session_with_retry(session_dir: Path, session_id: str, turn_id: str | None = None) -> dict | None:
+def _load_v3_session_with_retry(
+    session_dir: Path,
+    session_id: str,
+    turn_id: str | None = None,
+    after_turn_id: str | None = None,
+) -> dict | None:
     deadline = time.monotonic() + _V3_USAGE_RETRY_SECS
     v3_data: dict | None = None
     last_exc: Exception | None = None
     while True:
         try:
-            v3_data = _load_v3_session(session_dir, session_id, turn_id)
+            v3_data = _load_v3_session(session_dir, session_id, turn_id, after_turn_id)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             last_exc = exc
         if v3_data and v3_data.get("_kiro_assistant_response") and _has_v3_usage(v3_data):
@@ -201,20 +210,12 @@ def is_v3_session(session_id: str) -> bool:
     return _find_v3_session_dir(session_id) is not None
 
 
-def latest_v3_turn_id(session_id: str) -> str:
-    """Snapshot the current turn ID before a deferred Stop worker is spawned."""
-    session_dir = _find_v3_session_dir(session_id)
-    if session_dir is None:
-        return ""
-    try:
-        session = _load_v3_session(session_dir, session_id)
-        turn_id = session.get("_kiro_turn_id")
-        return turn_id if isinstance(turn_id, str) else ""
-    except (OSError, json.JSONDecodeError, ValueError):
-        return ""
-
-
-def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = None) -> dict:
+def _load_v3_session(
+    session_dir: Path,
+    session_id: str,
+    turn_id: str | None = None,
+    after_turn_id: str | None = None,
+) -> dict:
     """Normalize Kiro CLI V3 files into the v2 enrichment shape."""
     session = json.loads((session_dir / "session.json").read_text())
     if not isinstance(session, dict) or session.get("id") != session_id:
@@ -236,9 +237,30 @@ def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = N
         for row, payload in records
         if payload.get("type") == "assistant" and payload.get("operationType") == "Say"
     ]
-    latest_turn_id = turn_id or (assistant_turns[-1][1].get("turnId") if assistant_turns else None)
+    assistant_turn_ids = list(
+        dict.fromkeys(
+            payload.get("turnId")
+            for _, payload in assistant_turns
+            if isinstance(payload.get("turnId"), str) and payload.get("turnId")
+        )
+    )
+    if turn_id:
+        selected_turn_id = turn_id
+    elif after_turn_id:
+        try:
+            previous_index = assistant_turn_ids.index(after_turn_id)
+        except ValueError:
+            # Without the boundary turn, choosing the latest record could
+            # silently attach a previous turn's response to this span.
+            selected_turn_id = None
+        else:
+            selected_turn_id = (
+                assistant_turn_ids[previous_index + 1] if previous_index + 1 < len(assistant_turn_ids) else None
+            )
+    else:
+        selected_turn_id = assistant_turn_ids[0] if assistant_turn_ids else None
     selected_assistant = next(
-        (payload for _, payload in reversed(assistant_turns) if payload.get("turnId") == latest_turn_id),
+        (payload for _, payload in reversed(assistant_turns) if payload.get("turnId") == selected_turn_id),
         None,
     )
     response = _v3_content_text(selected_assistant.get("content")) if selected_assistant else ""
@@ -246,7 +268,7 @@ def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = N
     # Keep Kiro's selected model ID; use the Reasoning model ID if absent.
     model_id = session.get("modelId") or ""
     for _, payload in reversed(records):
-        if payload.get("type") == "assistant" and payload.get("turnId") == latest_turn_id:
+        if payload.get("type") == "assistant" and payload.get("turnId") == selected_turn_id:
             model_id = model_id or payload.get("reasoningModelId") or ""
             if model_id:
                 break
@@ -254,7 +276,7 @@ def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = N
     summaries = [
         payload
         for _, payload in records
-        if payload.get("type") == "usage_summary" and payload.get("turnId") == latest_turn_id
+        if payload.get("type") == "usage_summary" and payload.get("turnId") == selected_turn_id
     ]
     turn: dict[str, Any] = {"metering_usage": []}
     elapsed_ms = None
@@ -280,7 +302,7 @@ def _load_v3_session(session_dir: Path, session_id: str, turn_id: str | None = N
         },
         "_kiro_v3": True,
         "_kiro_assistant_response": response,
-        "_kiro_turn_id": latest_turn_id,
+        "_kiro_turn_id": selected_turn_id,
     }
     return normalized
 

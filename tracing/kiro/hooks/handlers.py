@@ -40,7 +40,6 @@ from tracing.kiro.hooks.adapter import (
     extract_sidecar_attrs,
     gc_stale_state_files,
     is_v3_session,
-    latest_v3_turn_id,
     load_session_sidecar,
     resolve_session,
 )
@@ -161,7 +160,9 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
     ensure_session_initialized(state, input_json)
     session_id = state.get("session_id") or ""
     if is_v3_session(session_id):
-        turn_id = input_json.get("turnId") or input_json.get("turn_id") or latest_v3_turn_id(session_id)
+        payload_turn_id = input_json.get("turnId") or input_json.get("turn_id")
+        turn_id = payload_turn_id if isinstance(payload_turn_id, str) else ""
+        after_turn_id = "" if turn_id else state.get("last_queued_v3_turn_id") or ""
         if not state.get("pending_turn_span_id") and turn_id and state.get("last_queued_v3_turn_id") == turn_id:
             log(f"stop: ignoring duplicate V3 Stop for turn {turn_id}")
             return
@@ -169,6 +170,7 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
             "version": 1,
             "session_id": session_id,
             "turn_id": turn_id,
+            "after_turn_id": after_turn_id,
             "trace_id": state.get("pending_turn_trace_id") or generate_trace_id(),
             "span_id": state.get("pending_turn_span_id") or generate_span_id(),
             "start_ms": state.get("pending_turn_start_ms") or str(get_timestamp_ms()),
@@ -193,11 +195,11 @@ def _handle_stop(input_json: dict, state: StateManager) -> None:
             outbox.enqueue(job)
         except Exception as exc:  # noqa: BLE001 — never block Kiro on local queue errors
             log(f"stop: could not persist V3 span to outbox: {exc!r}; attempting inline emit")
-            sidecar = load_session_sidecar(session_id, turn_id=turn_id)
+            sidecar = load_session_sidecar(session_id, turn_id=turn_id or None, after_turn_id=after_turn_id or None)
             _emit_stop_job(job, sidecar)
         else:
             if turn_id:
-                state.set("last_queued_v3_turn_id", str(turn_id))
+                _remember_last_queued_v3_turn(state, turn_id, job["trace_count"])
             _clear_pending_turn(state)
             _schedule_outbox_worker()
             log(f"stop: queued V3 turn span {job['span_id']} in {outbox.outbox_dir()}")
@@ -275,6 +277,23 @@ def _clear_pending_turn(state: StateManager) -> None:
         state.set(key, "")
 
 
+def _remember_last_queued_v3_turn(state: StateManager, turn_id: str, trace_count: Any) -> None:
+    """Advance the session cursor without letting an older worker move it back."""
+    try:
+        new_count = int(trace_count)
+    except (TypeError, ValueError):
+        new_count = None
+    try:
+        previous_count = int(state.get("last_queued_v3_trace_count") or "")
+    except (TypeError, ValueError):
+        previous_count = None
+    if new_count is not None and previous_count is not None and new_count < previous_count:
+        return
+    state.set("last_queued_v3_turn_id", turn_id)
+    if new_count is not None:
+        state.set("last_queued_v3_trace_count", str(new_count))
+
+
 def _drain_outbox() -> None:
     """Send due V3 turn jobs, retaining failed jobs for a later hook retry."""
     now = time.time()
@@ -292,7 +311,18 @@ def _drain_outbox() -> None:
                     continue
                 if not isinstance(job, dict) or float(job.get("next_attempt_at", 0)) > now:
                     continue
-                session_data = load_session_sidecar(job.get("session_id", ""), turn_id=job.get("turn_id"))
+                session_data = load_session_sidecar(
+                    job.get("session_id", ""),
+                    turn_id=job.get("turn_id") or None,
+                    after_turn_id=job.get("after_turn_id") or None,
+                )
+                resolved_turn_id = session_data.get("_kiro_turn_id") if isinstance(session_data, dict) else None
+                if isinstance(resolved_turn_id, str) and resolved_turn_id:
+                    if job.get("turn_id") != resolved_turn_id:
+                        job["turn_id"] = resolved_turn_id
+                        outbox.write_locked(path, job)
+                    state = resolve_session({"session_id": job.get("session_id", "")})
+                    _remember_last_queued_v3_turn(state, resolved_turn_id, job.get("trace_count", "?"))
                 if _emit_stop_job(job, session_data):
                     path.unlink(missing_ok=True)
                     log(f"outbox: delivered turn span {job.get('span_id', '')}")

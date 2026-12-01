@@ -20,6 +20,7 @@ from unittest import mock
 
 import pytest
 
+from core.common import StateManager
 from tracing.kiro.hooks import adapter
 
 # ---------------------------------------------------------------------------
@@ -318,6 +319,33 @@ class TestToolFlow:
 
 
 class TestStop:
+    def test_v3_stop_without_turn_id_uses_last_queued_turn_as_boundary(self, tmp_path, monkeypatch):
+        from tracing.kiro.hooks import handlers
+
+        state_dir = tmp_path / "state" / "kiro"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state = StateManager(
+            state_dir=state_dir,
+            state_file=state_dir / f"state_{SESSION_1}.json",
+            lock_path=state_dir / f".lock_{SESSION_1}",
+        )
+        state.init_state()
+        state.set("last_queued_v3_turn_id", "turn-previous")
+        jobs = []
+        stop = _load_fixture("stop.json")
+        stop["session_id"] = SESSION_1
+        stop.pop("turnId", None)
+
+        monkeypatch.setattr(handlers, "is_v3_session", lambda _session_id: True)
+        monkeypatch.setattr(handlers.outbox, "enqueue", lambda job: jobs.append(job))
+        monkeypatch.setattr(handlers, "_schedule_outbox_worker", lambda: True)
+
+        handlers._handle_stop(stop, state)
+
+        assert len(jobs) == 1
+        assert jobs[0]["turn_id"] == ""
+        assert jobs[0]["after_turn_id"] == "turn-previous"
+
     def test_emits_llm_span_with_assistant_response(self, captured_spans):
         """userPromptSubmit → stop emits 1 LLM span with assistant_response."""
         prompt = _load_fixture("user_prompt_submit.json")
