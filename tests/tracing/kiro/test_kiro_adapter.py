@@ -365,6 +365,113 @@ class TestLoadSessionSidecar:
         assert "session_state" in result
 
 
+class TestLoadV3SessionTurnSelection:
+    def _write_session(self, tmp_path, monkeypatch, turn_ids: list[str]) -> str:
+        session_id = "sess-v3-turn-selection"
+        sessions_root = tmp_path / "v3-sessions"
+        session_dir = sessions_root / "workspace-hash" / session_id
+        session_dir.mkdir(parents=True)
+        monkeypatch.setattr(adapter, "KIRO_V3_SESSIONS_DIR", sessions_root)
+        monkeypatch.setattr(adapter, "_V3_USAGE_RETRY_SECS", 0.0)
+        (session_dir / "session.json").write_text(json.dumps({"id": session_id, "modelId": "auto"}))
+
+        records = []
+        for turn_id in turn_ids:
+            records.extend(
+                [
+                    {
+                        "payload": {
+                            "type": "assistant",
+                            "operationType": "Say",
+                            "turnId": turn_id,
+                            "content": [{"text": f"response for {turn_id}"}],
+                        }
+                    },
+                    {
+                        "payload": {
+                            "type": "usage_summary",
+                            "turnId": turn_id,
+                            "promptTurnSummaries": [{"usage": 1.0, "unit": "credits", "unitPlural": "credits"}],
+                        }
+                    },
+                    {"payload": {"type": "turn_end", "turnId": turn_id}},
+                ]
+            )
+        (session_dir / "messages.jsonl").write_text("\n".join(json.dumps(row) for row in records))
+        return session_id
+
+    def test_selects_first_turn_when_no_boundary_is_known(self, tmp_path, monkeypatch):
+        session_id = self._write_session(tmp_path, monkeypatch, ["turn-1", "turn-2"])
+
+        result = adapter.load_session_sidecar(session_id)
+
+        assert result["_kiro_turn_id"] == "turn-1"
+        assert result["_kiro_assistant_response"] == "response for turn-1"
+        assert adapter.is_v3_session_data_complete(result)
+
+    def test_selects_first_turn_after_last_queued_turn(self, tmp_path, monkeypatch):
+        session_id = self._write_session(tmp_path, monkeypatch, ["turn-1", "turn-2", "turn-3"])
+
+        result = adapter.load_session_sidecar(session_id, after_turn_id="turn-1")
+
+        assert result["_kiro_turn_id"] == "turn-2"
+        assert result["_kiro_assistant_response"] == "response for turn-2"
+
+    def test_retries_until_turn_end_record_arrives(self, monkeypatch, tmp_path):
+        reads = []
+        incomplete = {
+            "_kiro_v3": True,
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": True,
+            "_kiro_turn_end_found": False,
+        }
+        complete = {**incomplete, "_kiro_turn_end_found": True}
+
+        def read_session(*_args, **_kwargs):
+            reads.append(None)
+            return incomplete if len(reads) == 1 else complete
+
+        sleeps = []
+        monkeypatch.setattr(adapter, "_load_v3_session", read_session)
+        monkeypatch.setattr(adapter.time, "sleep", lambda interval: sleeps.append(interval))
+
+        result = adapter._load_v3_session_with_retry(
+            session_dir=tmp_path,
+            session_id="session",
+            retry_secs=1.0,
+        )
+
+        assert result is complete
+        assert len(reads) == 2
+        assert len(sleeps) == 1
+
+    def test_returns_incomplete_data_when_grace_timeout_expires(self, monkeypatch, tmp_path):
+        incomplete = {
+            "_kiro_v3": True,
+            "_kiro_assistant_found": True,
+            "_kiro_usage_summary_found": False,
+            "_kiro_turn_end_found": False,
+        }
+        reads = []
+        ticks = iter([0.0, 0.6, 1.2])
+        monkeypatch.setattr(adapter, "_load_v3_session", lambda *_args, **_kwargs: reads.append(None) or incomplete)
+        monkeypatch.setattr(adapter.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(adapter.time, "sleep", lambda _interval: None)
+
+        result = adapter._load_v3_session_with_retry(session_dir=tmp_path, session_id="session", retry_secs=1.0)
+
+        assert result is incomplete
+        assert len(reads) == 2
+
+    def test_unknown_boundary_does_not_guess_from_latest_turn(self, tmp_path, monkeypatch):
+        session_id = self._write_session(tmp_path, monkeypatch, ["turn-1", "turn-2"])
+
+        result = adapter.load_session_sidecar(session_id, after_turn_id="missing-turn")
+
+        assert result["_kiro_turn_id"] is None
+        assert result["_kiro_assistant_response"] == ""
+
+
 # ── extract_sidecar_attrs tests ─────────────────────────────────────────────
 
 
