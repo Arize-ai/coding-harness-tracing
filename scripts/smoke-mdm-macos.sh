@@ -200,7 +200,7 @@ before="$(snapshot)"
 expect_exit 0 "$VERSION" "$work/links" ARIZE_API_KEY="$NEW_KEY"
 after="$(snapshot)"
 [[ "$(cut -f1 <<<"$before")" == "$(cut -f1 <<<"$after")" ]] || die "the new key added or removed files"
-changed="$(diff <(echo "$before") <(echo "$after") | sed -n 's/^> //p' | cut -f1 | sort)"
+changed="$({ diff <(echo "$before") <(echo "$after") || [ $? -eq 1 ]; } | sed -n 's/^> //p' | cut -f1 | sort)"
 expected="$(for user in $USERS; do echo "$CREDS/$user.env"; echo "/Users/$user/.arize/harness/config.json"; done | sort)"
 [[ "$changed" == "$expected" ]] || die "the new key changed: $changed"
 for user in $USERS; do
