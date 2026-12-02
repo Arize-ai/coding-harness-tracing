@@ -358,7 +358,6 @@ install_harness() {
         || { err "arize-harness setup ${cmd} failed"; exit 1; }
     migrate_old_install "$(config_key "$cmd")"
     place_self
-    info "Setup complete!"
 }
 
 # -- status / uninstall / update ----------------------------------------------
@@ -397,7 +396,6 @@ cmd_uninstall() {
     find_uv || true
     if uv_tool_installed; then
         if [[ -n "$harness" ]]; then "$(tool_harness)" uninstall "$harness"; return; fi
-        header "Full uninstall"
         "$(tool_harness)" uninstall --all
         if [[ -n "$UV" ]]; then "$UV" tool uninstall "$PACKAGE"
         else warn "uv not found; remove the ${PACKAGE} uv tool with \`uv tool uninstall ${PACKAGE}\`"; fi
