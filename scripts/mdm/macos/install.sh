@@ -268,9 +268,11 @@ system_install() {
 # ---------------------------------------------------------------------------
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
+# Returns 1 if dscl cannot list accounts.
 list_users() {
-    local name uid home shell
-    dscl . -list /Users UniqueID | while read -r name uid; do
+    local accounts name uid home shell
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    printf '%s\n' "$accounts" | while read -r name uid; do
         case "$name" in "" | _*) continue ;; esac
         case "$uid" in "" | *[!0-9]*) continue ;; esac
         [ "$uid" -ge 501 ] || continue
@@ -347,7 +349,8 @@ setup_harnesses() {
 
 # Sets up every real account with an email; returns 1 if any user failed.
 setup_users() {
-    local user home email rc=0 found=0
+    local users user home email rc=0 found=0
+    users="$(list_users)" || fail 1 "cannot list user accounts"
     if [ ! -d "$CREDENTIALS_DIR" ]; then
         mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
     fi
@@ -371,7 +374,7 @@ setup_users() {
         fi
         setup_harnesses "$user" "$home" || rc=1
     done <<EOF_USERS
-$(list_users)
+$users
 EOF_USERS
     [ "$found" = 1 ] || log "no user accounts found"
     return "$rc"

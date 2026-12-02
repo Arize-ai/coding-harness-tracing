@@ -82,7 +82,9 @@ config_value() { as_user "$1" plutil -extract "$2" raw -o - .arize/harness/confi
 mdm() {
     local version="$1" links="$2" rc=0
     shift 2
-    echo "--- install.sh PACKAGE_VERSION=$version UV_FIND_LINKS=$links $*" >>"$LOG"
+    local overrides="" kv
+    for kv in "$@"; do overrides="$overrides ${kv%%=*}=..."; done  # values may be keys
+    echo "--- install.sh PACKAGE_VERSION=$version UV_FIND_LINKS=$links$overrides" >>"$LOG"
     sudo env ARIZE_API_KEY="$KEY" ARIZE_SPACE_ID=smoke-space \
         ARIZE_MDM_HARNESSES="$HARNESSES" UV_FIND_LINKS="$links" ARIZE_MDM_EMAIL_MAP_FILE="$work/emails.txt" \
         ARIZE_MDM_PACKAGE_VERSION="$version" "$@" /bin/bash "$SCRIPT" >>"$LOG" 2>&1 || rc=$?
