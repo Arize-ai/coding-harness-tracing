@@ -15,7 +15,8 @@
 API_KEY=""          # ARIZE_API_KEY: Arize API key (never printed)
 SPACE_ID=""         # ARIZE_SPACE_ID: Arize space ID
 OTLP_ENDPOINT=""    # ARIZE_OTLP_ENDPOINT: optional, setup's default when empty
-PACKAGE_SOURCE=""   # ARIZE_MDM_PACKAGE_SOURCE: wheel URL (http/https), local wheel path, or coding-harness-tracing==X.Y.Z
+PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: exact coding-harness-tracing version to install, e.g. 0.1.0
+PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for Macs that can't reach pypi.org
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
 EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
@@ -28,7 +29,8 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${API_KEY:=${ARIZE_API_KEY:-}}"
 : "${SPACE_ID:=${ARIZE_SPACE_ID:-}}"
 : "${OTLP_ENDPOINT:=${ARIZE_OTLP_ENDPOINT:-}}"
-: "${PACKAGE_SOURCE:=${ARIZE_MDM_PACKAGE_SOURCE:-}}"
+: "${PACKAGE_VERSION:=${ARIZE_MDM_PACKAGE_VERSION:-}}"
+: "${PACKAGE_INDEX:=${ARIZE_MDM_PACKAGE_INDEX:-}}"
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
 : "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
@@ -41,6 +43,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 set -u
 umask 022
 
+PACKAGE="coding-harness-tracing"
 UV_VERSION="0.13.5"
 # https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-apple-darwin.tar.gz.sha256
 UV_SHA256_AARCH64="743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9cd73"
@@ -59,9 +62,8 @@ ARIZE_DIR="$SYSTEM_ROOT/opt/arize"
 UV_BIN="$ARIZE_DIR/bin/uv"
 TOOL_DIR="$ARIZE_DIR/tools"
 PYTHON_DIR="$ARIZE_DIR/python"
+CACHE_DIR="$ARIZE_DIR/cache"
 BIN_DIR="$SYSTEM_ROOT/usr/local/bin"
-WHEEL_MARK="$ARIZE_DIR/mdm-wheel.sha256"  # the installed wheel's SHA-256, or the PyPI requirement
-WHEEL_DIR="$ARIZE_DIR/wheel"  # the wheel uv's receipt points to, for `uv tool upgrade`
 HARNESS_BIN="$BIN_DIR/arize-harness"
 
 log() { echo "arize-mdm: $*"; }
@@ -131,7 +133,7 @@ preflight() {
     [ "$(uname -s)" = Darwin ] || fail 2 "macOS only"
     [ -n "$API_KEY" ] || fail 2 "missing API key (API_KEY or ARIZE_API_KEY)"
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
-    [ -n "$PACKAGE_SOURCE" ] || fail 2 "missing package source (PACKAGE_SOURCE)"
+    [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
 
     # Values go single-quoted into each credentials file.
     local v
@@ -164,21 +166,13 @@ preflight() {
     done
     set +f
 
-    case "$PACKAGE_SOURCE" in
-        coding-harness-tracing==[0-9]*)
-            case "${PACKAGE_SOURCE#coding-harness-tracing==}" in
-                *[!0-9A-Za-z.+!-]*) fail 2 "unsupported PACKAGE_SOURCE version: $PACKAGE_SOURCE" ;;
-            esac
-            PACKAGE_KIND=pypi ;;
-        http://* | https://*) PACKAGE_KIND=url ;;
-        *.whl) case "$PACKAGE_SOURCE" in *://*) ;; *) PACKAGE_KIND=file ;; esac ;;
-    esac
-    [ -n "${PACKAGE_KIND:-}" ] \
-        || fail 2 "unsupported PACKAGE_SOURCE form (use a wheel URL, a local wheel path, or coding-harness-tracing==X.Y.Z)"
-
-    if [ "$PACKAGE_KIND" = file ] && [ ! -f "$PACKAGE_SOURCE" ]; then
-        fail 2 "wheel not found: $PACKAGE_SOURCE"
-    fi
+    # The normalized PEP 440 spelling uv installs and --version prints (no epoch), so the
+    # check after installing compares like with like.
+    local n='(0|[1-9][0-9]*)'
+    local normalized="^$n(\.$n)*((a|b|rc)$n)?(\.post$n)?(\.dev$n)?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$"
+    [[ "$PACKAGE_VERSION" =~ $normalized ]] \
+        || fail 2 "PACKAGE_VERSION must be a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
+    REQ="$PACKAGE==$PACKAGE_VERSION"
 
     case "$(uname -m)" in
         arm64) UV_TARGET=aarch64-apple-darwin; UV_SHA256="$UV_SHA256_AARCH64" ;;
@@ -206,30 +200,6 @@ stage_uv() {
     [ -n "$STAGED_UV" ] && "$STAGED_UV" --version >/dev/null 2>&1 || fail 1 "unpacked uv does not run"
 }
 
-stage_wheel() {
-    if [ "$PACKAGE_KIND" = pypi ]; then
-        INSTALL_MARK="$PACKAGE_SOURCE"
-        return 0
-    fi
-    local name
-    if [ "$PACKAGE_KIND" = url ]; then
-        name="${PACKAGE_SOURCE%%[?#]*}"
-        name="${name##*/}"
-    else
-        name="${PACKAGE_SOURCE##*/}"
-    fi
-    WHEEL_NAME="$name"
-    STAGED_WHEEL="$WORK/$name"
-    if [ "$PACKAGE_KIND" = url ]; then
-        curl -fsSL --retry 3 -o "$STAGED_WHEEL" "$PACKAGE_SOURCE" || fail 1 "cannot download the wheel from PACKAGE_SOURCE"
-    else
-        [ -f "$PACKAGE_SOURCE" ] || fail 1 "wheel not found: $PACKAGE_SOURCE"
-        cp "$PACKAGE_SOURCE" "$STAGED_WHEEL" || fail 1 "cannot read wheel: $PACKAGE_SOURCE"
-    fi
-    unzip -tq "$STAGED_WHEEL" >/dev/null 2>&1 || fail 1 "not a valid wheel: $name"
-    INSTALL_MARK="$(sha256_of "$STAGED_WHEEL")"
-}
-
 # ---------------------------------------------------------------------------
 # Install: uv into /opt/arize/bin, then arize-harness as a system-wide uv tool.
 # ---------------------------------------------------------------------------
@@ -242,16 +212,18 @@ install_uv() {
     fi
 }
 
-system_install_current() {
-    [ -f "$WHEEL_MARK" ] && [ "$(cat "$WHEEL_MARK")" = "$INSTALL_MARK" ] || return 1
-    [ "$PACKAGE_KIND" = pypi ] || cmp -s "$STAGED_WHEEL" "$WHEEL_DIR/$WHEEL_NAME" || return 1
-    case "$(readlink "$HARNESS_BIN")" in "$TOOL_DIR"/*) ;; *) return 1 ;; esac
-    "$HARNESS_BIN" --version >/dev/null 2>&1
+# Prints the version the system arize-harness reports, or nothing if it isn't this install's or
+# `--version` exits non-zero.
+installed_version() {
+    case "$(readlink "$HARNESS_BIN" 2>/dev/null)" in "$TOOL_DIR"/*) ;; *) return 0 ;; esac
+    local out
+    out="$("$HARNESS_BIN" --version 2>/dev/null)" || return 0
+    case "$out" in "arize-harness "*) echo "${out#arize-harness }" ;; esac
 }
 
-# Installs $1 (a wheel path or PyPI requirement) as the system-wide uv tool and checks that it runs.
+# Runs `uv tool install --python 3.12 ARGS...` with the system-wide settings.
 uv_tool_install() {
-    # --reinstall replaces an install of the same version; UV_NO_CONFIG ignores uv.toml files.
+    # UV_NO_CONFIG ignores uv.toml files on the machine.
     (umask 022 && env \
         UV_NO_CONFIG=1 \
         UV_TOOL_DIR="$TOOL_DIR" \
@@ -259,61 +231,36 @@ uv_tool_install() {
         UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" \
         UV_PYTHON_PREFERENCE=only-managed \
         UV_COMPILE_BYTECODE=1 \
-        "$UV_BIN" tool install --force --reinstall --python 3.12 "$1") \
-        && "$HARNESS_BIN" --version >/dev/null 2>&1
-}
-
-# Sets PREV_TARGET to the current install's PyPI requirement, or to a copy of its wheel in
-# $WORK/prev; empty if there is none.
-save_previous_install() {
-    PREV_TARGET=""
-    [ -f "$WHEEL_MARK" ] || return 0
-    local mark old
-    mark="$(cat "$WHEEL_MARK")"
-    case "$mark" in
-        coding-harness-tracing==*) PREV_TARGET="$mark"; return 0 ;;
-    esac
-    for old in "$WHEEL_DIR"/*.whl; do
-        [ -f "$old" ] && [ "$(sha256_of "$old")" = "$mark" ] || continue
-        mkdir -p "$WORK/prev" && cp -p "$old" "$WORK/prev/" || fail 1 "cannot back up $old"
-        PREV_TARGET="$WORK/prev/${old##*/}"
-        return 0
-    done
+        UV_CACHE_DIR="$CACHE_DIR" \
+        "$UV_BIN" tool install --python 3.12 "$@")
 }
 
 system_install() {
-    if system_install_current; then
-        log "system install is current"
+    local prev
+    prev="$(installed_version)"
+    if [ "$prev" = "$PACKAGE_VERSION" ]; then
+        log "system install is current: $PACKAGE_VERSION"
         return 0
     fi
-    if [ -n "$PYTHON_MIRROR" ]; then
-        export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
+    [ -z "$PYTHON_MIRROR" ] || export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
+    [ -z "$PACKAGE_INDEX" ] || export UV_DEFAULT_INDEX="$PACKAGE_INDEX"
+    mkdir -p "$BIN_DIR" || fail 1 "cannot create $BIN_DIR"
+    # A different version replaces the installed one without --force.
+    if uv_tool_install "$REQ" && [ "$(installed_version)" = "$PACKAGE_VERSION" ]; then
+        log "system install ready: $PACKAGE_VERSION at $HARNESS_BIN"
+        return 0
     fi
-    mkdir -p "$BIN_DIR" "$WHEEL_DIR" || fail 1 "cannot create $BIN_DIR or $WHEEL_DIR"
-    save_previous_install
-    local target="$PACKAGE_SOURCE" wheel="" old
-    if [ "$PACKAGE_KIND" != pypi ]; then
-        wheel="$WHEEL_DIR/$WHEEL_NAME"
-        target="$wheel"
-        cp "$STAGED_WHEEL" "$wheel.new" && mv -f "$wheel.new" "$wheel" || fail 1 "cannot write $wheel"
-    fi
-    if ! uv_tool_install "$target"; then
-        if [ -n "$PREV_TARGET" ]; then
-            # Reinstall the previous version.
-            [ -n "$wheel" ] && rm -f "$wheel"
-            old="$PREV_TARGET"
-            case "$old" in
-                "$WORK"/prev/*) old="$WHEEL_DIR/${PREV_TARGET##*/}"; cp -p "$PREV_TARGET" "$old" ;;
-            esac && uv_tool_install "$old" || log "error: could not restore the previous install" >&2
+    if [ -n "$prev" ]; then
+        # uv resolves before replacing, so a failed resolve leaves $prev in place.
+        if [ "$(installed_version)" = "$prev" ]; then
+            log "kept the installed $prev"
+        elif uv_tool_install --force --reinstall "$PACKAGE==$prev" && [ "$(installed_version)" = "$prev" ]; then
+            log "restored the previous $prev"
+        else
+            log "error: could not restore the previous $prev" >&2
         fi
-        fail 1 "uv tool install failed, or the installed $HARNESS_BIN does not run"
     fi
-    for old in "$WHEEL_DIR"/*.whl; do
-        [ -e "$old" ] && [ "$old" != "$wheel" ] && rm -f "$old"
-    done
-    echo "$INSTALL_MARK" >"$WHEEL_MARK.new" && mv -f "$WHEEL_MARK.new" "$WHEEL_MARK" \
-        || fail 1 "cannot write $WHEEL_MARK"
-    log "system install ready: $HARNESS_BIN"
+    fail 1 "could not install $REQ, or $HARNESS_BIN doesn't report $PACKAGE_VERSION"
 }
 
 # ---------------------------------------------------------------------------
@@ -321,9 +268,11 @@ system_install() {
 # ---------------------------------------------------------------------------
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
+# Returns 1 if dscl cannot list accounts.
 list_users() {
-    local name uid home shell
-    dscl . -list /Users UniqueID | while read -r name uid; do
+    local accounts name uid home shell
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    printf '%s\n' "$accounts" | while read -r name uid; do
         case "$name" in "" | _*) continue ;; esac
         case "$uid" in "" | *[!0-9]*) continue ;; esac
         [ "$uid" -ge 501 ] || continue
@@ -400,7 +349,8 @@ setup_harnesses() {
 
 # Sets up every real account with an email; returns 1 if any user failed.
 setup_users() {
-    local user home email rc=0 found=0
+    local users user home email rc=0 found=0
+    users="$(list_users)" || fail 1 "cannot list user accounts"
     if [ ! -d "$CREDENTIALS_DIR" ]; then
         mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
     fi
@@ -424,7 +374,7 @@ setup_users() {
         fi
         setup_harnesses "$user" "$home" || rc=1
     done <<EOF_USERS
-$(list_users)
+$users
 EOF_USERS
     [ "$found" = 1 ] || log "no user accounts found"
     return "$rc"
@@ -434,9 +384,8 @@ main() {
     preflight
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/arize-mdm.XXXXXX")" || fail 1 "cannot create a temp folder"
     stage_uv
-    stage_wheel
 
-    note_missing "$SYSTEM_ROOT/opt" "$SYSTEM_ROOT/usr" "$SYSTEM_ROOT/usr/local" "$ARIZE_DIR" "$ARIZE_DIR/bin" "$TOOL_DIR" "$PYTHON_DIR" "$BIN_DIR" "$WHEEL_DIR" "$WHEEL_MARK"
+    note_missing "$SYSTEM_ROOT/opt" "$SYSTEM_ROOT/usr" "$SYSTEM_ROOT/usr/local" "$ARIZE_DIR" "$ARIZE_DIR/bin" "$TOOL_DIR" "$PYTHON_DIR" "$CACHE_DIR" "$BIN_DIR"
     COMMITTING=1
     install_uv
     system_install

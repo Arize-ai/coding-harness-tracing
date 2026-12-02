@@ -6,6 +6,10 @@
 #
 #   scripts/smoke-mdm-macos.sh <wheel>
 #
+# install.sh installs coding-harness-tracing==<version> with uv. UV_FIND_LINKS
+# points uv at folders holding <wheel> and deliberately broken builds of it, so
+# the same command production runs resolves them locally.
+#
 #   SMOKE_MDM_FORCE=1   run outside CI
 #
 # Writes to /opt/arize, /usr/local/bin and /Library, creates user accounts and
@@ -36,6 +40,7 @@ BIN=/usr/local/bin/arize-harness
 KEY="smoke-mdm-key-never-printed"
 NEW_KEY="smoke-mdm-rotated-key-never-printed"
 VERSION="$(basename "$WHEEL" | cut -d- -f2)"
+BROKEN_VERSION="99.0.0"  # the version of the broken builds
 CREDS="/Library/Application Support/Arize/harness"
 USERS="smoke-alice smoke-bob"
 PY=/opt/arize/tools/coding-harness-tracing/bin/python
@@ -44,6 +49,8 @@ work="$(mktemp -d)"
 checks="$(mktemp -d /tmp/smoke-mdm-checks.XXXXXX)"
 LOG="$work/mdm.log"
 trap 'rm -rf "$work" "$checks"' EXIT
+mkdir "$work/links"
+cp "$WHEEL" "$work/links/"
 
 installed() { [[ -e /opt/arize ]] || ls /usr/local/bin/arize-* >/dev/null 2>&1; }
 installed && die "/opt/arize or /usr/local/bin/arize-* already exists; needs a fresh machine"
@@ -72,18 +79,21 @@ as_user() {
 check_as() { local user="$1"; shift; as_user "$user" "$PY" -I -B "$checks/scripts/smoke_wheel_check.py" "$@"; }
 config_value() { as_user "$1" plutil -extract "$2" raw -o - .arize/harness/config.json; }
 
-# mdm SOURCE [VAR=value ...]: runs install.sh as root, appending its output to $LOG.
+# mdm VERSION LINKS [VAR=value ...]: runs install.sh as root for VERSION, resolved from the
+# wheels in LINKS, appending its output to $LOG.
 mdm() {
-    local source="$1" rc=0
-    shift
-    echo "--- install.sh PACKAGE_SOURCE=$source $*" >>"$LOG"
+    local version="$1" links="$2" rc=0
+    shift 2
+    local overrides="" kv
+    for kv in "$@"; do overrides="$overrides ${kv%%=*}=..."; done  # values may be keys
+    echo "--- install.sh PACKAGE_VERSION=$version UV_FIND_LINKS=$links$overrides" >>"$LOG"
     sudo env ARIZE_API_KEY="$KEY" ARIZE_SPACE_ID=smoke-space \
-        ARIZE_MDM_HARNESSES="$HARNESSES" ARIZE_MDM_EMAIL_MAP_FILE="$work/emails.txt" \
-        ARIZE_MDM_PACKAGE_SOURCE="$source" "$@" /bin/bash "$SCRIPT" >>"$LOG" 2>&1 || rc=$?
+        ARIZE_MDM_HARNESSES="$HARNESSES" UV_FIND_LINKS="$links" ARIZE_MDM_EMAIL_MAP_FILE="$work/emails.txt" \
+        ARIZE_MDM_PACKAGE_VERSION="$version" "$@" /bin/bash "$SCRIPT" >>"$LOG" 2>&1 || rc=$?
     return "$rc"
 }
 
-# expect_exit CODE SOURCE [VAR=value ...]
+# expect_exit CODE VERSION LINKS [VAR=value ...]
 expect_exit() {
     local want="$1" rc=0
     shift
@@ -99,23 +109,30 @@ expect_uninstall() {
     [[ "$rc" == "$1" ]] || { tail -n 30 "$LOG" >&2; die "uninstall.sh exited $rc, expected $1"; }
 }
 
-# rebuild_wheel KIND: a copy of $WHEEL that fails to resolve (unresolvable) or to run (crashes).
-rebuild_wheel() {
-    local kind="$1" tmp="$work/rebuild-$1" out="$work/$1"
+# broken_links KIND: a folder holding a $BROKEN_VERSION build of $WHEEL that fails to resolve
+# (unresolvable), installs but fails to run (crashes), or prints its version and then exits 3
+# (lies), next to $WHEEL itself.
+broken_links() {
+    local kind="$1" tmp="$work/rebuild-$1" out="$work/links-$1" info
     mkdir -p "$tmp" "$out"
     (cd "$tmp" && unzip -q "$WHEEL")
+    info="$(ls -d "$tmp"/*.dist-info)"
+    mv "$info" "$tmp/coding_harness_tracing-$BROKEN_VERSION.dist-info"
+    info="$tmp/coding_harness_tracing-$BROKEN_VERSION.dist-info"
+    awk -v v="$BROKEN_VERSION" -v kind="$kind" '
+        /^Version: / { print "Version: " v; if (kind == "unresolvable") print "Requires-Dist: arize-mdm-no-such-package"; next }
+        { print }' "$info/METADATA" >"$info/METADATA.new"
+    mv "$info/METADATA.new" "$info/METADATA"
     case "$kind" in
-        unresolvable)
-            local meta
-            meta="$(ls "$tmp"/*.dist-info/METADATA)"
-            awk '{ print } /^Version: / { print "Requires-Dist: arize-mdm-no-such-package" }' "$meta" >"$meta.new"
-            mv "$meta.new" "$meta"
-            ;;
         crashes) echo 'raise SystemExit(3)' >"$tmp/core/cli.py" ;;
+        lies) printf 'import sys\nprint("arize-harness %s")\nsys.exit(3)\n' "$BROKEN_VERSION" >"$tmp/core/cli.py" ;;
     esac
-    (cd "$tmp" && zip -qrX "$out/$(basename "$WHEEL")" .)
-    echo "$out/$(basename "$WHEEL")"
+    (cd "$tmp" && zip -qrX "$out/coding_harness_tracing-$BROKEN_VERSION-py3-none-any.whl" .)
+    cp "$WHEEL" "$out/"
+    echo "$out"
 }
+
+reports() { [[ "$("$BIN" --version 2>/dev/null)" == "arize-harness $1" ]]; }
 
 # Every file and link of the install and the test users, with owner, mode, size and mtime; logs left out.
 snapshot() {
@@ -137,30 +154,33 @@ cp -R "$ROOT/core" "$ROOT/tracing" "$ROOT/scripts" "$checks/"
 chmod -R a+rX "$checks"
 
 step "uninstall.sh uses install.sh's paths"
-paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|BIN_DIR|HARNESS_BIN|WHEEL_DIR|WHEEL_MARK|CREDENTIALS_DIR)=/p' "$1" | sort; }
+paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|CACHE_DIR|BIN_DIR|HARNESS_BIN|CREDENTIALS_DIR)=/p' "$1" | sort; }
 [[ "$(paths "$SCRIPT")" == "$(paths "$UNINSTALL")" ]] || die "uninstall.sh's paths differ from install.sh's"
-[[ "$(paths "$UNINSTALL" | wc -l | tr -d ' ')" == 8 ]] || die "uninstall.sh is missing a path"
+[[ "$(paths "$UNINSTALL" | wc -l | tr -d ' ')" == 7 ]] || die "uninstall.sh is missing a path"
 
 step "a missing input exits 2 and installs nothing"
-expect_exit 2 "$WHEEL" ARIZE_API_KEY=
+expect_exit 2 "$VERSION" "$work/links" ARIZE_API_KEY=
 installed && die "a missing input left files behind"
+expect_exit 2 0.1.0-rc1 "$work/links"
+grep -q "PACKAGE_VERSION must be a normalized version" "$LOG" || die "a non-normalized version wasn't rejected"
+installed && die "a non-normalized version left files behind"
 
 step "a uv that doesn't match the pinned checksum exits 1 and installs nothing"
 case "$(uname -m)" in arm64) target=aarch64-apple-darwin ;; *) target=x86_64-apple-darwin ;; esac
 curl -fsSL --retry 3 -o "$work/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-$target.tar.gz"
 printf x >>"$work/uv.tar.gz"
-expect_exit 1 "$WHEEL" ARIZE_MDM_UV_SOURCE="$work/uv.tar.gz"
+expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_UV_SOURCE="$work/uv.tar.gz"
 grep -q "uv checksum mismatch" "$LOG" || die "no checksum mismatch reported"
 installed && die "a bad uv left files behind"
 
 step "a failed first install exits 1 and leaves nothing"
-expect_exit 1 "$(rebuild_wheel unresolvable)"
+expect_exit 1 "$BROKEN_VERSION" "$(broken_links unresolvable)"
 installed && die "a failed first install left files behind"
 
 step "install $VERSION"
-expect_exit 0 "$WHEEL"
+expect_exit 0 "$VERSION" "$work/links"
 [[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install isn't owned by root"
-"$BIN" --version | grep -qF "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report $VERSION"
+reports "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report exactly $VERSION"
 grep -q "skipping $(id -un): no email" "$LOG" || die "$(id -un) has no email but wasn't skipped"
 
 for user in $USERS; do
@@ -186,16 +206,16 @@ done
 
 step "a re-run changes nothing"
 before="$(snapshot)"
-expect_exit 0 "$WHEEL"
+expect_exit 0 "$VERSION" "$work/links"
 grep -q "system install is current" "$LOG" || die "the re-run reinstalled"
 [[ "$(snapshot)" == "$before" ]] || die "the re-run changed files"
 
 step "a new key changes only the credentials files and saved keys"
 before="$(snapshot)"
-expect_exit 0 "$WHEEL" ARIZE_API_KEY="$NEW_KEY"
+expect_exit 0 "$VERSION" "$work/links" ARIZE_API_KEY="$NEW_KEY"
 after="$(snapshot)"
 [[ "$(cut -f1 <<<"$before")" == "$(cut -f1 <<<"$after")" ]] || die "the new key added or removed files"
-changed="$(diff <(echo "$before") <(echo "$after") | sed -n 's/^> //p' | cut -f1 | sort)"
+changed="$({ diff <(echo "$before") <(echo "$after") || [ $? -eq 1 ]; } | sed -n 's/^> //p' | cut -f1 | sort)"
 expected="$(for user in $USERS; do echo "$CREDS/$user.env"; echo "/Users/$user/.arize/harness/config.json"; done | sort)"
 [[ "$changed" == "$expected" ]] || die "the new key changed: $changed"
 for user in $USERS; do
@@ -204,10 +224,16 @@ for user in $USERS; do
     done
 done
 
-step "a failed upgrade exits 1 and keeps the working install"
-expect_exit 1 "$(rebuild_wheel crashes)"
-"$BIN" --version | grep -qF "$VERSION" || die "the failed upgrade broke $BIN"
-[[ "$(ls /opt/arize/wheel)" == "$(basename "$WHEEL")" ]] || die "the failed upgrade left the wrong wheel in /opt/arize/wheel"
+step "an upgrade that installs but doesn't run exits 1 and restores $VERSION"
+expect_exit 1 "$BROKEN_VERSION" "$(broken_links crashes)"
+grep -q "restored the previous $VERSION" "$LOG" || die "the previous version wasn't restored"
+reports "$VERSION" || die "after the failed upgrade, $BIN doesn't report $VERSION"
+
+step "an upgrade whose --version prints the version but exits non-zero exits 1 and restores $VERSION"
+before_log="$(wc -l <"$LOG")"
+expect_exit 1 "$BROKEN_VERSION" "$(broken_links lies)"
+tail -n +"$((before_log + 1))" "$LOG" | grep -q "restored the previous $VERSION" || die "the previous version wasn't restored"
+reports "$VERSION" || die "after the failed upgrade, $BIN doesn't report $VERSION"
 
 step "uninstall removes every user's setup, the credentials and the system install"
 expect_uninstall 0

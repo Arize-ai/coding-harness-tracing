@@ -23,9 +23,8 @@ CREDENTIALS_DIR="${ARIZE_MDM_CREDENTIALS_DIR:-$SYSTEM_ROOT/Library/Application S
 ARIZE_DIR="$SYSTEM_ROOT/opt/arize"
 TOOL_DIR="$ARIZE_DIR/tools"
 PYTHON_DIR="$ARIZE_DIR/python"
+CACHE_DIR="$ARIZE_DIR/cache"
 BIN_DIR="$SYSTEM_ROOT/usr/local/bin"
-WHEEL_MARK="$ARIZE_DIR/mdm-wheel.sha256"
-WHEEL_DIR="$ARIZE_DIR/wheel"
 HARNESS_BIN="$BIN_DIR/arize-harness"
 }
 
@@ -43,9 +42,11 @@ account_value() {
 }
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a login shell, an existing home.
+# Returns 1 if dscl cannot list accounts.
 list_users() {
-    local name uid home shell
-    dscl . -list /Users UniqueID | while read -r name uid; do
+    local accounts name uid home shell
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    printf '%s\n' "$accounts" | while read -r name uid; do
         case "$name" in _* | "") continue ;; esac
         case "$uid" in *[!0-9]* | "") continue ;; esac
         [ "$uid" -ge 501 ] || continue
@@ -70,7 +71,7 @@ uninstall_users() {
         return 0
     fi
     local name home users
-    users="$(list_users)"
+    users="$(list_users)" || fail 1 "cannot list user accounts; nothing removed"
     while IFS="$(printf '\t')" read -r name home; do
         [ -n "$name" ] || continue
         if (cd "$home" && sudo -n -u "$name" -H "$HARNESS_BIN" uninstall --all) </dev/null; then
