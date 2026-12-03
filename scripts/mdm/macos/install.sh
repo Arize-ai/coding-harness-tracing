@@ -7,8 +7,8 @@
 # Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
 #   alice alice@example.com
 # Blank lines and lines starting with # are ignored; the first line for a user wins.
-# Without a map entry, the only account on the Mac gets EMAIL from the Iru Global
-# Variables plist (IRU_PLIST). One of the two sources is required.
+# Without a map entry, the only account on the Mac gets EMAIL from an MDM profile
+# plist (EMAIL_PLIST, Iru's Global Variables by default). One of the two sources is required.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -22,7 +22,7 @@ PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for M
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
 EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
-IRU_PLIST=""        # ARIZE_MDM_IRU_PLIST: Iru global variables plist
+EMAIL_PLIST=""      # ARIZE_MDM_EMAIL_PLIST: MDM profile plist with an EMAIL key; defaults to Iru's global variables
 PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed Python
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
@@ -36,7 +36,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
 : "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
-: "${IRU_PLIST:=${ARIZE_MDM_IRU_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
+: "${EMAIL_PLIST:=${ARIZE_MDM_EMAIL_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
 : "${PYTHON_MIRROR:=${UV_PYTHON_INSTALL_MIRROR:-}}"
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
@@ -149,8 +149,8 @@ preflight() {
     if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
         fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
     fi
-    if [ -z "$EMAIL_MAP_FILE" ] && [ ! -f "$IRU_PLIST" ]; then
-        fail 2 "no email source: set EMAIL_MAP_FILE or deploy the Iru global variables profile ($IRU_PLIST)"
+    if [ -z "$EMAIL_MAP_FILE" ] && [ ! -f "$EMAIL_PLIST" ]; then
+        fail 2 "no email source: set EMAIL_MAP_FILE or deploy an MDM profile with an EMAIL key ($EMAIL_PLIST)"
     fi
 
     local h
@@ -300,8 +300,8 @@ list_users() {
 pick_iru_user() {
     IRU_EMAIL=""
     IRU_USER=""
-    [ -f "$IRU_PLIST" ] || return 0
-    IRU_EMAIL="$("$PLISTBUDDY" -c "Print :EMAIL" "$IRU_PLIST" 2>/dev/null)" || IRU_EMAIL=""
+    [ -f "$EMAIL_PLIST" ] || return 0
+    IRU_EMAIL="$("$PLISTBUDDY" -c "Print :EMAIL" "$EMAIL_PLIST" 2>/dev/null)" || IRU_EMAIL=""
     [ -n "$IRU_EMAIL" ] || return 0
     # The plist's USERNAME is the Iru username, not a macOS short name, so only a lone account qualifies.
     local count

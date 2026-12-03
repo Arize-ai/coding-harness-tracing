@@ -94,7 +94,7 @@ mdm() {
     echo "--- install.sh PACKAGE_VERSION=$version UV_FIND_LINKS=$links$overrides" >>"$LOG"
     sudo env ARIZE_API_KEY="$KEY" ARIZE_SPACE_ID=smoke-space \
         ARIZE_MDM_HARNESSES="$HARNESSES" UV_FIND_LINKS="$links" ARIZE_MDM_EMAIL_MAP_FILE="$work/emails.txt" \
-        ARIZE_MDM_IRU_PLIST="$IRU_PLIST" ARIZE_MDM_PACKAGE_VERSION="$version" "$@" /bin/bash "$SCRIPT" >>"$LOG" 2>&1 \
+        ARIZE_MDM_EMAIL_PLIST="$IRU_PLIST" ARIZE_MDM_PACKAGE_VERSION="$version" "$@" /bin/bash "$SCRIPT" >>"$LOG" 2>&1 \
         || rc=$?
     return "$rc"
 }
