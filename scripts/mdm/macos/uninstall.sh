@@ -36,23 +36,24 @@ preflight() {
     [ "$(uname -s)" = Darwin ] || fail 2 "macOS only"
 }
 
-# Value of key $2 in account $1's record; dscl puts values with spaces on the next line.
-account_value() {
-    dscl . -read "/Users/$1" "$2" 2>/dev/null | sed -e "1s/^$2://" -e 's/^ //' | tr -d '\n'
+# Value of key $2 in record text $1; dscl puts values with spaces on the next line.
+record_value() {
+    printf '%s\n' "$1" | sed -n -e "/^$2:/{" -e "s/^$2: *//" -e '/./{' -e p -e q -e '}' -e n -e 's/^ //p' -e q -e '}'
 }
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a login shell, an existing home.
-# Returns 1 if dscl cannot list accounts.
+# Returns 1 if dscl cannot list accounts or read an account's record.
 list_users() {
-    local accounts name uid home shell
+    local accounts name uid home shell record
     accounts="$(dscl . -list /Users UniqueID)" || return 1
     printf '%s\n' "$accounts" | while read -r name uid; do
         case "$name" in _* | "") continue ;; esac
         case "$uid" in *[!0-9]* | "") continue ;; esac
         [ "$uid" -ge 501 ] || continue
-        shell="$(account_value "$name" UserShell)"
+        record="$(dscl . -read "/Users/$name")" || exit 1
+        shell="$(record_value "$record" UserShell)"
         case "$shell" in "" | */false | */nologin) continue ;; esac
-        home="$(account_value "$name" NFSHomeDirectory)"
+        home="$(record_value "$record" NFSHomeDirectory)"
         [ -n "$home" ] && [ -d "$home" ] || continue
         printf '%s\t%s\n' "$name" "$home"
     done
