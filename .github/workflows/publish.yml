@@ -169,3 +169,41 @@ jobs:
           done
           echo "::error::could not install coding-harness-tracing==$VERSION from PyPI and get its version"
           exit 1
+
+  iru:
+    name: Update Iru script
+    needs: [build, verify]
+    # Explicit: a skipped publish would otherwise skip this job too.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: iru
+    permissions:
+      contents: read
+    steps:
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          version: "0.13.5"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: tag
+          sparse-checkout: scripts/mdm/macos/install.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # From main, not the tag: tags older than the script don't have it.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: release-tools
+          sparse-checkout: scripts/iru_script.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Update Iru custom script
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          IRU_API_URL: ${{ vars.IRU_API_URL }}
+          IRU_SCRIPT_ID: ${{ vars.IRU_SCRIPT_ID }}
+          IRU_API_TOKEN: ${{ secrets.IRU_API_TOKEN }}
+        run: uv run --no-project python release-tools/scripts/iru_script.py "$VERSION" tag/scripts/mdm/macos/install.sh
