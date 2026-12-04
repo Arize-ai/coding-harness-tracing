@@ -12,6 +12,8 @@
 #                   install the wheel with `uv tool install`, then run
 #                   `arize-harness setup` and use arize-harness for status,
 #                   update and uninstall --all (default: install.sh)
+#   SMOKE_FROM_OLD=1  with install.sh: first make an old-style venv install
+#                   with hooks on the venv, then check install.sh moves it over
 #   SETUPTOOLS_SCM_PRETEND_VERSION=X   build as version X instead of the
 #                   checkout's git version
 #
@@ -22,11 +24,16 @@ HARNESS="${1:-claude}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEEP="${SMOKE_KEEP:-}"
 INSTALLER="${SMOKE_INSTALLER:-install.sh}"
+FROM_OLD="${SMOKE_FROM_OLD:-}"
 case "$INSTALLER" in install.sh | arize-harness) ;; *)
     echo "smoke-install: SMOKE_INSTALLER must be install.sh or arize-harness; got '$INSTALLER'" >&2
     exit 1
     ;;
 esac
+if [[ "$FROM_OLD" == 1 && "$INSTALLER" != install.sh ]]; then
+    echo "smoke-install: SMOKE_FROM_OLD=1 needs SMOKE_INSTALLER=install.sh" >&2
+    exit 1
+fi
 
 # The command that runs status, update and uninstall for this installer.
 manager() {
@@ -117,8 +124,8 @@ uv build --quiet --wheel --out-dir "$work/wheels" "$work/src" || die "uv build f
 wheel=("$work/wheels"/*.whl)
 [[ ${#wheel[@]} -eq 1 && -f "${wheel[0]}" ]] || die "expected exactly one wheel in $work/wheels"
 
-# --wheel-dir installs with --no-index, so fetch the wheel's dependencies plus
-# certifi (install.sh adds it on macOS, and only warns if missing). Uses an
+# --wheel-dir installs with --no-index, so fetch the wheel's dependencies, plus
+# pip for SMOKE_FROM_OLD's venv and certifi for the arize-harness installer. Uses a
 # fixed ephemeral pip, since a uv-created venv has none. uv fetches this first,
 # so no vulnerable pip participates in the download.
 uv run --quiet --python "$py" --with pip==26.2.2 --no-project --isolated \
@@ -145,11 +152,10 @@ printf '%s\n' ARIZE_API_KEY=ci-not-a-real-key ARIZE_SPACE_ID=ci-space > "$creds"
 installed="$HOME/.arize/harness"
 mgr="$(manager)"
 
-pyenv="$installed/venv/bin/python"
+# Both installers make a uv tool install, so hooks register the uv tool command link.
+export UV_TOOL_DIR="$HOME/.local/share/uv/tools" UV_TOOL_BIN_DIR="$HOME/.local/bin"
+pyenv="$UV_TOOL_DIR/coding-harness-tracing/bin/python"
 if [[ "$INSTALLER" == arize-harness ]]; then
-    # Install the way users do, so hooks register the uv tool command link.
-    export UV_TOOL_DIR="$HOME/.local/share/uv/tools" UV_TOOL_BIN_DIR="$HOME/.local/bin"
-    pyenv="$UV_TOOL_DIR/coding-harness-tracing/bin/python"
     step "installing the wheel with uv tool install"
     uv tool install --quiet --offline --no-index --find-links "$work/wheels" --python "$py" \
         --with certifi "${wheel[0]}" ||
@@ -158,6 +164,23 @@ if [[ "$INSTALLER" == arize-harness ]]; then
     ARIZE_ENV_FILE="$creds" "$mgr" setup "$HARNESS" --non-interactive ||
         die "arize-harness setup $HARNESS exited $?"
 else
+    if [[ "$FROM_OLD" == 1 ]]; then
+        step "making an old venv install of $HARNESS, as install.sh used to"
+        old_module="tracing.${HARNESS}.install"
+        [[ "$HARNESS" == claude ]] && old_module="tracing.claude_code.install"
+        "$py" -m venv "$installed/venv" || die "could not create the old venv"
+        "$installed/venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-index \
+            --find-links "$work/wheels" coding-harness-tracing || die "could not install into the old venv"
+        ARIZE_ENV_FILE="$creds" ARIZE_NONINTERACTIVE=1 "$installed/venv/bin/python" -m "$old_module" install ||
+            die "old venv install of $HARNESS failed"
+        # A stand-in for the repo checkout old installs extracted next to the venv.
+        mkdir -p "$installed/core" && touch "$installed/pyproject.toml"
+        [[ -f "$installed/config.json" ]] || die "the old install wrote no config.json"
+        grep -rqsF "$installed/venv/" "$HOME"/.[a-z]* --exclude-dir=.arize ||
+            die "the old install's hooks don't run from its venv, so the move would prove nothing"
+        # Setup replaces a saved backend from the environment only when told which one.
+        export ARIZE_BACKEND=arize
+    fi
     step "installing with install.sh $HARNESS --wheel-dir --non-interactive"
     ARIZE_ENV_FILE="$creds" "$ROOT/install.sh" "$HARNESS" --wheel-dir "$work/wheels" --non-interactive ||
         die "install.sh $HARNESS exited $?"
@@ -181,11 +204,15 @@ EOF
 echo "$HARNESS is configured and its hooks are registered"
 
 # Hooks must run `arize-harness hook`; a uv tool install must not use a venv path at all.
-no_venv=()
-[[ "$INSTALLER" == arize-harness ]] && no_venv=(--no-venv)
-"$pyenv" -I "$ROOT/scripts/smoke_hook_commands.py" "$HOME" "$work" ${no_venv[@]+"${no_venv[@]}"} ||
+"$pyenv" -I "$ROOT/scripts/smoke_hook_commands.py" "$HOME" "$work" --no-venv ||
     die "a harness config runs something other than arize-harness hook"
 echo "harness configs run only arize-harness hook"
+
+if [[ "$FROM_OLD" == 1 ]]; then
+    [[ ! -e "$installed/venv" ]] || die "install.sh left the old venv in $installed"
+    [[ -f "$installed/config.json" ]] || die "install.sh removed config.json while moving the old install"
+    echo "the old venv install was moved over, keeping config.json"
+fi
 
 [[ ! -e "$installed/pyproject.toml" && ! -e "$installed/.git" ]] ||
     die "$installed holds a source tree. Wheel mode must not fetch the repo"
@@ -198,7 +225,7 @@ reported="$("$pyenv" -I -c "import core; print(core.version())")" ||
     die "installed package reports version $reported, but $SETUPTOOLS_SCM_PRETEND_VERSION was built"
 echo "installed package reports version $reported, as built"
 
-if [[ "$(uname)" == Darwin ]]; then
+if [[ "$INSTALLER" == arize-harness && "$(uname)" == Darwin ]]; then
     "$pyenv" -c "import certifi" 2>/dev/null ||
         die "certifi is not installed, so hooks would fail SSL verification on macOS"
     echo "certifi installed for the macOS SSL fix"
@@ -220,14 +247,6 @@ else
     "$mgr" status --json > "$work/status-after-update.json" ||
         { rc=$?; cat "$work/status-after-update.json"; die "status after update exited $rc"; }
     echo "wheel-based update completed and remained healthy"
-
-    if "$mgr" update > "$work/update.log" 2>&1; then
-        cat "$work/update.log"
-        die "update exited 0. An offline install must refuse to update"
-    fi
-    grep -q "no source tree to update" "$work/update.log" ||
-        { cat "$work/update.log"; die "update failed, but not with the offline-install refusal"; }
-    echo "update refused, as intended"
 fi
 
 if [[ "$KEEP" == 1 ]]; then
@@ -249,10 +268,12 @@ if [[ "$INSTALLER" == arize-harness ]]; then
         { cat "$work/uninstall.log"; die "uninstall --all broke the running arize-harness"; }
     echo "uninstall --all removed $installed and kept arize-harness"
 else
-    [[ ! -e "$installed/venv" ]] ||
-        { cat "$work/uninstall.log"; die "$installed/venv survived the uninstall"; }
-    echo "uninstall removed the venv"
+    [[ ! -e "$installed" ]] ||
+        { cat "$work/uninstall.log"; ls -la "$installed"; die "$installed survived the uninstall"; }
+    [[ ! -e "$UV_TOOL_DIR/coding-harness-tracing" && ! -e "$UV_TOOL_BIN_DIR/arize-harness" ]] ||
+        { cat "$work/uninstall.log"; die "the uv tool install survived the uninstall"; }
+    echo "uninstall removed $installed and the uv tool"
 fi
 
 echo
-echo "smoke-install: OK ($HARNESS via $INSTALLER)"
+echo "smoke-install: OK ($HARNESS via $INSTALLER${FROM_OLD:+, from an old install})"
