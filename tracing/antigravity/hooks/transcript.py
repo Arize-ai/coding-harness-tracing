@@ -31,6 +31,16 @@ _COMPLETED_AT_RE = re.compile(r"^Completed At:\s*(\S+)", re.MULTILINE)
 _NON_TOOL_TYPES = {"USER_INPUT", "PLANNER_RESPONSE", "CONVERSATION_HISTORY"}
 
 
+def _safe_int(value: Any) -> int:
+    """Coerce a JSON token count to a non-negative int, returning 0 on missing or invalid values."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (ValueError, TypeError):
+        return 0
+
+
 def _iso_to_ms(value: str) -> int:
     """Parse an ISO-8601 timestamp (e.g. ``2026-06-09T16:00:11Z``) to epoch ms.
 
@@ -127,10 +137,16 @@ def _build_turn(records: list[dict[str, Any]]) -> dict[str, Any]:
                     end_ms = start_ms
             else:
                 end_ms = start_ms
+            raw_model = rec.get("model")
+            step_model = raw_model.strip() if isinstance(raw_model, str) else ""
             turn["llm_steps"].append(
                 {
                     "content": rec.get("content", "") or "",
                     "thinking": rec.get("thinking", "") or "",
+                    "model": step_model,
+                    "input_tokens": _safe_int(rec.get("input_tokens", 0)),
+                    "output_tokens": _safe_int(rec.get("output_tokens", 0)),
+                    "cache_read_tokens": _safe_int(rec.get("cache_read_tokens", 0)),
                     "step_index": rec.get("step_index", 0),
                     "start_ms": start_ms,
                     "end_ms": end_ms,

@@ -205,17 +205,3 @@ def test_install_sh_help_output_lists_antigravity() -> None:
 # ``antigravity`` is in the command-validation alternation that guards the
 # "Unknown command" default) — matching tests/core/test_shell_router.py, which only
 # runs harmless --help/no-args subprocesses.
-
-
-# ---------------------------------------------------------------------------
-# Cross-task invariant: no token attributes are introduced in handlers
-# ---------------------------------------------------------------------------
-
-
-def test_handlers_do_not_set_token_count_attributes() -> None:
-    """Sanity check tied to the project memory: tokens are deliberately withheld."""
-    handlers_path = REPO_ROOT / "tracing" / "antigravity" / "hooks" / "handlers.py"
-    source = handlers_path.read_text()
-    assert (
-        "llm.token_count" not in source
-    ), "handlers.py must not set llm.token_count.* attributes (tokens are deliberately withheld)"

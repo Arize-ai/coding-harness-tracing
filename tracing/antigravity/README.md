@@ -102,4 +102,4 @@ See the [main README's Environment variables section](../../README.md#environmen
 
 ## Limitations
 
-- **Token counts are not captured.** Antigravity does not expose per-turn token usage on any local surface (neither the hook payload nor the transcript). `llm.token_count.*` attributes are intentionally absent on Antigravity spans rather than reported as 0.
+- **Token counts depend on Antigravity version.** Newer Antigravity versions write `model`, `input_tokens`, `output_tokens`, and `cache_read_tokens` on each `PLANNER_RESPONSE` transcript record, which the harness emits as OpenInference `llm.model_name` and `llm.token_count.*` attributes. On older transcripts without those fields, `llm.token_count.*` attributes are left unset rather than reported as 0.
