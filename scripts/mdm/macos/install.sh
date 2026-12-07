@@ -269,9 +269,10 @@ system_install() {
             return 0
         }
         if [ "$target" != "$prev" ]; then
-            # uv's "no solution" on exit 1 is the expected answer, so its stderr is shown only otherwise.
+            # ">=prev,!=prev", since PEP 440's ">prev" excludes prev's post-releases. uv's
+            # "no solution" on exit 1 is the expected answer, so its stderr is shown only otherwise.
             rc=0
-            resolve_version "$PACKAGE==$target,>${prev%%+*}" >/dev/null 2>"$WORK/check.err" || rc=$?
+            resolve_version "$PACKAGE==$target,>=${prev%%+*},!=${prev%%+*}" >/dev/null 2>"$WORK/check.err" || rc=$?
             if [ "$rc" = 1 ]; then
                 log "warning: the latest $PACKAGE uv resolves, $target, is older than the installed $prev; kept $prev" >&2
                 return 0

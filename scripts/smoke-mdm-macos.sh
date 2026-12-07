@@ -287,6 +287,13 @@ expect_exit 1 latest "$latest"
 new_log | grep -q "restored the previous $LATEST_VERSION" || die "latest didn't restore $LATEST_VERSION"
 reports "$LATEST_VERSION" || die "after the failed latest, $BIN doesn't report $LATEST_VERSION"
 
+POST_VERSION="$LATEST_VERSION.post1"
+step "latest upgrades $LATEST_VERSION to its post-release $POST_VERSION"
+mark_log
+expect_exit 0 latest "$(broken_links works "$POST_VERSION")"
+new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't upgrade to $POST_VERSION"
+reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
+
 step "the API key is never printed"
 grep -qF -e "$KEY" -e "$NEW_KEY" "$LOG" && die "install.sh printed the API key"
 
