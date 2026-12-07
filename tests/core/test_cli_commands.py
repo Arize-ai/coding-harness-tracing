@@ -539,14 +539,18 @@ class TestUninstall:
         assert wipe == [True]
         assert "Unknown harness: bogus (skipping)" in capsys.readouterr().err
 
-    def test_all_continues_past_a_failing_harness(self, wipe, fake_installers, install_state, monkeypatch) -> None:
+    @pytest.mark.parametrize("error", [SystemExit(1), PermissionError("hooks.json")])
+    def test_all_failing_harness_keeps_state_and_fails(
+        self, error, wipe, fake_installers, install_state, monkeypatch, capsys
+    ) -> None:
         def boom():
-            raise SystemExit(1)
+            raise error
 
         monkeypatch.setattr(install_table.load("claude-code"), "uninstall", boom)
-        assert cli.main(["uninstall", "--all"]) == 0
+        assert cli.main(["uninstall", "--all"]) == 1
         assert fake_installers["codex"] == [("uninstall", {})]
-        assert wipe == [True]
+        assert not wipe
+        assert "re-run can retry: claude-code" in capsys.readouterr().err
 
     @pytest.mark.parametrize(
         "binary, venv, windows", [(True, False, False), (True, False, True), (False, True, True), (False, False, True)]

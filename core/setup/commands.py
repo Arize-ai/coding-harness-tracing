@@ -221,6 +221,7 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     header("Full uninstall")
     # Each harness's uninstall first, so registrations outside the install dir
     # (settings.json hooks, config.toml notify, ...) go before the runtime does.
+    failed = []
     for name in list_installed_harnesses():
         key = install_table.resolve(name)
         if key is None:
@@ -231,6 +232,10 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             install_table.load(key).uninstall()
         except (Exception, SystemExit) as e:
             warn(f"{key} uninstall failed (continuing): {e}")
+            failed.append(key)
+    if failed:
+        err(f"Kept ~/.arize/harness so a re-run can retry: {', '.join(failed)}.")
+        return 1
     # Keep the running package, which may live under ~/.arize/harness.
     wipe_shared_runtime(keep_running_package=True)
     return 0
