@@ -826,9 +826,7 @@ class TestBuildSpanStatus:
         assert self._span(result)["status"] == {"code": 1}
 
     def test_existing_callers_unaffected_byte_for_byte(self, golden_span_with_metadata):
-        """Calling build_span without status kwargs produces identical output
-        to today's build (golden fixture has ``status == {"code": 1}``).
-        """
+        """Calling build_span without status kwargs gives the golden span plus metadata (``status == {"code": 1}``)."""
         result = build_span(
             name="Turn 1",
             kind="LLM",
@@ -896,6 +894,11 @@ class TestBuildSpanMetadata:
     )
     def test_existing_metadata(self, existing, expected):
         assert self._attrs({"metadata": existing})["metadata"] == {"stringValue": expected}
+
+    @pytest.mark.parametrize("bad", [float("nan"), object()], ids=["nan", "unserializable"])
+    def test_unencodable_metadata_left_unchanged(self, bad):
+        existing = {"x": bad}
+        assert self._attrs({"metadata": existing})["metadata"] == {"stringValue": str(existing)}
 
     def test_failure_leaves_span_unchanged(self, monkeypatch):
         def boom():
