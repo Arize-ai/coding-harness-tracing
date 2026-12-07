@@ -149,7 +149,7 @@ step "a missing input exits 2 and installs nothing"
 expect_exit 2 "$VERSION" "$work/links" ARIZE_API_KEY=
 installed && die "a missing input left files behind"
 expect_exit 2 0.1.0-rc1 "$work/links"
-grep -q "PACKAGE_VERSION must be a normalized version" "$LOG" || die "a non-normalized version wasn't rejected"
+grep -q 'PACKAGE_VERSION must be "latest" or a normalized version' "$LOG" || die "a non-normalized version wasn't rejected"
 installed && die "a non-normalized version left files behind"
 
 step "a uv that doesn't match the pinned checksum exits 1 and installs nothing"
