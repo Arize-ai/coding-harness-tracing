@@ -15,7 +15,7 @@
 API_KEY=""          # ARIZE_API_KEY: Arize API key (never printed)
 SPACE_ID=""         # ARIZE_SPACE_ID: Arize space ID
 OTLP_ENDPOINT=""    # ARIZE_OTLP_ENDPOINT: optional, setup's default when empty
-PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: exact coding-harness-tracing version to install, e.g. 0.1.0
+PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: "latest" for the newest stable release, or an exact version, e.g. 0.1.0
 PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for Macs that can't reach pypi.org
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
@@ -170,9 +170,13 @@ preflight() {
     # check after installing compares like with like.
     local n='(0|[1-9][0-9]*)'
     local normalized="^$n(\.$n)*((a|b|rc)$n)?(\.post$n)?(\.dev$n)?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$"
-    [[ "$PACKAGE_VERSION" =~ $normalized ]] \
-        || fail 2 "PACKAGE_VERSION must be a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
-    REQ="$PACKAGE==$PACKAGE_VERSION"
+    if [ "$PACKAGE_VERSION" = latest ]; then
+        REQ="$PACKAGE"
+    else
+        [[ "$PACKAGE_VERSION" =~ $normalized ]] \
+            || fail 2 "PACKAGE_VERSION must be \"latest\" or a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
+        REQ="$PACKAGE==$PACKAGE_VERSION"
+    fi
 
     case "$(uname -m)" in
         arm64) UV_TARGET=aarch64-apple-darwin; UV_SHA256="$UV_SHA256_AARCH64" ;;
@@ -221,8 +225,8 @@ installed_version() {
     case "$out" in "arize-harness "*) echo "${out#arize-harness }" ;; esac
 }
 
-# Runs `uv tool install --python 3.12 ARGS...` with the system-wide settings.
-uv_tool_install() {
+# Runs `uv ARGS...` with the system-wide settings.
+uv_run() {
     # UV_NO_CONFIG ignores uv.toml files on the machine.
     (umask 022 && env \
         UV_NO_CONFIG=1 \
@@ -232,21 +236,73 @@ uv_tool_install() {
         UV_PYTHON_PREFERENCE=only-managed \
         UV_COMPILE_BYTECODE=1 \
         UV_CACHE_DIR="$CACHE_DIR" \
-        "$UV_BIN" tool install --python 3.12 "$@")
+        "$UV_BIN" "$@")
+}
+
+uv_tool_install() { uv_run tool install --python 3.12 "$@"; }
+
+# Prints the newest stable version matching SPEC that uv resolves for Python 3.12, ignoring
+# dependencies. Fails with uv's status: 2 for network or config errors, 1 when nothing matches.
+# Caches in $WORK, so a run that installs nothing leaves /opt/arize untouched.
+resolve_version() {
+    local out
+    out="$(printf '%s\n' "$1" | uv_run pip compile - --no-deps --prerelease disallow --python 3.12 \
+        --no-header --no-annotate --quiet --cache-dir "$WORK/resolve-cache")" || return
+    out="$(printf '%s\n' "$out" | sed -n "s/^$PACKAGE==//p")"
+    [ -n "$out" ] || return 1
+    echo "$out"
 }
 
 system_install() {
-    local prev
+    local prev target rc refresh="" repair=""
     prev="$(installed_version)"
+    # Installed but not reporting a version: reinstall in place, since a plain install is a no-op.
+    [ -n "$prev" ] || [ ! -d "$TOOL_DIR/$PACKAGE" ] || repair=1
+    [ -z "$PYTHON_MIRROR" ] || export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
+    [ -z "$PACKAGE_INDEX" ] || export UV_DEFAULT_INDEX="$PACKAGE_INDEX"
+    # Resolved without installing, so an up-to-date Mac changes nothing. Needs the managed
+    # Python an earlier install left.
+    if [ "$PACKAGE_VERSION" = latest ] && [ -n "$prev" ]; then
+        target="$(resolve_version "$PACKAGE")" || {
+            rc=$?
+            log "warning: could not resolve the latest $PACKAGE (uv exit $rc); kept $prev" >&2
+            return 0
+        }
+        if [ "$target" != "$prev" ]; then
+            # uv's "no solution" on exit 1 is the expected answer, so its stderr is shown only otherwise.
+            rc=0
+            resolve_version "$PACKAGE==$target,>${prev%%+*}" >/dev/null 2>"$WORK/check.err" || rc=$?
+            if [ "$rc" = 1 ]; then
+                log "warning: the latest $PACKAGE uv resolves, $target, is older than the installed $prev; kept $prev" >&2
+                return 0
+            elif [ "$rc" != 0 ]; then
+                cat "$WORK/check.err" >&2
+                log "warning: could not check $target against the installed $prev (uv exit $rc); kept $prev" >&2
+                return 0
+            fi
+        fi
+        PACKAGE_VERSION="$target"
+        REQ="$PACKAGE==$target"
+        # The install's own cache may hold an index page from before $target was published.
+        refresh=1
+    fi
     if [ "$prev" = "$PACKAGE_VERSION" ]; then
         log "system install is current: $PACKAGE_VERSION"
         return 0
     fi
-    [ -z "$PYTHON_MIRROR" ] || export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
-    [ -z "$PACKAGE_INDEX" ] || export UV_DEFAULT_INDEX="$PACKAGE_INDEX"
     mkdir -p "$BIN_DIR" || fail 1 "cannot create $BIN_DIR"
+    if [ "$PACKAGE_VERSION" = latest ]; then
+        # First install, or a repair: takes the newest stable release uv resolves.
+        if uv_tool_install --prerelease disallow ${repair:+--reinstall} "$REQ" \
+            && PACKAGE_VERSION="$(installed_version)" && [ -n "$PACKAGE_VERSION" ]; then
+            log "system install ready: $PACKAGE_VERSION at $HARNESS_BIN"
+            return 0
+        fi
+        fail 1 "could not install the latest $PACKAGE, or $HARNESS_BIN doesn't report a version"
+    fi
     # A different version replaces the installed one without --force.
-    if uv_tool_install "$REQ" && [ "$(installed_version)" = "$PACKAGE_VERSION" ]; then
+    if uv_tool_install ${refresh:+--refresh-package "$PACKAGE"} ${repair:+--reinstall} "$REQ" \
+        && [ "$(installed_version)" = "$PACKAGE_VERSION" ]; then
         log "system install ready: $PACKAGE_VERSION at $HARNESS_BIN"
         return 0
     fi
