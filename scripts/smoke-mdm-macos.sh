@@ -246,6 +246,10 @@ cp "$(broken_links works "$LATEST_VERSION")"/*.whl "$(broken_links works 99.0.0r
 rc_only="$work/links-rc-only"
 mkdir -p "$rc_only"
 cp "$work/links-works-99.0.0rc1/coding_harness_tracing-99.0.0rc1-py3-none-any.whl" "$rc_only/"
+# A local index serving only that pre-release: replaces PyPI, where UV_FIND_LINKS only adds to it.
+mkdir -p "$rc_only/simple/coding-harness-tracing"
+echo '<a href="../../coding_harness_tracing-99.0.0rc1-py3-none-any.whl">coding_harness_tracing-99.0.0rc1-py3-none-any.whl</a>' \
+    >"$rc_only/simple/coding-harness-tracing/index.html"
 # new_log: the lines install.sh logged since the last mark_log.
 mark_log() { log_mark="$(wc -l <"$LOG")"; }
 new_log() { tail -n +"$((log_mark + 1))" "$LOG"; }
@@ -286,7 +290,7 @@ reports "$LATEST_VERSION" || die "after the repair, $BIN doesn't report $LATEST_
 
 step "latest with no stable release exits 1 and installs nothing"
 remove_tool
-expect_exit 1 latest "$rc_only" UV_NO_INDEX=1
+expect_exit 1 latest "$rc_only" ARIZE_MDM_PACKAGE_INDEX="file://$rc_only/simple"
 [[ -e /opt/arize/tools/coding-harness-tracing || -e "$BIN" ]] && die "latest with only pre-releases installed something"
 
 step "latest on a Mac with no install installs the newest stable release"
