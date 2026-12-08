@@ -7,6 +7,8 @@
 # Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
 #   alice alice@example.com
 # Blank lines and lines starting with # are ignored; the first line for a user wins.
+# Without a map entry, the only account on the Mac gets EMAIL from an MDM profile
+# plist (EMAIL_PLIST, Iru's Global Variables by default). One of the two sources is required.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -20,7 +22,7 @@ PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for M
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
 EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
-IRU_PLIST=""        # ARIZE_MDM_IRU_PLIST: Iru global variables plist
+EMAIL_PLIST=""      # ARIZE_MDM_EMAIL_PLIST: MDM profile plist with an EMAIL key; defaults to Iru's global variables
 PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed Python
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
@@ -34,7 +36,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
 : "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
-: "${IRU_PLIST:=${ARIZE_MDM_IRU_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
+: "${EMAIL_PLIST:=${ARIZE_MDM_EMAIL_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
 : "${PYTHON_MIRROR:=${UV_PYTHON_INSTALL_MIRROR:-}}"
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
@@ -146,6 +148,9 @@ preflight() {
 
     if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
         fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
+    fi
+    if [ -z "$EMAIL_MAP_FILE" ] && [ ! -f "$EMAIL_PLIST" ]; then
+        fail 2 "no email source: set EMAIL_MAP_FILE or deploy an MDM profile with an EMAIL key ($EMAIL_PLIST)"
     fi
 
     local h
@@ -325,28 +330,56 @@ system_install() {
 # ---------------------------------------------------------------------------
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
-# Returns 1 if dscl cannot list accounts.
+# Returns 1 if dscl cannot list accounts, or 2 if it cannot read one (the rest are still printed).
 list_users() {
     local accounts name uid home shell
     accounts="$(dscl . -list /Users UniqueID)" || return 1
-    printf '%s\n' "$accounts" | while read -r name uid; do
-        case "$name" in "" | _*) continue ;; esac
-        case "$uid" in "" | *[!0-9]*) continue ;; esac
-        [ "$uid" -ge 501 ] || continue
-        shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null | sed -n 's/^UserShell: *//p')"
-        case "$shell" in "" | */false | */nologin) continue ;; esac
-        # A value with spaces comes on the next line, indented by one space.
-        home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null \
-            | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-        [ -n "$home" ] && [ -d "$home" ] || continue
-        printf '%s\t%s\n' "$name" "$home"
-    done
+    printf '%s\n' "$accounts" | {
+        incomplete=0
+        while read -r name uid; do
+            case "$name" in "" | _*) continue ;; esac
+            case "$uid" in "" | *[!0-9]*) continue ;; esac
+            [ "$uid" -ge 501 ] || continue
+            shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null)" || { incomplete=1; continue; }
+            shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
+            case "$shell" in "" | */false | */nologin) continue ;; esac
+            home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null)" || { incomplete=1; continue; }
+            # A value with spaces comes on the next line, indented by one space.
+            home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
+            [ -n "$home" ] && [ -d "$home" ] || continue
+            printf '%s\t%s\n' "$name" "$home"
+        done
+        [ "$incomplete" = 0 ] || exit 2
+    }
 }
 
-# Prints user $1's email, or nothing. Sources: EMAIL_MAP_FILE.
+# Sets IRU_EMAIL and IRU_USER, the one account it goes to, from the plist and list_users output $1.
+pick_iru_user() {
+    IRU_EMAIL=""
+    IRU_USER=""
+    [ -f "$EMAIL_PLIST" ] || return 0
+    IRU_EMAIL="$("$PLISTBUDDY" -c "Print :EMAIL" "$EMAIL_PLIST" 2>/dev/null)" || IRU_EMAIL=""
+    [ -n "$IRU_EMAIL" ] || return 0
+    # The plist's USERNAME is the Iru username, not a macOS short name, so only a lone account qualifies.
+    local count
+    count="$(printf '%s\n' "$1" | grep -c .)"
+    if [ "$count" = 1 ]; then
+        IRU_USER="${1%%$(printf '\t')*}"
+    elif [ "$count" -gt 1 ]; then
+        log "not using the Iru email: $count user accounts, so the assigned user is unknown"
+    fi
+}
+
+# Prints user $1's email, or nothing. The map file wins; then the Iru email for IRU_USER only.
 email_for() {
-    [ -n "$EMAIL_MAP_FILE" ] || return 0
-    awk -v user="$1" '{ sub(/\r$/, "") } /^[ \t]*(#|$)/ { next } $1 == user { print $2; exit }' "$EMAIL_MAP_FILE"
+    local email=""
+    if [ -n "$EMAIL_MAP_FILE" ]; then
+        email="$(awk -v user="$1" '{ sub(/\r$/, "") } /^[ \t]*(#|$)/ { next } $1 == user { print $2; exit }' "$EMAIL_MAP_FILE")"
+    fi
+    if [ -z "$email" ] && [ -n "$IRU_USER" ] && [ "$1" = "$IRU_USER" ]; then
+        email="$IRU_EMAIL"
+    fi
+    [ -z "$email" ] || echo "$email"
 }
 
 # True if $1 has one @, not at either end, and no quote or backslash.
@@ -406,10 +439,19 @@ setup_harnesses() {
 
 # Sets up every real account with an email; returns 1 if any user failed.
 setup_users() {
-    local users user home email rc=0 found=0
-    users="$(list_users)" || fail 1 "cannot list user accounts"
+    local users user home email rc=0 found=0 lookup=0
+    users="$(list_users)" || lookup=$?
+    [ "$lookup" != 1 ] || fail 1 "cannot list user accounts"
     if [ ! -d "$CREDENTIALS_DIR" ]; then
         mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
+    fi
+    if [ "$lookup" = 0 ]; then
+        pick_iru_user "$users"
+    else
+        # A missing account could be the only other one, so no account can be the lone one.
+        IRU_USER=""
+        log "error: cannot read every user account; not using the Iru email" >&2
+        rc=1
     fi
     while IFS="$(printf '\t')" read -r user home; do
         [ -n "$user" ] || continue
