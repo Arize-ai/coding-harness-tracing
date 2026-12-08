@@ -115,25 +115,27 @@ expect_uninstall() {
     [[ "$rc" == "$1" ]] || { tail -n 30 "$LOG" >&2; die "uninstall.sh exited $rc, expected $1"; }
 }
 
-# broken_links KIND: a folder holding a $BROKEN_VERSION build of $WHEEL that fails to resolve
-# (unresolvable), installs but fails to run (crashes), or prints its version and then exits 3
-# (lies), next to $WHEEL itself.
+# broken_links KIND [VERSION]: a folder holding a VERSION (default $BROKEN_VERSION) build of
+# $WHEEL that fails to resolve (unresolvable), installs but fails to run (crashes), prints its
+# version and then exits 3 (lies), or works (works), next to $WHEEL itself.
 broken_links() {
-    local kind="$1" tmp="$work/rebuild-$1" out="$work/links-$1" info
+    local kind="$1" version="${2:-$BROKEN_VERSION}" info
+    local tmp="$work/rebuild-$kind-$version" out="$work/links-$kind-$version"
     mkdir -p "$tmp" "$out"
     (cd "$tmp" && unzip -q "$WHEEL")
     info="$(ls -d "$tmp"/*.dist-info)"
-    mv "$info" "$tmp/coding_harness_tracing-$BROKEN_VERSION.dist-info"
-    info="$tmp/coding_harness_tracing-$BROKEN_VERSION.dist-info"
-    awk -v v="$BROKEN_VERSION" -v kind="$kind" '
+    mv "$info" "$tmp/coding_harness_tracing-$version.dist-info"
+    info="$tmp/coding_harness_tracing-$version.dist-info"
+    awk -v v="$version" -v kind="$kind" '
         /^Version: / { print "Version: " v; if (kind == "unresolvable") print "Requires-Dist: arize-mdm-no-such-package"; next }
         { print }' "$info/METADATA" >"$info/METADATA.new"
     mv "$info/METADATA.new" "$info/METADATA"
     case "$kind" in
         crashes) echo 'raise SystemExit(3)' >"$tmp/core/cli.py" ;;
-        lies) printf 'import sys\nprint("arize-harness %s")\nsys.exit(3)\n' "$BROKEN_VERSION" >"$tmp/core/cli.py" ;;
+        lies) printf 'import sys\nprint("arize-harness %s")\nsys.exit(3)\n' "$version" >"$tmp/core/cli.py" ;;
+        works) printf 'version = __version__ = "%s"\n' "$version" >"$tmp/core/_version.py" ;;
     esac
-    (cd "$tmp" && zip -qrX "$out/coding_harness_tracing-$BROKEN_VERSION-py3-none-any.whl" .)
+    (cd "$tmp" && zip -qrX "$out/coding_harness_tracing-$version-py3-none-any.whl" .)
     cp "$WHEEL" "$out/"
     echo "$out"
 }
@@ -167,7 +169,7 @@ expect_exit 2 "$VERSION" "$work/links" ARIZE_MDM_EMAIL_MAP_FILE=
 grep -q "no email source" "$LOG" || die "no email source wasn't reported"
 installed && die "a missing email source left files behind"
 expect_exit 2 0.1.0-rc1 "$work/links"
-grep -q "PACKAGE_VERSION must be a normalized version" "$LOG" || die "a non-normalized version wasn't rejected"
+grep -q 'PACKAGE_VERSION must be "latest" or a normalized version' "$LOG" || die "a non-normalized version wasn't rejected"
 installed && die "a non-normalized version left files behind"
 
 step "a uv that doesn't match the pinned checksum exits 1 and installs nothing"
@@ -269,6 +271,82 @@ before_log="$(wc -l <"$LOG")"
 expect_exit 1 "$BROKEN_VERSION" "$(broken_links lies)"
 tail -n +"$((before_log + 1))" "$LOG" | grep -q "restored the previous $VERSION" || die "the previous version wasn't restored"
 reports "$VERSION" || die "after the failed upgrade, $BIN doesn't report $VERSION"
+
+# Stable versions above anything on PyPI, so "latest" resolves to these builds.
+LATEST_VERSION="98.0.0"
+latest="$work/links-latest"
+mkdir -p "$latest"
+cp "$(broken_links works "$LATEST_VERSION")"/*.whl "$(broken_links works 99.0.0rc1)"/*.whl "$latest/"
+# Only a pre-release: $WHEEL itself is stable when CI builds a stable tag.
+rc_only="$work/links-rc-only"
+mkdir -p "$rc_only"
+cp "$work/links-works-99.0.0rc1/coding_harness_tracing-99.0.0rc1-py3-none-any.whl" "$rc_only/"
+# A local index serving only that pre-release: replaces PyPI, where UV_FIND_LINKS only adds to it.
+mkdir -p "$rc_only/simple/coding-harness-tracing"
+echo '<a href="../../coding_harness_tracing-99.0.0rc1-py3-none-any.whl">coding_harness_tracing-99.0.0rc1-py3-none-any.whl</a>' \
+    >"$rc_only/simple/coding-harness-tracing/index.html"
+# new_log: the lines install.sh logged since the last mark_log.
+mark_log() { log_mark="$(wc -l <"$LOG")"; }
+new_log() { tail -n +"$((log_mark + 1))" "$LOG"; }
+
+step "latest installs the newest stable release, skipping pre-releases"
+expect_exit 0 latest "$latest"
+reports "$LATEST_VERSION" || die "latest didn't install $LATEST_VERSION"
+
+step "a latest re-run changes nothing"
+before="$(snapshot)"
+mark_log
+expect_exit 0 latest "$latest"
+new_log | grep -q "system install is current: $LATEST_VERSION" || die "the latest re-run reinstalled"
+[[ "$(snapshot)" == "$before" ]] || die "the latest re-run changed files"
+
+step "latest with the index unreachable warns, exits 0 and keeps $LATEST_VERSION"
+mark_log
+expect_exit 0 latest "$latest" ARIZE_MDM_PACKAGE_INDEX=http://127.0.0.1:9/simple
+new_log | grep -q "could not resolve the latest .*; kept $LATEST_VERSION" || die "offline latest didn't warn"
+reports "$LATEST_VERSION" || die "offline latest changed the installed version"
+
+step "latest that resolves older than the installed $LATEST_VERSION warns and keeps it"
+mark_log
+expect_exit 0 latest "$(broken_links works 97.0.0)"
+new_log | grep -q "is older than the installed $LATEST_VERSION; kept $LATEST_VERSION" || die "latest didn't refuse the downgrade"
+reports "$LATEST_VERSION" || die "latest downgraded $LATEST_VERSION"
+
+# remove_tool: drops the system install's tool and links, keeping uv and its Python.
+remove_tool() { sudo rm -rf /opt/arize/tools/coding-harness-tracing /usr/local/bin/arize-[a-z]*; }
+
+step "latest repairs an install whose --version fails"
+echo 'raise SystemExit(3)' | sudo tee "$(dirname "$PY")/../lib/python3.12/site-packages/core/cli.py" >/dev/null
+reports "$LATEST_VERSION" && die "the broken install still reports a version"
+mark_log
+expect_exit 0 latest "$latest"
+new_log | grep -q "system install ready: $LATEST_VERSION" || die "latest didn't reinstall the broken install"
+reports "$LATEST_VERSION" || die "after the repair, $BIN doesn't report $LATEST_VERSION"
+
+step "latest with no stable release exits 1 and installs nothing"
+remove_tool
+expect_exit 1 latest "$rc_only" ARIZE_MDM_PACKAGE_INDEX="file://$rc_only/simple"
+[[ -e /opt/arize/tools/coding-harness-tracing || -e "$BIN" ]] && die "latest with only pre-releases installed something"
+
+step "latest on a Mac with no install installs the newest stable release"
+mark_log
+expect_exit 0 latest "$latest"
+new_log | grep -q "system install ready: $LATEST_VERSION" || die "the first latest install didn't report $LATEST_VERSION"
+reports "$LATEST_VERSION" || die "the first latest install didn't install $LATEST_VERSION"
+
+step "a latest that installs but doesn't run exits 1 and restores $LATEST_VERSION"
+cp "$work/links-crashes-$BROKEN_VERSION/coding_harness_tracing-$BROKEN_VERSION-py3-none-any.whl" "$latest/"
+mark_log
+expect_exit 1 latest "$latest"
+new_log | grep -q "restored the previous $LATEST_VERSION" || die "latest didn't restore $LATEST_VERSION"
+reports "$LATEST_VERSION" || die "after the failed latest, $BIN doesn't report $LATEST_VERSION"
+
+POST_VERSION="$LATEST_VERSION.post1"
+step "latest upgrades $LATEST_VERSION to its post-release $POST_VERSION"
+mark_log
+expect_exit 0 latest "$(broken_links works "$POST_VERSION")"
+new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't upgrade to $POST_VERSION"
+reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
 
 step "uninstall removes every user's setup, the credentials and the system install"
 expect_uninstall 0
