@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# MDM install smoke test: runs scripts/mdm/macos/install.sh as real root on a
-# fresh Mac with two test users, then checks the system install and each user's
-# credentials and harness setup. CI's mdm-macos job runs this script.
+# MDM smoke test: runs scripts/mdm/macos/install.sh as real root on a fresh Mac
+# with two test users, checks the system install and each user's credentials and
+# harness setup, then runs uninstall.sh and checks nothing is left. CI's
+# mdm-macos job runs this script.
 #
 #   scripts/smoke-mdm-macos.sh <wheel>
 #
@@ -30,6 +31,7 @@ sudo -n true 2>/dev/null || { echo "smoke-mdm: needs passwordless sudo" >&2; exi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/mdm/macos/install.sh"
+UNINSTALL="$ROOT/scripts/mdm/macos/uninstall.sh"
 # Every harness install.sh accepts, without the claude alias. copilot isn't one: its hooks are
 # per repository, so a per-user MDM setup can't trace it.
 HARNESSES="$(sed -n 's/^SUPPORTED_HARNESSES="\(.*\)"$/\1/p' "$SCRIPT" | tr ' ' '\n' | grep -vx claude | xargs)"
@@ -99,6 +101,14 @@ expect_exit() {
     [[ "$rc" == "$want" ]] || { tail -n 30 "$LOG" >&2; die "install.sh exited $rc, expected $want"; }
 }
 
+# expect_uninstall CODE: runs uninstall.sh as root, appending its output to $LOG.
+expect_uninstall() {
+    local rc=0
+    echo "--- uninstall.sh" >>"$LOG"
+    sudo /bin/bash "$UNINSTALL" >>"$LOG" 2>&1 || rc=$?
+    [[ "$rc" == "$1" ]] || { tail -n 30 "$LOG" >&2; die "uninstall.sh exited $rc, expected $1"; }
+}
+
 # broken_links KIND [VERSION]: a folder holding a VERSION (default $BROKEN_VERSION) build of
 # $WHEEL that fails to resolve (unresolvable), installs but fails to run (crashes), prints its
 # version and then exits 3 (lies), or works (works), next to $WHEEL itself.
@@ -144,6 +154,11 @@ for user in $USERS; do
 done
 cp -R "$ROOT/core" "$ROOT/tracing" "$ROOT/scripts" "$checks/"
 chmod -R a+rX "$checks"
+
+step "uninstall.sh uses install.sh's paths"
+paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|CACHE_DIR|BIN_DIR|HARNESS_BIN|CREDENTIALS_DIR)=/p' "$1" | sort; }
+[[ "$(paths "$SCRIPT")" == "$(paths "$UNINSTALL")" ]] || die "uninstall.sh's paths differ from install.sh's"
+[[ "$(paths "$UNINSTALL" | wc -l | tr -d ' ')" == 7 ]] || die "uninstall.sh is missing a path"
 
 step "a missing input exits 2 and installs nothing"
 expect_exit 2 "$VERSION" "$work/links" ARIZE_API_KEY=
@@ -293,6 +308,19 @@ mark_log
 expect_exit 0 latest "$(broken_links works "$POST_VERSION")"
 new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't upgrade to $POST_VERSION"
 reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
+
+step "uninstall removes every user's setup, the credentials and the system install"
+expect_uninstall 0
+for user in $USERS; do
+    sudo test -e "/Users/$user/.arize/harness" && die "$user's ~/.arize/harness is left"
+    sudo grep -rlF "$BIN" "/Users/$user" --exclude-dir=Library >/dev/null 2>&1 && die "$user has a hook left that runs $BIN"
+done
+sudo test -e "$CREDS" && die "$CREDS is left"
+installed && die "the system install is left"
+
+step "a second uninstall exits 0"
+expect_uninstall 0
+grep -q "skipping per-user uninstall" "$LOG" || die "the second uninstall didn't skip the users"
 
 step "the API key is never printed"
 grep -qF -e "$KEY" -e "$NEW_KEY" "$LOG" && die "install.sh printed the API key"
