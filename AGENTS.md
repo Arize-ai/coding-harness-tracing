@@ -16,7 +16,11 @@ This Python project traces AI coding harnesses. It exports telemetry to Arize AX
 - For installer and updater changes, preserve a working installation on failure. Propagate errors. Test upgrades. Inject failures during replacement. Assert a nonzero exit status. Assert that the prior installation remains usable or that the installer restores it. Check both platform implementations when they share behavior.
 - For shell scripts, quote path and argument expansions. Create temporary files with `mktemp`. Remove temporary files on failure and on success. Check critical command failures explicitly. Also check failures inside functions that conditionals call, where Bash may suppress `set -e`.
 - Keep credentials and raw unknown arguments out of diagnostic messages. Honor the prompt logging setting when recording prompt text. When changing logging or diagnostics, test with distinctive prompt, credential, and unknown-argument values. Assert that disabled prompt logging excludes the prompt from logs and spans. Assert that diagnostics exclude credentials and raw unknown arguments.
-- Write comments for constraints and non-obvious decisions. Update user-facing documentation when commands, configuration, defaults, or failure behavior change. Check that examples match the implemented behavior.
+- Update user-facing documentation when commands, configuration, defaults, or failure behavior change. Check that examples match the implemented behavior.
+
+## Span attributes
+
+When adding or changing span attributes, consult the [OpenInference semantic conventions](https://openinf.dev/spec/attributes/semantic-conventions.html) first and follow applicable patterns before introducing project-specific ones. This includes multimodal content such as images and PDFs.
 
 ## Checks
 
