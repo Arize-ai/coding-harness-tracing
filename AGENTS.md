@@ -11,7 +11,7 @@ This Python project traces AI coding harnesses and exports telemetry to Arize AX
 
 ## Change safely
 
-- For hook lifecycle changes, test repeated and concurrent events, missing IDs, delayed transcript writes, and resumed sessions where relevant. Keep each turn's response and usage on the correct span and avoid duplicate terminal spans.
+- For hook lifecycle changes, test repeated, concurrent, and out-of-order events, missing IDs, delayed transcript writes, and resumed sessions where relevant. Check that an early end event cannot close a span before its full input, response, and usage are captured. Keep each turn's data on the correct span and avoid duplicate terminal spans.
 - When modifying user configuration or installed files, preserve user-owned content and verify ownership before changing or removing it. Protect the full read-modify-write operation against concurrent setup or uninstall.
 - For installer and updater changes, preserve a working installation on failure, propagate errors, and exercise upgrade and rollback paths. Check both platform implementations when behavior is shared.
 - For shell scripts, quote path and argument expansions, create temporary files with `mktemp`, and clean them up on failure as well as success. Check critical command failures explicitly, including inside functions called by conditionals where Bash may suppress `set -e`.
