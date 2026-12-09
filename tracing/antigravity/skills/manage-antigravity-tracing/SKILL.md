@@ -196,9 +196,9 @@ Turn boundaries come from the transcript's `USER_INPUT` records (the ground-trut
 
 **Stop output contract:** the Stop hook prints exactly `{}` to stdout. It never emits `{"decision": "continue"}` (which would force the agent loop to re-enter and produce an infinite loop).
 
-### Token counts are intentionally omitted
+### Token counts
 
-Antigravity withholds per-turn token usage from every local surface (transcript, SQLite store, CLI logs, hook payloads). This was verified empirically. The harness deliberately leaves `llm.token_count.*` attributes unset -- absent reads correctly in Arize, while zeros would look like a bug. Tokens are not recovered by intercepting network traffic.
+When Antigravity writes `input_tokens`, `output_tokens`, and `cache_read_tokens` on `PLANNER_RESPONSE` transcript records, the harness emits `llm.token_count.prompt` (`input_tokens + cache_read_tokens`), `llm.token_count.completion`, `llm.token_count.total`, and (when non-zero) `llm.token_count.prompt_details.cache_read`. On older Antigravity transcripts that omit token fields, `llm.token_count.*` attributes are left unset rather than reported as 0.
 
 ## Troubleshoot
 
@@ -216,5 +216,5 @@ Common issues and fixes for Antigravity:
 | Wrong project name | Set `harnesses.antigravity.project_name` in `~/.arize/harness/config.json` (default: `"antigravity"`) |
 | Spans missing user attribution | Set `ARIZE_USER_ID` env var before launching Antigravity |
 | Tracing not toggling | Ensure `ARIZE_TRACE_ENABLED` is exported in your shell, not just set |
-| Token counts missing | Expected -- Antigravity does not expose per-turn token usage on any local surface, so the harness intentionally leaves token attributes unset |
+| Token counts missing | Check whether `PLANNER_RESPONSE` records in `transcript_full.jsonl` include `input_tokens`/`output_tokens` (older Antigravity versions omit them, so token attributes stay unset) |
 | Transcript not found | The Stop handler reads `transcriptPath` from hook stdin. Confirm the path resolves and the file is non-empty: `tail -5 "$(jq -r .transcriptPath < /tmp/stop-payload.json)"` |
