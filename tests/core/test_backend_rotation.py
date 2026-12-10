@@ -11,7 +11,7 @@ import pytest
 
 from core.setup import runner
 from tests._pyproject import REPO_ROOT
-from tests.core.test_cli_commands import _cli, _config, _home, _run
+from tests.core.test_cli_commands import _cli, _config, _home, _run, creds_env
 
 ARIZE = "ARIZE_BACKEND=arize\nARIZE_API_KEY=key-1\nARIZE_SPACE_ID=space-1\nARIZE_OTLP_ENDPOINT=otlp.test:443\n"
 PHOENIX_KEY_WARNING = (
@@ -21,9 +21,7 @@ PHOENIX_KEY_WARNING = (
 
 
 def _setup(home: Path, creds: str, *args: str, **env: str):
-    path = home / f"creds-{len(list(home.glob('creds-*')))}.env"
-    path.write_text(creds)
-    return _cli(home, "setup", "claude", "-y", *args, ARIZE_ENV_FILE=str(path), **env)
+    return _cli(home, "setup", "claude", "-y", *args, **{**creds_env(creds), **env})
 
 
 def _files(home: Path) -> dict:
@@ -64,11 +62,11 @@ def test_keys_are_replaced_and_the_rest_is_kept(home):
 
 
 @pytest.mark.parametrize("keep", [{}, {"ARIZE_KEEP_SAVED_BACKEND": "1"}], ids=["replace", "keep"])
-def test_env_file_project_name_replaces_saved_project(home, keep):
+def test_project_name_env_keeps_saved_project(home, keep):
     result = _setup(home, ARIZE.replace("key-1", "key-2") + "ARIZE_PROJECT_NAME=new-proj\n", **keep)
     assert result.returncode == 0, result.stdout + result.stderr
     entry = _config(home)["harnesses"]["claude-code"]
-    assert entry["project_name"] == "new-proj"
+    assert entry["project_name"] == "saved-project"
     assert entry["api_key"] == ("key-1" if keep else "key-2")
 
 
@@ -176,10 +174,9 @@ ENTRY_POINTS = {
 )
 def test_missing_backend_fails_and_leaves_home_unchanged(tmp_path, make_home, harness, folder, entry):
     home = make_home(tmp_path)
-    creds = tmp_path / "rotate.env"
-    creds.write_text("ARIZE_API_KEY=key-2\nARIZE_SPACE_ID=space-2\n")
+    creds = creds_env("ARIZE_API_KEY=key-2\nARIZE_SPACE_ID=space-2\n")
     before = _whole_tree(home)
-    result = _run(home, ENTRY_POINTS[entry](harness, folder), ARIZE_ENV_FILE=str(creds), ARIZE_NONINTERACTIVE="1")
+    result = _run(home, ENTRY_POINTS[entry](harness, folder), **creds, ARIZE_NONINTERACTIVE="1")
     assert result.returncode == 1, result.stdout + result.stderr
     assert "needs ARIZE_BACKEND (or --backend)" in result.stderr
     assert _whole_tree(home) == before
@@ -196,12 +193,10 @@ PHOENIX_NO_KEY = "ARIZE_BACKEND=phoenix\nPHOENIX_ENDPOINT=http://phoenix.test:60
 
 
 def test_quiet_preflight_prints_no_backend_lines(home, tmp_path):
-    creds = tmp_path / "quiet.env"
-    creds.write_text(PHOENIX_NO_KEY)
     result = _run(
         home,
         [sys.executable, "-m", "core.setup", "preflight", "claude"],
-        ARIZE_ENV_FILE=str(creds),
+        **creds_env(PHOENIX_NO_KEY),
         ARIZE_NONINTERACTIVE="1",
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -325,10 +320,10 @@ def test_backend_ax_selects_arize(tmp_path):
 
 
 def test_unknown_backend_exits_and_writes_nothing(home, tmp_path):
-    creds = tmp_path / "phx.env"
-    creds.write_text("ARIZE_BACKEND=phx\nPHOENIX_ENDPOINT=http://phoenix.test:6006\n")
     before = _whole_tree(home)
-    result = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=str(creds))
+    result = _cli(
+        home, "setup", "claude", "-y", **creds_env("ARIZE_BACKEND=phx\nPHOENIX_ENDPOINT=http://phoenix.test:6006\n")
+    )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Unknown ARIZE_BACKEND 'phx'" in result.stderr
     assert _whole_tree(home) == before
@@ -341,8 +336,8 @@ def test_empty_arize_endpoint_uses_the_default(home):
     assert _config(home)["harnesses"]["claude-code"]["endpoint"] == "otlp.arize.com:443"
 
 
-def test_env_file_backend_beats_the_exported_one(tmp_path):
+def test_backend_flag_beats_the_exported_one(tmp_path):
     home = _home(tmp_path)
-    result = _setup(home, "ARIZE_BACKEND=phoenix\nPHOENIX_ENDPOINT=http://phoenix.test:6006\n", ARIZE_BACKEND="arize")
+    result = _setup(home, "ARIZE_BACKEND=arize\nPHOENIX_ENDPOINT=http://phoenix.test:6006\n", "--backend", "phoenix")
     assert result.returncode == 0, result.stdout + result.stderr
     assert _config(home)["harnesses"]["claude-code"]["target"] == "phoenix"

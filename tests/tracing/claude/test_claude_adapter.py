@@ -146,7 +146,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         cfg = {"harnesses": {"claude-code": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(claude_state_dir, "proj-config")
@@ -161,7 +161,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         monkeypatch.setenv("PHOENIX_PROJECT", "from-phoenix-env")
         cfg = {"harnesses": {"claude-code": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(claude_state_dir, "proj-phoenix-env")
@@ -175,7 +175,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
         monkeypatch.setenv("ARIZE_PROJECT_NAME", "claude-code")  # installer's baked default
         cfg = {"harnesses": {"claude-code": {"project_name": "my-phoenix-project", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(claude_state_dir, "proj-arize-ignored")

@@ -518,10 +518,9 @@ def _other_harness_modules(modules: set[str], harness_package: str) -> set[str]:
 
 
 class TestStartupImports:
-    def test_list_imports_no_harness_and_no_dotenv(self, tmp_path) -> None:
+    def test_list_imports_no_harness_and_no_json5(self, tmp_path) -> None:
         modules = _modules_loaded_by(["hook", "--list"], "", tmp_path)
         assert not {m for m in modules if m.startswith("tracing")}
-        assert "dotenv" not in modules
         assert "json5" not in modules
         assert "core.setup" not in modules
 
@@ -529,7 +528,6 @@ class TestStartupImports:
         modules = _modules_loaded_by(["hook", "nope"], "", tmp_path)
         assert not {m for m in modules if m.startswith("tracing")}
         assert "core.common" not in modules
-        assert "dotenv" not in modules
         assert "json5" not in modules
 
     def test_claude_hook_imports_only_claude(self, tmp_path) -> None:
@@ -537,7 +535,6 @@ class TestStartupImports:
         modules = _modules_loaded_by(["hook", "claude", "stop"], json.dumps(payload), tmp_path)
         assert "tracing.claude_code.hooks.handlers" in modules
         assert _other_harness_modules(modules, "claude_code") == set()
-        assert "dotenv" not in modules
         assert "json5" not in modules
         assert "core.setup" not in modules
 
@@ -545,5 +542,4 @@ class TestStartupImports:
         modules = _modules_loaded_by(["hook", "gemini", "before-tool"], "{}", tmp_path)
         assert "tracing.gemini.hooks.handlers" in modules
         assert _other_harness_modules(modules, "gemini") == set()
-        assert "dotenv" not in modules
         assert "json5" not in modules

@@ -21,6 +21,7 @@ import pytest
 from core.constants import HARNESSES
 from tests._pyproject import REPO_ROOT, package_data
 from tests.core.test_assets import assert_equals_source_except_hook_command
+from tests.core.test_cli_commands import creds_env
 
 pytestmark = [
     pytest.mark.slow,
@@ -72,7 +73,7 @@ def wheel_dir(tmp_path_factory) -> Path:
     out = tmp_path_factory.mktemp("wheels")
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION="9.9.9")
     _run(["uv", "build", "--quiet", "--wheel", "--out-dir", str(out), str(src)], src, env)
-    for project in ("python-dotenv", "json5"):
+    for project in ("json5",):
         _dist_wheel(project, out)
     return out
 
@@ -105,7 +106,6 @@ def tool(wheel_dir, tmp_path_factory):
     home = root / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir()
-    (home / "creds.env").write_text(CREDS)
     env = {
         k: v
         for k, v in os.environ.items()
@@ -125,7 +125,7 @@ def tool(wheel_dir, tmp_path_factory):
         UV_CACHE_DIR=str(root / "cache"),
         UV_PYTHON_DOWNLOADS="never",
         NO_COLOR="1",
-        ARIZE_ENV_FILE=str(home / "creds.env"),
+        **creds_env(CREDS),
     )
     _run(
         [

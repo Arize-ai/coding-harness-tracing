@@ -1,7 +1,7 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
-# Installs a checksum-verified uv and a system-wide arize-harness, then sets up
-# the listed harnesses for every user account that has an email.
+# Installs a checksum-verified uv and a system-wide arize-harness, writes the system
+# config for the one user account that has an email, and sets up the listed harnesses for it.
 # Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
 #
 # Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
@@ -9,6 +9,7 @@
 # Blank lines and lines starting with # are ignored; the first line for a user wins.
 # Without a map entry, the only account on the Mac gets EMAIL from an MDM profile
 # plist (EMAIL_PLIST, Iru's Global Variables by default). One of the two sources is required.
+# One email per Mac: the system config holds one user ID and only that account can read it.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -57,7 +58,6 @@ SUPPORTED_HARNESSES="claude claude-code codex cursor gemini antigravity opencode
 
 # Set only by tests.
 SYSTEM_ROOT="${ARIZE_MDM_SYSTEM_ROOT:-}"
-CREDENTIALS_DIR="${ARIZE_MDM_CREDENTIALS_DIR:-$SYSTEM_ROOT/Library/Application Support/Arize/harness}"
 PLISTBUDDY="${ARIZE_MDM_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 
 ARIZE_DIR="$SYSTEM_ROOT/opt/arize"
@@ -137,14 +137,6 @@ preflight() {
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
 
-    # Values go single-quoted into each credentials file.
-    local v
-    for v in "$API_KEY" "$SPACE_ID" "$OTLP_ENDPOINT" "$LOG_PROMPTS" "$LOG_TOOL_DETAILS" "$LOG_TOOL_CONTENT"; do
-        case "$v" in
-            *"'"* | *\\* | *"
-"*) fail 2 "API key, space ID, endpoint and ARIZE_LOG_* values can't contain quotes, backslashes or line breaks" ;;
-        esac
-    done
 
     if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
         fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
@@ -326,7 +318,7 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Per-user setup: a credentials file and `arize-harness setup` for each user.
+# Setup: the system config, then `arize-harness setup --scope system` for the user with the email.
 # ---------------------------------------------------------------------------
 
 # Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
@@ -391,44 +383,31 @@ usable_email() {
     return 1
 }
 
-# Writes user $1's credentials file for email $2 unless it is already current.
-write_credentials() {
-    local user="$1" email="$2"
-    local file="$CREDENTIALS_DIR/$user.env" tmp="$CREDENTIALS_DIR/.$user.env.new"
-    rm -f "$tmp"
-    # Staged in the root-only credentials folder, where uninstall.sh finds it if this run is killed.
-    (
-        # Chained with &&: set -e has no effect in a subshell tested by ||.
-        umask 077 && exec >"$tmp" \
-            && echo "ARIZE_BACKEND=arize" \
-            && echo "ARIZE_API_KEY='$API_KEY'" \
-            && echo "ARIZE_SPACE_ID='$SPACE_ID'" \
-            && { [ -z "$OTLP_ENDPOINT" ] || echo "ARIZE_OTLP_ENDPOINT='$OTLP_ENDPOINT'"; } \
-            && echo "ARIZE_USER_ID='$email'" \
-            && { [ -z "$LOG_PROMPTS" ] || echo "ARIZE_LOG_PROMPTS='$LOG_PROMPTS'"; } \
-            && { [ -z "$LOG_TOOL_DETAILS" ] || echo "ARIZE_LOG_TOOL_DETAILS='$LOG_TOOL_DETAILS'"; } \
-            && { [ -z "$LOG_TOOL_CONTENT" ] || echo "ARIZE_LOG_TOOL_CONTENT='$LOG_TOOL_CONTENT'"; }
-    ) || { rm -f "$tmp"; return 1; }
-    if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s "$tmp" "$file" \
-        && [ "$(stat -f '%Su:%Sg %Lp' "$file")" = "root:wheel 400" ] \
-        && [ "$(ls -led "$file" | sed -n 's/^ *[0-9][0-9]*: //p')" = "user:$user allow read" ]; then
-        rm -f "$tmp"
-        return 0
-    fi
-    # Owner, mode and ACL go on after the move, which replaces the file; until then only root can read it.
-    mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
-    chown root:wheel "$file" && chmod 0400 "$file" && chmod -N "$file" && chmod +a "$user allow read" "$file" \
-        || return 1
-    log "wrote credentials for $user"
-}
-
-# Runs `arize-harness setup <harness> -y` as user $1 (home $2) for each listed harness.
-setup_harnesses() {
-    local user="$1" home="$2" h rc=0
+# Writes the system config, readable by user $1, with email $2 as its user ID.
+write_system_config() {
+    local user="$1" email="$2" h
     set -f
     for h in $HARNESS_LIST; do
-        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" ARIZE_ENV_FILE="$CREDENTIALS_DIR/$user.env" \
-            "$HARNESS_BIN" setup "$h" -y </dev/null); then
+        if ! env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
+            ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$email" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
+            ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
+            "$HARNESS_BIN" setup "$h" -y --scope system --reader "$user" </dev/null; then
+            set +f
+            return 1
+        fi
+    done
+    set +f
+}
+
+# Runs `arize-harness setup <harness> -y --scope system` as user $1 (home $2) for each listed harness.
+setup_harnesses() {
+    local user="$1" home="$2" h rc=0
+    if [ -e "$home/.arize/harness/config.json" ]; then
+        log "$user has $home/.arize/harness/config.json, so their hooks ignore the system config until it is removed"
+    fi
+    set -f
+    for h in $HARNESS_LIST; do
+        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" "$HARNESS_BIN" setup "$h" -y --scope system </dev/null); then
             log "error: setup $h failed for $user" >&2
             rc=1
         fi
@@ -437,14 +416,11 @@ setup_harnesses() {
     return "$rc"
 }
 
-# Sets up every real account with an email; returns 1 if any user failed.
+# Sets up the one real account with an email; returns 1 if it failed or more than one account has an email.
 setup_users() {
-    local users user home email rc=0 found=0 lookup=0
+    local users user home email rc=0 found=0 lookup=0 picked="" picked_home="" picked_email=""
     users="$(list_users)" || lookup=$?
     [ "$lookup" != 1 ] || fail 1 "cannot list user accounts"
-    if [ ! -d "$CREDENTIALS_DIR" ]; then
-        mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
-    fi
     if [ "$lookup" = 0 ]; then
         pick_iru_user "$users"
     else
@@ -466,16 +442,23 @@ setup_users() {
             rc=1
             continue
         fi
-        if ! write_credentials "$user" "$email"; then
-            log "error: cannot write credentials for $user" >&2
-            rc=1
-            continue
+        if [ -n "$picked" ]; then
+            log "error: $picked and $user both have an email; the system config holds one, so neither is set up" >&2
+            return 1
         fi
-        setup_harnesses "$user" "$home" || rc=1
+        picked="$user"
+        picked_home="$home"
+        picked_email="$email"
     done <<EOF_USERS
 $users
 EOF_USERS
     [ "$found" = 1 ] || log "no user accounts found"
+    [ -n "$picked" ] || return "$rc"
+    if ! write_system_config "$picked" "$picked_email"; then
+        log "error: cannot write the system config for $picked" >&2
+        return 1
+    fi
+    setup_harnesses "$picked" "$picked_home" || rc=1
     return "$rc"
 }
 

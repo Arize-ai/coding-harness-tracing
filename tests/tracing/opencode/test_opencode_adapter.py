@@ -225,7 +225,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         cfg = {"harnesses": {"opencode": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(opencode_state_dir, "proj-config")

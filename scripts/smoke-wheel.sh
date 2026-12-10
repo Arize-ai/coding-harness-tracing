@@ -4,7 +4,7 @@
 #
 #   scripts/smoke-wheel.sh <wheel> [<dependency wheel dir>]
 #
-# A dependency wheel dir (holding python-dotenv and json5) means no network. Exits 0 when
+# A dependency wheel dir (holding json5) means no network. Exits 0 when
 # every check passes, 1 naming each failed harness and check, 2 on bad arguments.
 #
 #   UV_PYTHON=3.11  install with this Python
@@ -42,7 +42,7 @@ version="${version%%-*}"
 
 command -v uv >/dev/null || die "uv not found on PATH. Install it: https://docs.astral.sh/uv/"
 if [[ -n "$deps" ]]; then
-    for dep in python_dotenv json5; do
+    for dep in json5; do
         compgen -G "$deps/$dep-*.whl" >/dev/null ||
             die "dependency wheel dir $deps has no ${dep//_/-} wheel"
     done
@@ -78,8 +78,6 @@ export UV_TOOL_DIR="$work/tools" UV_TOOL_BIN_DIR="$work/bin"
 offline=()
 [[ -n "$deps" ]] && offline=(--offline --no-index --find-links "$deps")
 
-printf '%s\n' ARIZE_API_KEY=ci-not-a-real-key ARIZE_SPACE_ID=ci-space > "$work/creds.env"
-
 # The checks import this checkout's core, so they need its dependencies.
 uv venv --quiet --python "$py" "$work/checker" || die "could not create the checker venv"
 uv pip install --quiet --python "$work/checker/bin/python" ${offline[@]+"${offline[@]}"} -r "$ROOT/pyproject.toml" ||
@@ -113,7 +111,7 @@ fresh() {
     : > "$log"
 }
 ah() {
-    (cd "$proj" && HOME="$home" ARIZE_ENV_FILE="$work/creds.env" "$cmd" "$@" < /dev/null) >> "$log" 2>&1
+    (cd "$proj" && HOME="$home" ARIZE_API_KEY=ci-not-a-real-key ARIZE_SPACE_ID=ci-space "$cmd" "$@" < /dev/null) >> "$log" 2>&1
 }
 in_home() { (cd "$proj" && HOME="$home" "$@" < /dev/null); }
 show_log() { sed 's/^/    | /' "$log" >&2; }

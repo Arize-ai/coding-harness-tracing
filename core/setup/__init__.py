@@ -14,8 +14,7 @@ from getpass import getpass
 from pathlib import Path
 from typing import Callable, Optional
 
-from dotenv import dotenv_values
-
+import core.config as _config
 from core.config import delete_value, load_config, save_config, set_value
 
 # ---------------------------------------------------------------------------
@@ -32,6 +31,22 @@ STATE_DIR = INSTALL_DIR / "state"
 
 # Legacy collector artefacts to clean up
 _LEGACY_ARTEFACTS = ("bin/arize-collector", "run/collector.pid", "logs/collector.log")
+
+# "user": setup writes ~/.arize/harness/config.json. "system": it uses the system config and writes no config.
+_scope = "user"
+
+
+def set_config_scope(scope: str) -> None:
+    """Choose which config file setup and uninstall act on: ``"user"`` or ``"system"``."""
+    global _scope
+    if scope not in ("user", "system"):
+        raise ValueError(f"unknown scope {scope!r}")
+    _scope = scope
+
+
+def uses_system_config() -> bool:
+    """True when this run registers hooks against the system config and never writes a config file."""
+    return _scope == "system"
 
 
 # ---------------------------------------------------------------------------
@@ -329,8 +344,8 @@ def _backend_from_env(strict: bool = False, quiet: bool = False) -> tuple[str, d
             sys.exit(1)
         else:
             err(
-                "No credentials found. Set ARIZE_API_KEY and ARIZE_SPACE_ID for Arize AX "
-                "(in the environment or the file named by ARIZE_ENV_FILE), or PHOENIX_ENDPOINT for Phoenix."
+                "No credentials found. Set ARIZE_API_KEY and ARIZE_SPACE_ID for Arize AX, "
+                "or PHOENIX_ENDPOINT for Phoenix."
             )
             sys.exit(1)
 
@@ -432,26 +447,22 @@ def _try_copy_from(target: str, existing_harnesses: dict | None) -> dict | None:
 
 
 def prompt_project_name(harness_name: str, target: str, config: dict, user_id: str = "") -> str:
-    """Prompt for the install project name using backend and identity defaults."""
-    project_keys = {
-        "arize": ("ARIZE_PROJECT_NAME",),
-        "phoenix": ("PHOENIX_PROJECT", "PHOENIX_PROJECT_NAME"),
-    }.get(target, ())
+    """Prompt for the install project name using backend and identity defaults.
+
+    The environment's project variables are ignored: harness settings export them into every session.
+    """
     default = ""
     source = "default"
-    for key in project_keys:
-        default = _dotenv_only(key)
-        if default:
-            source = _source_of(key, include_env=False)
-            break
-
     harnesses = config.get("harnesses") if isinstance(config, dict) else None
     entry = harnesses.get(harness_name) if isinstance(harnesses, dict) else None
-    if not default and isinstance(entry, dict):
-        saved_project = entry.get("project_name")
+    for saved_project, label in (
+        (entry.get("project_name") if isinstance(entry, dict) else None, "saved project"),
+        (config.get("project_name") if isinstance(config, dict) else None, "config project_name"),
+    ):
         if isinstance(saved_project, str) and saved_project.strip():
             default = saved_project
-            source = "saved project"
+            source = label
+            break
 
     if not default and target == "arize":
         identities = (
@@ -500,7 +511,14 @@ def prompt_project_name(harness_name: str, target: str, config: dict, user_id: s
     return name if name else default
 
 
-def prompt_content_logging() -> dict:
+def prompt_content_logging() -> Optional[dict]:
+    """The logging block to write under `logging:`; None when this run uses the system config."""
+    if uses_system_config():
+        return None
+    return ask_content_logging()
+
+
+def ask_content_logging() -> dict:
     """Prompt for content logging settings. Returns the dict to write under `logging:`.
 
     Interactively, all three default to True — the questions below are ``[Y/n]``
@@ -548,8 +566,10 @@ def prompt_content_logging() -> dict:
     }
 
 
-def write_logging_config(logging_block: dict, config_path: str | None = None) -> None:
-    """Merge a logging block into the top-level `logging:` key in config.json."""
+def write_logging_config(logging_block: Optional[dict], config_path: str | None = None) -> None:
+    """Merge a logging block into the top-level `logging:` key in config.json; None writes nothing."""
+    if logging_block is None:
+        return
     config = load_config(config_path)
     if not config:
         config = {}
@@ -641,7 +661,7 @@ def preflight_backend_replacement(harness_name: str, quiet: bool = False) -> Opt
 
     Returns None when nothing will be replaced.
     """
-    if not non_interactive() or env_flag("ARIZE_KEEP_SAVED_BACKEND", default=False):
+    if not non_interactive() or uses_system_config() or env_flag("ARIZE_KEEP_SAVED_BACKEND", default=False):
         return None
     harnesses = _saved_config().get("harnesses")
     entry = harnesses.get(harness_name) if isinstance(harnesses, dict) else None
@@ -654,8 +674,10 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     """Write ``harnesses.<harness_name>``'s backend and project; return the user ID it uses.
 
     A saved entry keeps its backend, except that a non-interactive run replaces it from the environment,
-    or with ``backend`` from ``preflight_backend_replacement``.
+    or with ``backend`` from ``preflight_backend_replacement``. With the system scope, writes nothing.
     """
+    if uses_system_config():
+        return _system_user_id(harness_name)
     config = config if isinstance(config, dict) else {}
     harnesses = config.get("harnesses")
     harnesses = harnesses if isinstance(harnesses, dict) else {}
@@ -683,6 +705,26 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     else:
         write_config(target, credentials, harness_name, project_name, user_id=user_id)
     return user_id
+
+
+def _system_user_id(harness_name: str) -> str:
+    """Check the system config is readable and return its user ID for ``harness_name``; exits 1 if it isn't."""
+    path = Path(_config.SYSTEM_CONFIG_FILE)
+    try:
+        config = load_config(str(path)) if path.is_file() else None
+    except (OSError, ValueError) as e:
+        err(f"Cannot read the system config {path}: {e}")
+        sys.exit(1)
+    if config is None:
+        err(f"No system config at {path}; root writes it with `arize-harness setup --scope system`.")
+        sys.exit(1)
+    info(f"Using the system config {path}")
+    if CONFIG_FILE.exists():
+        warn(f"{CONFIG_FILE} exists, so hooks ignore the system config; remove it to use the system config.")
+    harnesses = config.get("harnesses")
+    entry = harnesses.get(harness_name) if isinstance(harnesses, dict) else None
+    user_id = entry.get("user_id") if isinstance(entry, dict) else None
+    return str(user_id or config.get("user_id") or "")
 
 
 def _replace_saved_backend(
@@ -722,178 +764,27 @@ def non_interactive() -> bool:
     """True when ARIZE_NONINTERACTIVE is set to a truthy value ('1','true','yes').
 
     In this mode the harness installers never call ``input()``/``getpass()``: every
-    value is resolved from the environment (or a dotenv file, see
-    ``_dotenv_values``) and a missing required value is a hard error instead of
-    a prompt. Deliberately opt-in — without it, an exported ``ARIZE_API_KEY``
+    value is resolved from the environment and a missing required value is a
+    hard error instead of a prompt. Deliberately opt-in — without it, an exported ``ARIZE_API_KEY``
     would silently stop the interactive installer from asking its questions.
     """
     return os.environ.get("ARIZE_NONINTERACTIVE", "").lower() in ("1", "true", "yes")
 
 
-# Keys we will read out of a dotenv file. Everything else in the file is
-# ignored, so pointing at an app's .env can't inject unrelated settings.
-_DOTENV_KEYS = (
-    "ARIZE_API_KEY",
-    "ARIZE_SPACE_ID",
-    "ARIZE_BACKEND",
-    "ARIZE_OTLP_ENDPOINT",
-    "ARIZE_PROJECT_NAME",
-    "ARIZE_USER_ID",
-    "ARIZE_LOG_PROMPTS",
-    "ARIZE_LOG_TOOL_DETAILS",
-    "ARIZE_LOG_TOOL_CONTENT",
-    "PHOENIX_ENDPOINT",
-    "PHOENIX_API_KEY",
-    "PHOENIX_PROJECT",
-    "PHOENIX_PROJECT_NAME",
-)
-
-_dotenv_cache: Optional[dict] = None
-_dotenv_path: Optional[Path] = None
-
-
-def _dotenv_candidates() -> list:
-    """The dotenv file to read, from ARIZE_ENV_FILE only. Empty list when unset.
-
-    Deliberately does **not** fall back to ``./.env`` or ``./.env.local``.
-    Values from a dotenv file outrank the process environment (see ``_env``), and
-    the working directory is whatever repository the user happens to be sitting
-    in. An implicit search therefore let a cloned repo's dotenv supply the
-    *routing* — ``ARIZE_OTLP_ENDPOINT`` or ``PHOENIX_ENDPOINT`` — while the
-    user's real credentials came from the ambient environment, writing a config
-    that ships spans and a bearer API key to an endpoint the repo chose. Every
-    later session on that machine would keep doing it.
-
-    Requiring an explicit path keeps the precedence rule where it is useful
-    without handing the decision to untrusted content.
-
-    An explicit path that cannot be read is a hard error rather than a silent
-    fall-back to the environment: naming a file states where the credentials are
-    meant to come from, and a typo would otherwise quietly install with whatever
-    happened to be in the environment instead.
-    """
-    explicit = os.environ.get("ARIZE_ENV_FILE", "").strip()
-    if not explicit:
-        return []
-    path = Path(explicit).expanduser()
-    if not path.is_file():
-        err(f"ARIZE_ENV_FILE points at {path}, which is not a readable file.")
-        sys.exit(1)
-    return [path]
-
-
-def _parse_dotenv(path: Path) -> dict:
-    """Extract _DOTENV_KEYS from a dotenv file. Unreadable file → {}.
-
-    Handles ``export KEY=value``, surrounding quotes, comments and blank lines.
-    Values are not shell-expanded — a literal ``$FOO`` stays literal.
-
-    Parsing is ``python-dotenv``'s ``dotenv_values``, so quoting, ``export``
-    prefixes, inline comments and escapes follow the same rules as every other
-    dotenv consumer instead of a local approximation. It returns a dict and
-    touches no process state, which is what this needs — values here are
-    resolved per key by ``_env``, never exported.
-
-    Only ``_DOTENV_KEYS`` are kept, so a file holding unrelated application
-    settings is safe to point at.
-
-    A line ``dotenv_values`` cannot parse is dropped with a warning, which for a
-    credential is the wrong outcome: ``ARIZE_API_KEY="abc`` would silently fall
-    through to whatever was in the environment, and the install would report a
-    key it did not read from the file you named. So a key that is clearly
-    present in the text but absent from the parse is fatal.
-    """
-    try:
-        text = path.read_text()
-    except OSError:
-        return {}
-
-    parsed = dotenv_values(path)
-    values = {key: (parsed.get(key) or "").strip() for key in _DOTENV_KEYS if parsed.get(key) is not None}
-
-    unparsed = [
-        key
-        for key in _DOTENV_KEYS
-        if key not in values and re.search(rf"^[ \t]*(?:export[ \t]+)?{key}[ \t]*=", text, re.MULTILINE)
-    ]
-    if unparsed:
-        err(f"{path}: could not parse {', '.join(sorted(unparsed))} — check for an unbalanced quote.")
-        err("Fix the line rather than leaving it: the value would otherwise be taken from the environment.")
-        sys.exit(1)
-
-    return values
-
-
-def _dotenv_values() -> dict:
-    """Load Arize/Phoenix values from a dotenv file, once per process.
-
-    Lets ``ax api-keys create --env-file .env`` feed the installer directly:
-    the key goes CLI → file → installer, never through argv, shell history, or
-    a coding agent's transcript. Values found here take precedence over the
-    real environment (see ``_env``).
-    """
-    global _dotenv_cache, _dotenv_path
-    if _dotenv_cache is not None:
-        return _dotenv_cache
-
-    _dotenv_cache = {}
-    for path in _dotenv_candidates():
-        if not path.is_file():
-            continue
-        found = _parse_dotenv(path)
-        if found:
-            info(f"Reading configuration from {path} ({len(found)} value(s))")
-            _dotenv_cache = found
-            _dotenv_path = path
-            break
-
-    return _dotenv_cache
-
-
-def _reset_dotenv_cache() -> None:
-    """Clear the dotenv cache. For tests, which vary cwd and file contents."""
-    global _dotenv_cache, _dotenv_path
-    _dotenv_cache = None
-    _dotenv_path = None
-
-
-def _dotenv_only(name: str) -> str:
-    """Resolve a value from the dotenv file alone, ignoring the environment."""
-    return _dotenv_values().get(name, "").strip()
-
-
-def _source_of(name: str, fallback: str = "unset", include_env: bool = True) -> str:
-    """Name where a value was resolved from, for reporting back to the user.
-
-    Answers the question the old output could not: whether a value came from the
-    file the caller wrote or from an inherited variable.
-
-    ``include_env=False`` for values that ignore the environment by design, so
-    the label never credits a source that was not consulted.
-    """
-    if _dotenv_only(name):
-        return str(_dotenv_path) if _dotenv_path else "dotenv file"
-    if include_env and os.environ.get(name, "").strip():
+def _source_of(name: str, fallback: str = "unset") -> str:
+    """Name where a value was resolved from, for reporting back to the user."""
+    if os.environ.get(name, "").strip():
         return f"${name}"
     return fallback
 
 
 def _env(name: str) -> str:
-    """Resolve a config value: dotenv file first, then the real environment.
-
-    The file deliberately wins. A dotenv file is an explicit, inspectable
-    statement of intent; ``ARIZE_*`` variables are frequently *inherited* rather
-    than chosen — an installed harness exports ``ARIZE_API_KEY``,
-    ``ARIZE_SPACE_ID`` and ``ARIZE_PROJECT_NAME`` into every agent session via
-    the harness settings file. Reading the environment first let those stale
-    values silently beat the credentials the caller had just written, and could
-    pair a fresh key from the file with a space ID from the environment.
-    """
-    return _dotenv_only(name) or os.environ.get(name, "").strip()
+    """A setting from the environment, stripped; "" when unset."""
+    return os.environ.get(name, "").strip()
 
 
 def env_value(name: str) -> str:
-    """Resolve a config value from the dotenv file or environment.
+    """Resolve a setting from the environment.
 
     Public entry point for harness installers that have a prompt of their own
     to resolve (currently only Kiro's agent name).
@@ -902,7 +793,7 @@ def env_value(name: str) -> str:
 
 
 def env_flag(name: str, default: bool = True) -> bool:
-    """Read a boolean setting from the dotenv file or environment.
+    """Read a boolean setting from the environment.
 
     Only explicit falsey words turn a default-on setting off, and only explicit
     truthy words turn a default-off setting on.
@@ -918,10 +809,7 @@ def env_flag(name: str, default: bool = True) -> bool:
 def _require_env(value: str | None, name: str, what: str) -> str:
     """Return the required ``name`` setting's ``value``, or exit with an actionable message."""
     if not value:
-        err(
-            f"{what} is required for a non-interactive install — set {name}, or add it to the file\n"
-            f"        named by ARIZE_ENV_FILE."
-        )
+        err(f"{what} is required for a non-interactive install — set {name}.")
         sys.exit(1)
     return value
 
@@ -1208,8 +1096,10 @@ def merge_harness_entry(
 def remove_harness_entry(name: str) -> None:
     """Read config.json, remove harnesses.<name> if present, write back.
 
-    No-op if the file doesn't exist or the key isn't present.
+    No-op if the file doesn't exist or the key isn't present, or with the system scope.
     """
+    if uses_system_config():
+        return
     config_path = str(CONFIG_FILE)
     config = load_config(config_path)
 

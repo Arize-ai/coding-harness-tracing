@@ -197,7 +197,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         monkeypatch.delenv("KIRO_SESSION_ID", raising=False)
         cfg = {"harnesses": {"kiro": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(kiro_state_dir, "proj-config")
