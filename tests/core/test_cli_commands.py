@@ -124,12 +124,6 @@ def creds_env(text: str = ARIZE_CREDS) -> Dict[str, str]:
     return dict(line.split("=", 1) for line in text.splitlines() if line.strip())
 
 
-def _write_creds(home: Path, text: str = ARIZE_CREDS) -> Dict[str, str]:
-    """Save ``text`` as ``home/creds.env`` for helpers that read it back; returns it as variables."""
-    (home / "creds.env").write_text(text)
-    return creds_env(text)
-
-
 def _config(home: Path) -> dict:
     return json.loads((home / ".arize" / "harness" / "config.json").read_text())
 
@@ -187,7 +181,7 @@ class TestSetupMatchesInstallSh:
     def test_non_interactive(self, name, harness_dir, tmp_path) -> None:
         legacy, new = _home(tmp_path, "legacy"), _home(tmp_path, "new")
         for home in (legacy, new):
-            creds = _write_creds(home)
+            creds = creds_env()
         env = {"ARIZE_NONINTERACTIVE": "1"}
         _install_sh_install(legacy, harness_dir, **creds, **env)
         result = _cli(new, "setup", name, "--non-interactive", **creds)
@@ -234,7 +228,7 @@ class TestBackendFlag:
 
     def test_interactive_still_offers_copy_from(self, tmp_path) -> None:
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         first = _cli(home, "setup", "codex", "-y", **creds)
         assert first.returncode == 0, first.stdout + first.stderr
 
@@ -247,7 +241,7 @@ class TestBackendFlag:
 
     def test_non_interactive_settles_an_ambiguous_environment(self, tmp_path) -> None:
         home = _home(tmp_path)
-        creds = _write_creds(home, ARIZE_CREDS + "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
+        creds = creds_env(ARIZE_CREDS + "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
         ambiguous = _cli(home, "setup", "claude", "-y", **creds)
         assert ambiguous.returncode != 0
         assert "backend is ambiguous" in ambiguous.stderr
@@ -268,7 +262,7 @@ class TestBackendFlag:
 
     def test_interactive_already_configured_keeps_the_saved_backend(self, tmp_path) -> None:
         home = _home(tmp_path)
-        creds = _write_creds(home, "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
+        creds = creds_env("PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
         first = _cli(home, "setup", "claude", "-y", **creds)
         assert first.returncode == 0, first.stdout + first.stderr
 
@@ -280,7 +274,7 @@ class TestBackendFlag:
 
     def test_non_interactive_replaces_the_saved_backend(self, tmp_path) -> None:
         home = _home(tmp_path)
-        phoenix = _write_creds(home, "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
+        phoenix = creds_env("PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
         first = _cli(home, "setup", "claude", "-y", **phoenix)
         assert first.returncode == 0, first.stdout + first.stderr
 
@@ -568,7 +562,7 @@ class TestUninstallMatchesInstallSh:
         homes = []
         for name in ("legacy", "new"):
             home = _home(tmp_path, name)
-            creds = _write_creds(home)
+            creds = creds_env()
             for harness in ("claude", "codex"):
                 result = _cli(home, "setup", harness, "-y", **creds)
                 assert result.returncode == 0, result.stdout + result.stderr
@@ -613,7 +607,7 @@ class TestStatusMatchesInstallSh:
         home = _home(tmp_path)
         _fake_venv(home)
         if state != "empty":
-            result = _cli(home, "setup", "claude", "-y", **_write_creds(home))
+            result = _cli(home, "setup", "claude", "-y", **creds_env())
             assert result.returncode == 0, result.stdout + result.stderr
         if state == "hooks-missing":
             (home / ".claude" / "settings.json").unlink()

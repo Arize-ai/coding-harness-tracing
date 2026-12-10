@@ -24,7 +24,7 @@ from core.hook_table import EVENT_HOOKS
 from core.setup import assets, commands, runner
 from tests._install_type import PERSISTENT_SNIPPET
 from tests._pyproject import PYPROJECT, REPO_ROOT, package_data, tomllib
-from tests.core.test_cli_commands import _cli, _home, _write_creds
+from tests.core.test_cli_commands import _cli, _home, creds_env
 
 TRACING = REPO_ROOT / "tracing"
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="symlinks and POSIX shell quoting")
@@ -529,7 +529,7 @@ class TestRefreshFromCommands:
     def test_hook_writes_nothing(self, tmp_path):
         """``arize-harness hook`` from a different version touches no recorded file."""
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         result = _cli(home, "setup", "claude", "-y", **creds)
         assert result.returncode == 0, result.stdout + result.stderr
         install_dir = home / ".arize" / "harness"
@@ -562,7 +562,7 @@ class TestEveryHarness:
     @pytest.fixture(scope="class")
     def set_up(self, tmp_path_factory):
         home = _home(tmp_path_factory.mktemp("every"))
-        creds = _write_creds(home)
+        creds = creds_env()
         results = {}
         for key in HARNESSES:
             results[key] = _cli(home, "setup", key, "--non-interactive", "--with-skills", **creds)
@@ -617,7 +617,7 @@ class TestEveryHarness:
 
     def test_dry_run_writes_nothing(self, tmp_path):
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         before = _all_files(home)
         for key in HARNESSES:
             result = _cli(home, "setup", key, "-y", "--with-skills", **creds, ARIZE_DRY_RUN="true")
@@ -628,7 +628,7 @@ class TestEveryHarness:
     def test_missing_package_file_fails_setup_naming_it(self, tmp_path):
         """A package whose tracing/opencode data is missing: setup exits non-zero and names the file."""
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         shim = tmp_path / "shim"
         shim.mkdir()
         empty = tmp_path / "empty-package"
@@ -652,7 +652,7 @@ class TestEveryHarness:
 
     def test_unwritable_target_fails_setup_naming_it(self, tmp_path):
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         (home / ".arize" / "harness").mkdir(parents=True)
         (home / ".arize" / "harness" / "claude_plugin").write_text("a file where the folder goes")
         result = _cli(home, "setup", "claude", "-y", **creds)
@@ -817,7 +817,7 @@ class TestUninstallExitCode:
 
     def test_cli_uninstall_exits_non_zero(self, tmp_path):
         home = _home(tmp_path)
-        creds = _write_creds(home)
+        creds = creds_env()
         assert _cli(home, "setup", "kiro", "-y", "--with-skills", **creds).returncode == 0
         skill = home / ".agents" / "skills" / "manage-kiro-tracing"
         if os.name == "nt":

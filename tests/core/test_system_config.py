@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from core.common import env, harness_settings, resolve_backend
+from core.config import load_effective_config
 from tests.core.test_cli_commands import POSIX_ONLY, _home, _run, creds_env
 
 ARIZE = creds_env("ARIZE_BACKEND=arize\nARIZE_API_KEY=sys-key\nARIZE_SPACE_ID=sys-space\n")
@@ -80,8 +81,6 @@ class TestEffectiveConfig:
         assert env.log_prompts is False
 
     def test_neither_file_is_empty(self):
-        from core.config import load_effective_config
-
         assert load_effective_config() == {}
 
     def test_system_logging_block_applies(self):

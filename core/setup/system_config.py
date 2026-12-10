@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
+
+if sys.platform != "win32":  # system scope is macOS-only
+    import pwd
 
 import core.config as _config
 from core.config import holds_text, load_config

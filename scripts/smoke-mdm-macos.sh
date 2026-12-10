@@ -353,7 +353,16 @@ expect_exit 0 latest "$(broken_links works "$POST_VERSION")"
 new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't upgrade to $POST_VERSION"
 reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
 
-step "uninstall removes every user's setup, the system config and the system install, keeping a user's own config"
+step "a failed user uninstall keeps the system config and install for a retry"
+cursor_hooks="/Users/$ALICE/.cursor/hooks.json"
+sudo test -f "$cursor_hooks" || die "$ALICE has no $cursor_hooks to make unwritable"
+sudo chflags uchg "$cursor_hooks"
+expect_uninstall 1
+sudo chflags nouchg "$cursor_hooks"
+sudo test -f "$SYSTEM_CONFIG" || die "a failed uninstall removed $SYSTEM_CONFIG"
+installed || die "a failed uninstall removed the system install"
+
+step "uninstall retries, removing every user's setup, the system config and the system install, keeping a user's own config"
 as_user "$BOB" /bin/sh -c 'mkdir -p .arize/harness && echo "{}" >.arize/harness/config.json'
 expect_uninstall 0
 sudo test -f "/Users/$BOB/.arize/harness/config.json" || die "uninstall removed $BOB's own config.json"

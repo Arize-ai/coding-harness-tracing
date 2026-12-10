@@ -32,6 +32,7 @@ from core.setup import (
     preflight_backend_replacement,
     print_color,
     set_config_scope,
+    system_config,
     uses_system_config,
     warn,
 )
@@ -194,8 +195,6 @@ def _user_config_over_system() -> bool:
 
 def _setup_system_config(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """``setup --scope system`` as root: write the system config, register no hooks."""
-    from core.setup.system_config import write_system_config
-
     if not args.reader:
         parser.error("setup --scope system, run as root, needs --reader <user>")
     key = None
@@ -203,7 +202,7 @@ def _setup_system_config(args: argparse.Namespace, parser: argparse.ArgumentPars
         key = install_table.resolve(args.harness)
         if key is None:
             parser.error(f"unknown harness '{args.harness}'")
-    write_system_config(key, args.reader)
+    system_config.write_system_config(key, args.reader)
     return 0
 
 
@@ -219,12 +218,10 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         os.environ["ARIZE_BACKEND"] = args.backend
 
     if args.scope == "system":
-        from core.setup.system_config import is_root, system_scope_supported
-
-        if not system_scope_supported():
+        if not system_config.system_scope_supported():
             err("--scope system is macOS-only. Nothing was changed.")
             return 2
-        if is_root():
+        if system_config.is_root():
             return _setup_system_config(args, parser)
         if args.reader:
             parser.error("--reader is for root, which writes the system config")
@@ -260,19 +257,17 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 def _uninstall_system_scope(args: argparse.Namespace) -> Optional[int]:
     """Handle ``--scope system``: as root remove the system config; else keep config files. None to continue."""
-    from core.setup.system_config import is_root, remove_system_config, system_scope_supported
-
-    if not system_scope_supported():
+    if not system_config.system_scope_supported():
         err("--scope system is macOS-only. Nothing was changed.")
         return 2
     if args.harness is None and not args.all:
-        if not is_root():
+        if not system_config.is_root():
             err("uninstall --scope system without a harness or --all removes the system config; run it as root.")
             return 2
         header("Removing the system config")
-        remove_system_config()
+        system_config.remove_system_config()
         return 0
-    if is_root():
+    if system_config.is_root():
         err("Run uninstall --scope system with a harness or --all as the user whose hooks to remove, not root.")
         return 2
     set_config_scope("system")

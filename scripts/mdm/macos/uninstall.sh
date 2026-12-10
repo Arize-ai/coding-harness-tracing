@@ -122,10 +122,11 @@ main() {
     FAILED=0
     FAILED_USERS=""
     uninstall_users
-    remove_system_config
+    # The system config lists the harnesses a re-run must retry, so it goes with the install.
     if [ -n "$FAILED_USERS" ] && [ "$FORCE" != 1 ]; then
-        fail 1 "kept the system install so a re-run can retry $FAILED_USERS; set FORCE=1 (or ARIZE_MDM_FORCE=1) to remove it anyway"
+        fail 1 "kept the system install and config so a re-run can retry $FAILED_USERS; set FORCE=1 (or ARIZE_MDM_FORCE=1) to remove them anyway"
     fi
+    remove_system_config
     remove_system_install
     [ -z "$FAILED_USERS" ] || fail 1 "removed the system install; remove the hooks of $FAILED_USERS by hand"
     [ "$FAILED" = 0 ] || fail 1 "finished, but at least one step failed (see above)"
