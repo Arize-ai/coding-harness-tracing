@@ -119,10 +119,15 @@ def _snapshot(home: Path) -> Dict[str, str]:
     return files
 
 
-def _write_creds(home: Path, text: str = ARIZE_CREDS) -> str:
-    creds = home / "creds.env"
-    creds.write_text(text)
-    return str(creds)
+def creds_env(text: str = ARIZE_CREDS) -> Dict[str, str]:
+    """``KEY=value`` lines as environment variables for a subprocess."""
+    return dict(line.split("=", 1) for line in text.splitlines() if line.strip())
+
+
+def _write_creds(home: Path, text: str = ARIZE_CREDS) -> Dict[str, str]:
+    """Save ``text`` as ``home/creds.env`` for helpers that read it back; returns it as variables."""
+    (home / "creds.env").write_text(text)
+    return creds_env(text)
 
 
 def _config(home: Path) -> dict:
@@ -182,10 +187,10 @@ class TestSetupMatchesInstallSh:
     def test_non_interactive(self, name, harness_dir, tmp_path) -> None:
         legacy, new = _home(tmp_path, "legacy"), _home(tmp_path, "new")
         for home in (legacy, new):
-            _write_creds(home)
+            creds = _write_creds(home)
         env = {"ARIZE_NONINTERACTIVE": "1"}
-        _install_sh_install(legacy, harness_dir, ARIZE_ENV_FILE=str(legacy / "creds.env"), **env)
-        result = _cli(new, "setup", name, "--non-interactive", ARIZE_ENV_FILE=str(new / "creds.env"))
+        _install_sh_install(legacy, harness_dir, **creds, **env)
+        result = _cli(new, "setup", name, "--non-interactive", **creds)
         assert result.returncode == 0, result.stdout + result.stderr
 
         assert _snapshot(new) == _snapshot(legacy)
@@ -229,8 +234,8 @@ class TestBackendFlag:
 
     def test_interactive_still_offers_copy_from(self, tmp_path) -> None:
         home = _home(tmp_path)
-        _write_creds(home)
-        first = _cli(home, "setup", "codex", "-y", ARIZE_ENV_FILE=str(home / "creds.env"))
+        creds = _write_creds(home)
+        first = _cli(home, "setup", "codex", "-y", **creds)
         assert first.returncode == 0, first.stdout + first.stderr
 
         # Copy from codex (1), then user ID and project name.
@@ -243,11 +248,11 @@ class TestBackendFlag:
     def test_non_interactive_settles_an_ambiguous_environment(self, tmp_path) -> None:
         home = _home(tmp_path)
         creds = _write_creds(home, ARIZE_CREDS + "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
-        ambiguous = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=creds)
+        ambiguous = _cli(home, "setup", "claude", "-y", **creds)
         assert ambiguous.returncode != 0
         assert "backend is ambiguous" in ambiguous.stderr
 
-        result = _cli(home, "setup", "claude", "-y", "--backend", "phoenix", ARIZE_ENV_FILE=creds)
+        result = _cli(home, "setup", "claude", "-y", "--backend", "phoenix", **creds)
         assert result.returncode == 0, result.stdout + result.stderr
         entry = _config(home)["harnesses"]["claude-code"]
         assert (entry["target"], entry["endpoint"]) == ("phoenix", "http://phoenix.test:6006")
@@ -264,7 +269,7 @@ class TestBackendFlag:
     def test_interactive_already_configured_keeps_the_saved_backend(self, tmp_path) -> None:
         home = _home(tmp_path)
         creds = _write_creds(home, "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
-        first = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=creds)
+        first = _cli(home, "setup", "claude", "-y", **creds)
         assert first.returncode == 0, first.stdout + first.stderr
 
         result = _cli(home, "setup", "claude", "--backend", "arize", stdin="\n")
@@ -276,12 +281,11 @@ class TestBackendFlag:
     def test_non_interactive_replaces_the_saved_backend(self, tmp_path) -> None:
         home = _home(tmp_path)
         phoenix = _write_creds(home, "PHOENIX_ENDPOINT=http://phoenix.test:6006\n")
-        first = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=phoenix)
+        first = _cli(home, "setup", "claude", "-y", **phoenix)
         assert first.returncode == 0, first.stdout + first.stderr
 
-        arize = home / "arize.env"
-        arize.write_text("ARIZE_API_KEY=k\nARIZE_SPACE_ID=s\nARIZE_OTLP_ENDPOINT=otlp.test:443\n")
-        result = _cli(home, "setup", "claude", "--backend", "arize", "-y", ARIZE_ENV_FILE=str(arize))
+        arize = creds_env("ARIZE_API_KEY=k\nARIZE_SPACE_ID=s\nARIZE_OTLP_ENDPOINT=otlp.test:443\n")
+        result = _cli(home, "setup", "claude", "--backend", "arize", "-y", **arize)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "ignoring --backend" not in result.stdout + result.stderr
         entry = _config(home)["harnesses"]["claude-code"]
@@ -295,14 +299,6 @@ class TestBackendFlag:
 
 class TestPromptBackend:
     """``prompt_backend`` skips the menu whenever ARIZE_BACKEND is set, interactive or not."""
-
-    @pytest.fixture(autouse=True)
-    def _no_dotenv(self):
-        from core import setup
-
-        setup._reset_dotenv_cache()
-        yield
-        setup._reset_dotenv_cache()
 
     def test_interactive_with_backend_asks_for_credentials_but_not_the_backend(self, monkeypatch, capsys) -> None:
         from core import setup
@@ -563,7 +559,7 @@ class TestUninstall:
 
     def test_all_keeps_the_running_package(self, wipe, fake_installers, install_state) -> None:
         assert cli.main(["uninstall", "--all"]) == 0
-        assert wipe.kwargs == [{"keep_running_package": True}]
+        assert wipe.kwargs == [{"keep_running_package": True, "keep_config": False}]
 
 
 @POSIX_ONLY
@@ -574,7 +570,7 @@ class TestUninstallMatchesInstallSh:
             home = _home(tmp_path, name)
             creds = _write_creds(home)
             for harness in ("claude", "codex"):
-                result = _cli(home, "setup", harness, "-y", ARIZE_ENV_FILE=creds)
+                result = _cli(home, "setup", harness, "-y", **creds)
                 assert result.returncode == 0, result.stdout + result.stderr
             _fake_venv(home)
             homes.append(home)
@@ -617,7 +613,7 @@ class TestStatusMatchesInstallSh:
         home = _home(tmp_path)
         _fake_venv(home)
         if state != "empty":
-            result = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=_write_creds(home))
+            result = _cli(home, "setup", "claude", "-y", **_write_creds(home))
             assert result.returncode == 0, result.stdout + result.stderr
         if state == "hooks-missing":
             (home / ".claude" / "settings.json").unlink()
@@ -801,7 +797,7 @@ class TestHookUnaffected:
     def test_hook_path_never_imports_the_commands(self, tmp_path) -> None:
         code = (
             "import sys; from core import cli; cli.main(['hook', '--list']);"
-            "print(sorted(m for m in ('argparse', 'core.setup', 'core.setup.commands', 'core.install_table', 'dotenv')"
+            "print(sorted(m for m in ('argparse', 'core.setup', 'core.setup.commands', 'core.install_table', 'json5')"
             " if m in sys.modules))"
         )
         result = _run(_home(tmp_path), [sys.executable, "-c", code])

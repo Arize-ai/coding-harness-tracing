@@ -529,8 +529,8 @@ class TestRefreshFromCommands:
     def test_hook_writes_nothing(self, tmp_path):
         """``arize-harness hook`` from a different version touches no recorded file."""
         home = _home(tmp_path)
-        _write_creds(home)
-        result = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=str(home / "creds.env"))
+        creds = _write_creds(home)
+        result = _cli(home, "setup", "claude", "-y", **creds)
         assert result.returncode == 0, result.stdout + result.stderr
         install_dir = home / ".arize" / "harness"
         _age(install_dir)
@@ -565,7 +565,7 @@ class TestEveryHarness:
         creds = _write_creds(home)
         results = {}
         for key in HARNESSES:
-            results[key] = _cli(home, "setup", key, "--non-interactive", "--with-skills", ARIZE_ENV_FILE=creds)
+            results[key] = _cli(home, "setup", key, "--non-interactive", "--with-skills", **creds)
         return home, results
 
     @pytest.mark.parametrize("key", list(HARNESSES))
@@ -620,7 +620,7 @@ class TestEveryHarness:
         creds = _write_creds(home)
         before = _all_files(home)
         for key in HARNESSES:
-            result = _cli(home, "setup", key, "-y", "--with-skills", ARIZE_ENV_FILE=creds, ARIZE_DRY_RUN="true")
+            result = _cli(home, "setup", key, "-y", "--with-skills", **creds, ARIZE_DRY_RUN="true")
             assert result.returncode == 0, key + result.stdout + result.stderr
         assert _all_files(home) == before
         assert not (home / ".arize").exists() and not (home / ".agents").exists()
@@ -644,7 +644,7 @@ class TestEveryHarness:
             "setup",
             "opencode",
             "-y",
-            ARIZE_ENV_FILE=creds,
+            **creds,
             PYTHONPATH=os.pathsep.join([str(shim), str(REPO_ROOT)]),
         )
         assert result.returncode == 1, result.stdout + result.stderr
@@ -655,7 +655,7 @@ class TestEveryHarness:
         creds = _write_creds(home)
         (home / ".arize" / "harness").mkdir(parents=True)
         (home / ".arize" / "harness" / "claude_plugin").write_text("a file where the folder goes")
-        result = _cli(home, "setup", "claude", "-y", ARIZE_ENV_FILE=creds)
+        result = _cli(home, "setup", "claude", "-y", **creds)
         assert result.returncode == 1, result.stdout + result.stderr
         assert str(home / ".arize" / "harness" / "claude_plugin") in result.stderr
 
@@ -818,7 +818,7 @@ class TestUninstallExitCode:
     def test_cli_uninstall_exits_non_zero(self, tmp_path):
         home = _home(tmp_path)
         creds = _write_creds(home)
-        assert _cli(home, "setup", "kiro", "-y", "--with-skills", ARIZE_ENV_FILE=creds).returncode == 0
+        assert _cli(home, "setup", "kiro", "-y", "--with-skills", **creds).returncode == 0
         skill = home / ".agents" / "skills" / "manage-kiro-tracing"
         if os.name == "nt":
             pytest.skip("chmod does not block deletes on Windows")

@@ -516,9 +516,9 @@ def link_home(tmp_path):
 
 def _harness_cli(home: Path, link: Path, *args: str) -> "object":
     """Run ``arize-harness`` through the link, so setup registers the link."""
-    from tests.core.test_cli_commands import _run
+    from tests.core.test_cli_commands import _run, creds_env
 
-    return _run(home, [str(link), *args], ARIZE_ENV_FILE=str(home / "creds.env"))
+    return _run(home, [str(link), *args], **creds_env((home / "creds.env").read_text()))
 
 
 @POSIX_ONLY
@@ -668,13 +668,13 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = _write_creds(home)
         (home / ".codex" / "config.toml").write_text('notify = ["notify-send", "codex"]\n')
         result = _run(
             home,
             [str(link), "setup"],
             "codex,cursor\n",
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_NONINTERACTIVE="1",
         )
         assert result.returncode == 1, result.stdout + result.stderr
@@ -688,14 +688,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, _link = link_home
-        _write_creds(home)
+        creds = _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         before = config.read_bytes()
         result = _run(
             home,
             [sys.executable, "-m", "tracing.codex.install", "install"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_NONINTERACTIVE="1",
         )
         assert result.returncode == 1, result.stdout + result.stderr
@@ -707,14 +707,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         before = config.read_bytes()
         result = _run(
             home,
             [str(link), "setup", "codex", "--non-interactive"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_DRY_RUN="true",
         )
         assert result.returncode != 0, result.stdout + result.stderr
@@ -727,14 +727,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text(f"notify = {json.dumps([link.as_posix(), 'hook', 'codex', 'notify'])}\n" if ours else "")
         before = _snapshot(home)
         result = _run(
             home,
             [str(link), "setup", "codex", "--non-interactive"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_DRY_RUN="true",
         )
         assert result.returncode == 0, result.stdout + result.stderr

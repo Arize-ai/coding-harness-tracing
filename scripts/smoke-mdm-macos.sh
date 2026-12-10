@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # MDM smoke test: runs scripts/mdm/macos/install.sh as real root on a fresh Mac,
 # checks the Iru email for the Mac's only account, then adds two test users and
-# checks the system install and each user's credentials and harness setup. Last,
-# runs uninstall.sh and checks nothing is left. CI's
+# checks the system install, the system config and the setup of the one user with
+# an email. Last, runs uninstall.sh and checks nothing is left. CI's
 # mdm-macos job runs this script.
 #
 #   scripts/smoke-mdm-macos.sh <wheel>
@@ -43,7 +43,10 @@ NEW_KEY="smoke-mdm-rotated-key-never-printed"
 VERSION="$(basename "$WHEEL" | cut -d- -f2)"
 BROKEN_VERSION="99.0.0"  # the version of the broken builds
 CREDS="/Library/Application Support/Arize/harness"
+SYSTEM_CONFIG="$CREDS/config.json"
 USERS="smoke-alice smoke-bob"
+ALICE=smoke-alice
+BOB=smoke-bob
 ME="$(id -un)"
 IRU_EMAIL="assigned@example.com"
 PY=/opt/arize/tools/coding-harness-tracing/bin/python
@@ -82,7 +85,8 @@ as_user() {
     sudo -H -u "$user" /bin/sh -c 'cd "$HOME" && exec "$@"' sh "$@"
 }
 check_as() { local user="$1"; shift; as_user "$user" "$PY" -I -B "$checks/scripts/smoke_wheel_check.py" "$@"; }
-config_value() { as_user "$1" plutil -extract "$2" raw -o - .arize/harness/config.json; }
+# system_value KEY: KEY (a plutil key path) in the system config.
+system_value() { sudo plutil -extract "$1" raw -o - "$SYSTEM_CONFIG"; }
 
 # mdm VERSION LINKS [VAR=value ...]: runs install.sh as root for VERSION, resolved from the
 # wheels in LINKS, appending its output to $LOG.
@@ -151,16 +155,14 @@ snapshot() {
         sudo xargs -0 stat -f '%N%t%Su %p %z %m' | sort
 }
 
-# creds_email USER: the ARIZE_USER_ID in USER's credentials file.
-creds_email() { sudo sed -n "s/^ARIZE_USER_ID='\(.*\)'$/\1/p" "$CREDS/$1.env"; }
 
 cp -R "$ROOT/core" "$ROOT/tracing" "$ROOT/scripts" "$checks/"
 chmod -R a+rX "$checks"
 
 step "uninstall.sh uses install.sh's paths"
-paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|CACHE_DIR|BIN_DIR|HARNESS_BIN|CREDENTIALS_DIR)=/p' "$1" | sort; }
+paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|CACHE_DIR|BIN_DIR|HARNESS_BIN)=/p' "$1" | sort; }
 [[ "$(paths "$SCRIPT")" == "$(paths "$UNINSTALL")" ]] || die "uninstall.sh's paths differ from install.sh's"
-[[ "$(paths "$UNINSTALL" | wc -l | tr -d ' ')" == 7 ]] || die "uninstall.sh is missing a path"
+[[ "$(paths "$UNINSTALL" | wc -l | tr -d ' ')" == 6 ]] || die "uninstall.sh is missing a path"
 
 step "a missing input exits 2 and installs nothing"
 expect_exit 2 "$VERSION" "$work/links" ARIZE_API_KEY=
@@ -192,54 +194,62 @@ expect_exit 0 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code ARIZE_MDM
 grep -q "not using the Iru email" "$LOG" && die "$ME isn't the runner's only account"
 [[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install isn't owned by root"
 reports "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report exactly $VERSION"
-[[ "$(creds_email "$ME")" == "$(email "$ME")" ]] || die "the map entry didn't win over the Iru email"
+[[ "$(system_value user_id)" == "$(email "$ME")" ]] || die "the map entry didn't win over the Iru email"
 expect_exit 0 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
-[[ "$(creds_email "$ME")" == "$IRU_EMAIL" ]] || die "$ME didn't get the Iru email"
+[[ "$(system_value user_id)" == "$IRU_EMAIL" ]] || die "$ME didn't get the Iru email"
+[[ -e "$HOME/.arize/harness/config.json" ]] && die "MDM setup wrote $ME's user config"
 
 step "create test users"
 uid=5001
 for user in $USERS; do
     add_user "$user" "$uid"
     uid=$((uid + 1))
-    echo "$user $(email "$user")" >>"$work/emails.txt"
 done
+echo "$ALICE $(email "$ALICE")" >"$work/emails.txt"
 
 step "an account that can't be read exits 1 and $ME doesn't get the Iru email"
 mkdir "$work/shim"
 printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
 chmod +x "$work/shim/dscl"
-sudo rm -f "$CREDS/$ME.env"
+sudo rm -f "$SYSTEM_CONFIG"
 expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
 grep -q "cannot read every user account" "$LOG" || die "the unreadable accounts weren't reported"
-sudo test -e "$CREDS/$ME.env" && die "$ME got the Iru email with accounts missing from the list"
+sudo test -e "$SYSTEM_CONFIG" && die "$ME got the Iru email with accounts missing from the list"
 
-step "install $VERSION for the test users"
+step "two accounts with an email exit 1 and set up neither"
+echo "$BOB $(email "$BOB")" >"$work/two-map.txt"
+echo "$ALICE $(email "$ALICE")" >>"$work/two-map.txt"
+expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_EMAIL_MAP_FILE="$work/two-map.txt"
+grep -q "both have an email" "$LOG" || die "two accounts with an email weren't reported"
+sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for two accounts"
+
+step "install $VERSION for $ALICE, the account with an email"
 before_log="$(wc -l <"$LOG")"
 expect_exit 0 "$VERSION" "$work/links"
 tail -n +"$((before_log + 1))" "$LOG" | grep -q "not using the Iru email" ||
     die "the Iru email was used with several accounts"
-grep -q "skipping $ME: no email" "$LOG" || die "$ME has no email but wasn't skipped"
-
-for user in $USERS; do
-    step "$user: credentials file"
-    file="$CREDS/$user.env"
-    [[ "$(sudo stat -f '%Su:%Sg %Lp' "$file")" == "root:wheel 400" ]] || die "$file isn't root:wheel 0400"
-    ls -led "$file" | grep -q "user:$user allow read" || die "$file has no read ACL for $user"
-    as_user "$user" grep -qF "ARIZE_USER_ID='$(email "$user")'" "$file" || die "$user can't read $file, or it has the wrong email"
-    cat "$file" >/dev/null 2>&1 && die "$(id -un) can read $file"
-    for other in $USERS; do
-        [[ "$other" == "$user" ]] || ! as_user "$other" cat "$file" >/dev/null 2>&1 || die "$other can read $file"
-    done
-
-    step "$user: harness setup"
-    check_as "$user" entries "$BIN" $HARNESSES || die "$user's hooks don't all run $BIN"
-    [[ "$(config_value "$user" user_id)" == "$(email "$user")" ]] || die "$user's saved user ID isn't their email"
-    for h in $HARNESSES; do
-        [[ "$(config_value "$user" "harnesses.$h.project_name")" == "$h/$(email "$user")" ]] ||
-            die "$user's $h project isn't $h/$(email "$user")"
-    done
-    check_as "$user" claude-turn "$BIN" || die "$user's Claude Code hooks logged no dry-run span"
+for user in "$ME" "$BOB"; do
+    grep -q "skipping $user: no email" "$LOG" || die "$user has no email but wasn't skipped"
 done
+
+step "system config: root:wheel 0400, readable by $ALICE only"
+[[ "$(sudo stat -f '%Su:%Sg %Lp' "$SYSTEM_CONFIG")" == "root:wheel 400" ]] || die "$SYSTEM_CONFIG isn't root:wheel 0400"
+[[ "$(ls -led "$SYSTEM_CONFIG" | sed -n 's/^ *[0-9][0-9]*: //p')" == "user:$ALICE allow read" ]] ||
+    die "$SYSTEM_CONFIG's ACL isn't read for $ALICE only"
+as_user "$ALICE" cat "$SYSTEM_CONFIG" >/dev/null || die "$ALICE can't read $SYSTEM_CONFIG"
+cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "$(id -un) can read $SYSTEM_CONFIG"
+as_user "$BOB" cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "$BOB can read $SYSTEM_CONFIG"
+[[ "$(system_value user_id)" == "$(email "$ALICE")" ]] || die "the system config's user ID isn't $ALICE's email"
+for h in $HARNESSES; do
+    [[ "$(system_value "harnesses.$h.project_name")" == "$h/$(email "$ALICE")" ]] ||
+        die "the $h project isn't $h/$(email "$ALICE")"
+done
+
+step "$ALICE: harness setup"
+check_as "$ALICE" entries "$BIN" $HARNESSES || die "$ALICE's hooks don't all run $BIN"
+sudo test -e "/Users/$ALICE/.arize/harness/config.json" && die "MDM setup wrote $ALICE's user config"
+check_as "$ALICE" claude-turn "$BIN" || die "$ALICE's Claude Code hooks logged no dry-run span"
+sudo test -e "/Users/$BOB/.arize" && die "$BOB, who has no email, was set up"
 
 step "a re-run changes nothing"
 before="$(snapshot)"
@@ -247,19 +257,14 @@ expect_exit 0 "$VERSION" "$work/links"
 grep -q "system install is current" "$LOG" || die "the re-run reinstalled"
 [[ "$(snapshot)" == "$before" ]] || die "the re-run changed files"
 
-step "a new key changes only the credentials files and saved keys"
+step "a new key changes only the system config"
 before="$(snapshot)"
 expect_exit 0 "$VERSION" "$work/links" ARIZE_API_KEY="$NEW_KEY"
 after="$(snapshot)"
 [[ "$(cut -f1 <<<"$before")" == "$(cut -f1 <<<"$after")" ]] || die "the new key added or removed files"
 changed="$({ diff <(echo "$before") <(echo "$after") || [ $? -eq 1 ]; } | sed -n 's/^> //p' | cut -f1 | sort)"
-expected="$(for user in $USERS; do echo "$CREDS/$user.env"; echo "/Users/$user/.arize/harness/config.json"; done | sort)"
-[[ "$changed" == "$expected" ]] || die "the new key changed: $changed"
-for user in $USERS; do
-    for h in $HARNESSES; do
-        [[ "$(config_value "$user" "harnesses.$h.api_key")" == "$NEW_KEY" ]] || die "$user's $h key wasn't replaced"
-    done
-done
+[[ "$changed" == "$SYSTEM_CONFIG" ]] || die "the new key changed: $changed"
+[[ "$(system_value api_key)" == "$NEW_KEY" ]] || die "the system config's key wasn't replaced"
 
 step "an upgrade that installs but doesn't run exits 1 and restores $VERSION"
 expect_exit 1 "$BROKEN_VERSION" "$(broken_links crashes)"
@@ -348,8 +353,11 @@ expect_exit 0 latest "$(broken_links works "$POST_VERSION")"
 new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't upgrade to $POST_VERSION"
 reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
 
-step "uninstall removes every user's setup, the credentials and the system install"
+step "uninstall removes every user's setup, the system config and the system install, keeping a user's own config"
+as_user "$BOB" /bin/sh -c 'mkdir -p .arize/harness && echo "{}" >.arize/harness/config.json'
 expect_uninstall 0
+sudo test -f "/Users/$BOB/.arize/harness/config.json" || die "uninstall removed $BOB's own config.json"
+sudo rm -rf "/Users/$BOB/.arize"
 for user in $USERS; do
     sudo test -e "/Users/$user/.arize/harness" && die "$user's ~/.arize/harness is left"
     sudo grep -rlF "$BIN" "/Users/$user" --exclude-dir=Library >/dev/null 2>&1 && die "$user has a hook left that runs $BIN"

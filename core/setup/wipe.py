@@ -61,10 +61,11 @@ def _remove(path: Path) -> None:
         path.unlink()
 
 
-def wipe_shared_runtime(keep_running_package: bool = False) -> None:
+def wipe_shared_runtime(keep_running_package: bool = False, keep_config: bool = False) -> None:
     """Remove ~/.arize/harness.
 
     With ``keep_running_package``, anything holding the running ``arize-harness`` is kept.
+    With ``keep_config``, config.json and config.yaml are kept.
     install.sh and install.bat call it without, since they remove the venv too.
 
     Respects ARIZE_DRY_RUN. Does NOT touch harness-specific config files
@@ -79,6 +80,10 @@ def wipe_shared_runtime(keep_running_package: bool = False) -> None:
 
     root = _norm(install_dir)
     protected = [p for p in _running_package() if _contains(root, p)] if keep_running_package else []
+    if keep_config:
+        protected += [
+            _norm(install_dir / name) for name in ("config.json", "config.yaml") if (install_dir / name).exists()
+        ]
     if not protected:
         if dry_run():
             info(f"would remove {install_dir}")
@@ -90,7 +95,8 @@ def wipe_shared_runtime(keep_running_package: bool = False) -> None:
     for child in sorted(install_dir.iterdir()):
         resolved = _norm(child)
         if any(_contains(resolved, p) for p in protected):
-            info(f"kept {child}: the running arize-harness is installed there")
+            kept_config = keep_config and child.name in ("config.json", "config.yaml")
+            info(f"kept {child}" if kept_config else f"kept {child}: the running arize-harness is installed there")
             continue
         if dry_run():
             info(f"would remove {child}")

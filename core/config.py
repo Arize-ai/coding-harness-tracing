@@ -2,7 +2,7 @@
 """
 Config helper for Arize Coding Harness Tracing.
 
-Reads and writes ~/.arize/harness/config.json.
+Reads and writes ~/.arize/harness/config.json, and reads the macOS system config.
 Used by shell scripts (via CLI subcommands) and Python modules (via import).
 
 CLI usage:
@@ -19,7 +19,7 @@ import json
 import os
 import sys
 
-from core.constants import CONFIG_FILE, CONFIG_FILE_YAML
+from core.constants import CONFIG_FILE, CONFIG_FILE_YAML, SYSTEM_CONFIG_FILE
 
 # --- Python API ---
 
@@ -46,6 +46,21 @@ def load_config(config_path=None):
     if not isinstance(data, dict):
         raise ValueError(f"Config file is not a JSON mapping: {path}")
     return data
+
+
+def effective_config_path():
+    """The config file hooks read: the user config if it exists, else the system config; None if neither."""
+    if os.path.isfile(CONFIG_FILE):
+        return str(CONFIG_FILE)
+    if os.path.isfile(SYSTEM_CONFIG_FILE):
+        return str(SYSTEM_CONFIG_FILE)
+    return None
+
+
+def load_effective_config():
+    """Load the one config file in effect; the other is ignored entirely. {} if neither exists."""
+    path = effective_config_path()
+    return load_config(path) if path else {}
 
 
 def get_value(config, dotted_key):

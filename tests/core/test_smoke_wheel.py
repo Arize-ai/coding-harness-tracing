@@ -95,22 +95,11 @@ class TestBadInput:
         assert "dependency wheel dir" in result.stderr
 
     @needs_uv
-    def test_dependency_dir_without_python_dotenv(self, tmp_path):
-        wheel = tmp_path / "x-1-py3-none-any.whl"
-        wheel.write_bytes(b"")
-        deps = tmp_path / "deps"
-        deps.mkdir()
-        result = _smoke(wheel, deps)
-        assert result.returncode == 1
-        assert "no python-dotenv wheel" in result.stderr
-
-    @needs_uv
     def test_dependency_dir_without_json5(self, tmp_path):
         wheel = tmp_path / "x-1-py3-none-any.whl"
         wheel.write_bytes(b"")
         deps = tmp_path / "deps"
         deps.mkdir()
-        (deps / "python_dotenv-1.0.0-py3-none-any.whl").write_bytes(b"")
         result = _smoke(wheel, deps)
         assert result.returncode == 1
         assert "no json5 wheel" in result.stderr
