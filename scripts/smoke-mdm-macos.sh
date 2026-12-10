@@ -212,22 +212,23 @@ plutil -replace LocalUsername -string '$LOCAL_USERNAME' "$PROFILE"
 mark_log
 expect_exit 2 "$VERSION" "$work/links"
 new_log | grep -q 'invalid LocalUsername' || die "the unfilled LocalUsername wasn't reported"
+installed && die "an unfilled LocalUsername installed files"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled LocalUsername"
 
-step "a profile Email Iru didn't fill in installs and sets up nobody"
+step "a profile Email Iru didn't fill in exits 1 and sets up nobody"
 profile_email '$EMAIL'
 mark_log
-expect_exit 0 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
+expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
 new_log | grep -qF 'Email is $EMAIL, not an address' || die "the unfilled Email wasn't reported"
-new_log | grep -q "skipping $ALICE: no email" || die "$ALICE wasn't skipped"
+new_log | grep -q "error: no email" || die "the missing email wasn't reported as an error"
 [[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install isn't owned by root"
 reports "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report exactly $VERSION"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled Email"
 
-step "a profile with no Email sets up nobody"
+step "a profile with no Email exits 1 and sets up nobody"
 profile_email
 mark_log
-expect_exit 0 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
+expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
 new_log | grep -q "no Email in $PROFILE" || die "the missing Email wasn't reported"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written with no Email"
 

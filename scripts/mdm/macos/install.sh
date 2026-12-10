@@ -133,6 +133,7 @@ preflight() {
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
     [ -f "$PROFILE_PLIST" ] || fail 2 "no email source: deploy the Arize MDM profile ($PROFILE_PLIST)"
+    read_profile_local_user
 
     local h
     HARNESS_LIST=""
@@ -405,11 +406,10 @@ setup_harnesses() {
 # Set up only LocalUsername with the profile email, even when other accounts exist.
 setup_users() {
     local home
-    read_profile_local_user
     read_profile_email
     if [ -z "$EMAIL" ]; then
-        log "skipping $LOCAL_USERNAME: no email"
-        return 0
+        log "error: no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?" >&2
+        return 1
     fi
     if ! usable_email "$EMAIL"; then
         log "error: skipping $LOCAL_USERNAME: not a usable email: $EMAIL" >&2

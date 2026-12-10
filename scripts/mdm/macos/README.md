@@ -30,12 +30,13 @@ choose another account if the lookup fails.
 | Condition | Result |
 | --- | --- |
 | Profile file missing | Exit 2 before installation. |
-| `LocalUsername` missing, empty, unfilled, or invalid | Exit 2; no system config or hooks are written. |
+| `LocalUsername` missing, empty, unfilled, or invalid | Exit 2 in preflight, before installation. |
 | Target account missing, unreadable, or ineligible | Exit 1; no system config or hooks are written. Retry after the account is ready. |
-| `Email` missing, empty, or an unfilled `$…` variable | Exit 0; user setup is skipped. |
+| `Email` missing, empty, or an unfilled `$…` variable | Exit 1; no system config or hooks are written. Assign the employee in MDM, then retry. |
 | Valid fields and account | Set up only the named account. |
 
-The shared package can already be installed when user setup stops. A user's own
+Exit 0 means the named account was set up for every listed harness. The shared
+package can already be installed when user setup exits 1. A user's own
 `~/.arize/harness/config.json` still takes precedence over the system config;
 setup reports that condition.
 
