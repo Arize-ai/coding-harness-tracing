@@ -272,6 +272,19 @@ class TestChecker:
         assert result.returncode == 1
         assert f"{plugin}: runs /elsewhere/arize-harness" in result.stderr
 
+    def test_hook_files_lists_each_existing_file_once(self, tmp_path):
+        _claude_settings(tmp_path, f"'{COMMAND}' hook claude stop")
+        plugin = _claude_plugin_hooks(tmp_path, f"'{COMMAND}' hook claude stop")
+        opencode = _opencode_plugin(tmp_path)
+        result = _check(tmp_path, tmp_path, "hook-files", "claude-code", "opencode", "claude-code")
+        assert result.returncode == 0
+        expected = sorted({str(tmp_path / ".claude" / "settings.json"), str(plugin), str(opencode)})
+        assert result.stdout.splitlines() == expected
+
+    def test_hook_files_prints_nothing_without_hooks(self, tmp_path):
+        result = _check(tmp_path, tmp_path, "hook-files", "claude-code")
+        assert (result.returncode, result.stdout) == (0, "")
+
     def test_no_entries_fails_on_a_leftover_in_the_claude_plugin(self, tmp_path):
         plugin = _claude_plugin_hooks(tmp_path, f"'{COMMAND}' hook claude stop")
         result = _check(tmp_path, tmp_path, "no-entries", "claude-code")

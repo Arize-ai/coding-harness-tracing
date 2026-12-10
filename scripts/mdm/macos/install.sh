@@ -1,15 +1,13 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
 # Installs a checksum-verified uv and a system-wide arize-harness, writes the system
-# config for the one user account that has an email, and sets up the listed harnesses for it.
+# config for the local account named in the profile, and sets up its listed harnesses.
 # Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
 #
-# Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
-#   alice alice@example.com
-# Blank lines and lines starting with # are ignored; the first line for a user wins.
-# Without a map entry, the only account on the Mac gets EMAIL from an MDM profile
-# plist (EMAIL_PLIST, Iru's Global Variables by default). One of the two sources is required.
-# One email per Mac: the system config holds one user ID and only that account can read it.
+# The email comes from the Arize MDM profile (arize-harness.mobileconfig next to this
+# script). Iru fills Email with the assigned user's $EMAIL. IT sets LocalUsername to
+# the Mac's local account short name; replace the template's $LOCAL_USERNAME before
+# deployment. The system config holds one user ID and only that account can read it.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -22,8 +20,7 @@ PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: "latest" for the newest stable 
 PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for Macs that can't reach pypi.org
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
-EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
-EMAIL_PLIST=""      # ARIZE_MDM_EMAIL_PLIST: MDM profile plist with an EMAIL key; defaults to Iru's global variables
+PROFILE_PLIST=""    # ARIZE_MDM_PROFILE_PLIST: the Arize MDM profile's plist; defaults to its managed preferences path
 PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed Python
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
@@ -36,8 +33,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${PACKAGE_INDEX:=${ARIZE_MDM_PACKAGE_INDEX:-}}"
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
-: "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
-: "${EMAIL_PLIST:=${ARIZE_MDM_EMAIL_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
+: "${PROFILE_PLIST:=${ARIZE_MDM_PROFILE_PLIST:-/Library/Managed Preferences/com.arize.harness.plist}}"
 : "${PYTHON_MIRROR:=${UV_PYTHON_INSTALL_MIRROR:-}}"
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
@@ -136,14 +132,8 @@ preflight() {
     [ -n "$API_KEY" ] || fail 2 "missing API key (API_KEY or ARIZE_API_KEY)"
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
-
-
-    if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
-        fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
-    fi
-    if [ -z "$EMAIL_MAP_FILE" ] && [ ! -f "$EMAIL_PLIST" ]; then
-        fail 2 "no email source: set EMAIL_MAP_FILE or deploy an MDM profile with an EMAIL key ($EMAIL_PLIST)"
-    fi
+    [ -f "$PROFILE_PLIST" ] || fail 2 "no email source: deploy the Arize MDM profile ($PROFILE_PLIST)"
+    read_profile_local_user
 
     local h
     HARNESS_LIST=""
@@ -318,60 +308,57 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Setup: the system config, then `arize-harness setup --scope system` for the user with the email.
+# Setup: the system config, then hooks for the profile's LocalUsername.
 # ---------------------------------------------------------------------------
 
-# Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
-# Returns 1 if dscl cannot list accounts, or 2 if it cannot read one (the rest are still printed).
-list_users() {
-    local accounts name uid home shell
-    accounts="$(dscl . -list /Users UniqueID)" || return 1
-    printf '%s\n' "$accounts" | {
-        incomplete=0
-        while read -r name uid; do
-            case "$name" in "" | _*) continue ;; esac
-            case "$uid" in "" | *[!0-9]*) continue ;; esac
-            [ "$uid" -ge 501 ] || continue
-            shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null)" || { incomplete=1; continue; }
-            shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
-            case "$shell" in "" | */false | */nologin) continue ;; esac
-            home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null)" || { incomplete=1; continue; }
-            # A value with spaces comes on the next line, indented by one space.
-            home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-            [ -n "$home" ] && [ -d "$home" ] || continue
-            printf '%s\t%s\n' "$name" "$home"
-        done
-        [ "$incomplete" = 0 ] || exit 2
+# Read the explicit target. An unedited template must not select another account.
+read_profile_local_user() {
+    LOCAL_USERNAME="$("$PLISTBUDDY" -c "Print :LocalUsername" "$PROFILE_PLIST" 2>/dev/null)" || LOCAL_USERNAME=""
+    if ! [[ "$LOCAL_USERNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+        fail 2 "missing or invalid LocalUsername in $PROFILE_PLIST; replace \$LOCAL_USERNAME with the local account short name or a supported MDM variable"
+    fi
+}
+
+# Print the selected account's actual home. Unrelated accounts are not queried.
+local_user_home() {
+    local user="$1" uid shell home
+    uid="$(dscl . -read "/Users/$user" UniqueID 2>/dev/null)" || {
+        log "error: cannot read local account $user; setup can retry when the account is available" >&2
+        return 1
     }
+    uid="$(printf '%s\n' "$uid" | sed -n 's/^UniqueID: *//p')"
+    case "$uid" in "" | *[!0-9]*) log "error: invalid UID for $user" >&2; return 1 ;; esac
+    [ "$uid" -ge 501 ] || { log "error: $user is a system account" >&2; return 1; }
+    shell="$(dscl . -read "/Users/$user" UserShell 2>/dev/null)" || {
+        log "error: cannot read UserShell for $user" >&2
+        return 1
+    }
+    shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
+    case "$shell" in "" | */false | */nologin) log "error: $user has no login shell" >&2; return 1 ;; esac
+    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null)" || {
+        log "error: cannot read NFSHomeDirectory for $user" >&2
+        return 1
+    }
+    # A value with spaces comes on the next line, indented by one space.
+    home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
+    if [[ "$home" != /* ]] || [ ! -d "$home" ]; then
+        log "error: $user has no existing absolute home directory" >&2
+        return 1
+    fi
+    printf '%s\n' "$home"
 }
 
-# Sets IRU_EMAIL and IRU_USER, the one account it goes to, from the plist and list_users output $1.
-pick_iru_user() {
-    IRU_EMAIL=""
-    IRU_USER=""
-    [ -f "$EMAIL_PLIST" ] || return 0
-    IRU_EMAIL="$("$PLISTBUDDY" -c "Print :EMAIL" "$EMAIL_PLIST" 2>/dev/null)" || IRU_EMAIL=""
-    [ -n "$IRU_EMAIL" ] || return 0
-    # The plist's USERNAME is the Iru username, not a macOS short name, so only a lone account qualifies.
-    local count
-    count="$(printf '%s\n' "$1" | grep -c .)"
-    if [ "$count" = 1 ]; then
-        IRU_USER="${1%%$(printf '\t')*}"
-    elif [ "$count" -gt 1 ]; then
-        log "not using the Iru email: $count user accounts, so the assigned user is unknown"
-    fi
-}
-
-# Prints user $1's email, or nothing. The map file wins; then the Iru email for IRU_USER only.
-email_for() {
-    local email=""
-    if [ -n "$EMAIL_MAP_FILE" ]; then
-        email="$(awk -v user="$1" '{ sub(/\r$/, "") } /^[ \t]*(#|$)/ { next } $1 == user { print $2; exit }' "$EMAIL_MAP_FILE")"
-    fi
-    if [ -z "$email" ] && [ -n "$IRU_USER" ] && [ "$1" = "$IRU_USER" ]; then
-        email="$IRU_EMAIL"
-    fi
-    [ -z "$email" ] || echo "$email"
+# Sets EMAIL to the profile's Email, or to empty with a line saying why.
+read_profile_email() {
+    EMAIL="$("$PLISTBUDDY" -c "Print :Email" "$PROFILE_PLIST" 2>/dev/null)" || EMAIL=""
+    case "$EMAIL" in
+        "") log "no Email in $PROFILE_PLIST" ;;
+        # An Iru variable left unfilled, such as $EMAIL on a Mac with no assigned user.
+        '$'*)
+            log "the profile's Email is $EMAIL, not an address: is a user assigned to this Mac in Iru?"
+            EMAIL=""
+            ;;
+    esac
 }
 
 # True if $1 has one @, not at either end, and no quote or backslash.
@@ -416,50 +403,24 @@ setup_harnesses() {
     return "$rc"
 }
 
-# Sets up the one real account with an email; returns 1 if it failed or more than one account has an email.
+# Set up only LocalUsername with the profile email, even when other accounts exist.
 setup_users() {
-    local users user home email rc=0 found=0 lookup=0 picked="" picked_home="" picked_email=""
-    users="$(list_users)" || lookup=$?
-    [ "$lookup" != 1 ] || fail 1 "cannot list user accounts"
-    if [ "$lookup" = 0 ]; then
-        pick_iru_user "$users"
-    else
-        # A missing account could be the only other one, so no account can be the lone one.
-        IRU_USER=""
-        log "error: cannot read every user account; not using the Iru email" >&2
-        rc=1
-    fi
-    while IFS="$(printf '\t')" read -r user home; do
-        [ -n "$user" ] || continue
-        found=1
-        email="$(email_for "$user")"
-        if [ -z "$email" ]; then
-            log "skipping $user: no email"
-            continue
-        fi
-        if ! usable_email "$email"; then
-            log "error: skipping $user: not a usable email: $email" >&2
-            rc=1
-            continue
-        fi
-        if [ -n "$picked" ]; then
-            log "error: $picked and $user both have an email; the system config holds one, so neither is set up" >&2
-            return 1
-        fi
-        picked="$user"
-        picked_home="$home"
-        picked_email="$email"
-    done <<EOF_USERS
-$users
-EOF_USERS
-    [ "$found" = 1 ] || log "no user accounts found"
-    [ -n "$picked" ] || return "$rc"
-    if ! write_system_config "$picked" "$picked_email"; then
-        log "error: cannot write the system config for $picked" >&2
+    local home
+    read_profile_email
+    if [ -z "$EMAIL" ]; then
+        log "error: no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?" >&2
         return 1
     fi
-    setup_harnesses "$picked" "$picked_home" || rc=1
-    return "$rc"
+    if ! usable_email "$EMAIL"; then
+        log "error: skipping $LOCAL_USERNAME: not a usable email: $EMAIL" >&2
+        return 1
+    fi
+    home="$(local_user_home "$LOCAL_USERNAME")" || return 1
+    if ! write_system_config "$LOCAL_USERNAME" "$EMAIL"; then
+        log "error: cannot write the system config for $LOCAL_USERNAME" >&2
+        return 1
+    fi
+    setup_harnesses "$LOCAL_USERNAME" "$home"
 }
 
 main() {
