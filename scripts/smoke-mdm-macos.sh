@@ -378,11 +378,13 @@ step "an account that can't be read exits 1 and nobody gets the profile email"
 mkdir "$work/shim"
 printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
 chmod +x "$work/shim/dscl"
-sudo rm -f "$SYSTEM_CONFIG"
+# Kept in place: uninstall below needs it to find $ME's harnesses.
+config_state() { sudo stat -f '%m' "$SYSTEM_CONFIG" && sudo shasum -a 256 "$SYSTEM_CONFIG"; }
+before="$(config_state)"
 mark_log
 expect_exit 1 "$POST_VERSION" "$work/links-works-$POST_VERSION" PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
 new_log | grep -q "cannot read every user account" || die "the unreadable accounts weren't reported"
-sudo test -e "$SYSTEM_CONFIG" && die "the profile email was used with accounts missing from the list"
+[[ "$(config_state)" == "$before" ]] || die "the system config was rewritten with accounts missing from the list"
 
 step "uninstall removes every user's setup, the system config and the system install, keeping a user's own config"
 my_hooks="$(hook_files)"
