@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # MDM smoke test: runs scripts/mdm/macos/install.sh as real root on a fresh Mac,
 # with a stand-in for the Arize MDM profile's plist. Checks the system install, the
-# system config and the setup of the Mac's only account (the runner's), then adds two
-# test users and checks the profile email goes to nobody. Last, runs uninstall.sh and
+# system config and the setup of the account named in LocalUsername, while other
+# accounts stay unchanged. Last, runs uninstall.sh and
 # checks nothing is left. CI's mdm-macos job runs this script.
 #
 #   scripts/smoke-mdm-macos.sh <wheel>
@@ -45,8 +45,8 @@ BROKEN_VERSION="99.0.0"  # the version of the broken builds
 CREDS="/Library/Application Support/Arize/harness"
 SYSTEM_CONFIG="$CREDS/config.json"
 USERS="smoke-alice smoke-bob"
+ALICE=smoke-alice
 BOB=smoke-bob
-ME="$(id -un)"
 PY=/opt/arize/tools/coding-harness-tracing/bin/python
 work="$(mktemp -d)"
 # The checks run as each test user, so they need a copy of the checkout every user can read.
@@ -66,6 +66,7 @@ email() { echo "$1@example.com"; }
 profile_email() {
     rm -f "$PROFILE"
     plutil -create xml1 "$PROFILE"
+    plutil -insert LocalUsername -string "$ALICE" "$PROFILE"
     [[ $# == 0 ]] || plutil -insert Email -string "$1" "$PROFILE"
 }
 
@@ -154,13 +155,13 @@ reports() { [[ "$("$BIN" --version 2>/dev/null)" == "arize-harness $1" ]]; }
 mark_log() { log_mark="$(wc -l <"$LOG")"; }
 new_log() { tail -n +"$((log_mark + 1))" "$LOG"; }
 
-# hook_files: each file holding $ME's hook entries, one per line.
-hook_files() { check_as "$ME" hook-files $HARNESSES; }
+# hook_files: each file holding $ALICE's hook entries, one per line.
+hook_files() { check_as "$ALICE" hook-files $HARNESSES; }
 
-# Every file and link of the install and of $ME's setup, with owner, mode, size and mtime; logs left out.
+# Every file and link of the install and of $ALICE's setup, with owner, mode, size and mtime; logs left out.
 snapshot() {
     local paths=(/opt/arize /usr/local/bin/arize-* "$CREDS") file
-    [[ -e "$HOME/.arize" ]] && paths+=("$HOME/.arize")
+    sudo test -e "/Users/$ALICE/.arize" && paths+=("/Users/$ALICE/.arize")
     while IFS= read -r file; do paths+=("$file"); done < <(hook_files)
     sudo find "${paths[@]}" \
         -path '*/.arize/harness/logs' -prune -o \( -type f -o -type l \) -print0 |
@@ -182,7 +183,7 @@ installed && die "a missing input left files behind"
 expect_exit 2 "$VERSION" "$work/links"
 grep -q "no email source" "$LOG" || die "a missing profile wasn't reported"
 installed && die "a missing profile left files behind"
-profile_email "$(email "$ME")"
+profile_email "$(email "$ALICE")"
 expect_exit 2 0.1.0-rc1 "$work/links"
 grep -q 'PACKAGE_VERSION must be "latest" or a normalized version' "$LOG" || die "a non-normalized version wasn't rejected"
 installed && die "a non-normalized version left files behind"
@@ -199,13 +200,26 @@ step "a failed first install exits 1 and leaves nothing"
 expect_exit 1 "$BROKEN_VERSION" "$(broken_links unresolvable)"
 installed && die "a failed first install left files behind"
 
+step "create the selected account and an unrelated account"
+uid=5001
+for user in $USERS; do
+    add_user "$user" "$uid"
+    uid=$((uid + 1))
+done
+
+step "an unfilled LocalUsername exits 2 and sets up nobody"
+plutil -replace LocalUsername -string '$LOCAL_USERNAME' "$PROFILE"
+mark_log
+expect_exit 2 "$VERSION" "$work/links"
+new_log | grep -q 'invalid LocalUsername' || die "the unfilled LocalUsername wasn't reported"
+sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled LocalUsername"
+
 step "a profile Email Iru didn't fill in installs and sets up nobody"
 profile_email '$EMAIL'
 mark_log
 expect_exit 0 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
-new_log | grep -q 'not using the profile email' && die "$ME isn't the runner's only account"
 new_log | grep -qF 'Email is $EMAIL, not an address' || die "the unfilled Email wasn't reported"
-new_log | grep -q "skipping $ME: no email" || die "$ME wasn't skipped"
+new_log | grep -q "skipping $ALICE: no email" || die "$ALICE wasn't skipped"
 [[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install isn't owned by root"
 reports "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report exactly $VERSION"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled Email"
@@ -224,25 +238,29 @@ expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
 new_log | grep -q "not a usable email" || die "the unusable Email wasn't reported"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unusable Email"
 
-step "install $VERSION for $ME, the only account, with the profile email"
-profile_email "$(email "$ME")"
+step "install $VERSION only for LocalUsername, with several accounts present"
+profile_email "$(email "$ALICE")"
 expect_exit 0 "$VERSION" "$work/links"
-[[ -e "$HOME/.arize/harness/config.json" ]] && die "MDM setup wrote $ME's user config"
+sudo test -e "/Users/$ALICE/.arize/harness/config.json" && die "MDM setup wrote $ALICE's user config"
+sudo test -e "/Users/$BOB/.arize" && die "MDM setup wrote $BOB's files"
+[[ -e "$HOME/.arize" ]] && die "MDM setup wrote the runner's files"
 
-step "system config: root:wheel 0400, readable by $ME"
+step "system config: root:wheel 0400, readable by $ALICE only"
 [[ "$(sudo stat -f '%Su:%Sg %Lp' "$SYSTEM_CONFIG")" == "root:wheel 400" ]] || die "$SYSTEM_CONFIG isn't root:wheel 0400"
-[[ "$(ls -led "$SYSTEM_CONFIG" | sed -n 's/^ *[0-9][0-9]*: //p')" == "user:$ME allow read" ]] ||
-    die "$SYSTEM_CONFIG's ACL isn't read for $ME only"
-cat "$SYSTEM_CONFIG" >/dev/null || die "$ME can't read $SYSTEM_CONFIG"
-[[ "$(system_value user_id)" == "$(email "$ME")" ]] || die "the system config's user ID isn't the profile email"
+[[ "$(ls -led "$SYSTEM_CONFIG" | sed -n 's/^ *[0-9][0-9]*: //p')" == "user:$ALICE allow read" ]] ||
+    die "$SYSTEM_CONFIG's ACL isn't read for $ALICE only"
+as_user "$ALICE" cat "$SYSTEM_CONFIG" >/dev/null || die "$ALICE can't read $SYSTEM_CONFIG"
+as_user "$BOB" cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "$BOB can read $SYSTEM_CONFIG"
+cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "the runner can read $SYSTEM_CONFIG"
+[[ "$(system_value user_id)" == "$(email "$ALICE")" ]] || die "the system config's user ID isn't the profile email"
 for h in $HARNESSES; do
-    [[ "$(system_value "harnesses.$h.project_name")" == "$h/$(email "$ME")" ]] ||
-        die "the $h project isn't $h/$(email "$ME")"
+    [[ "$(system_value "harnesses.$h.project_name")" == "$h/$(email "$ALICE")" ]] ||
+        die "the $h project isn't $h/$(email "$ALICE")"
 done
 
-step "$ME: harness setup"
-check_as "$ME" entries "$BIN" $HARNESSES || die "$ME's hooks don't all run $BIN"
-check_as "$ME" claude-turn "$BIN" || die "$ME's Claude Code hooks logged no dry-run span"
+step "$ALICE: harness setup"
+check_as "$ALICE" entries "$BIN" $HARNESSES || die "$ALICE's hooks don't all run $BIN"
+check_as "$ALICE" claude-turn "$BIN" || die "$ALICE's Claude Code hooks logged no dry-run span"
 
 step "a re-run changes nothing"
 before="$(snapshot)"
@@ -344,58 +362,44 @@ new_log | grep -q "system install ready: $POST_VERSION" || die "latest didn't up
 reports "$POST_VERSION" || die "after the post-release upgrade, $BIN doesn't report $POST_VERSION"
 
 step "a failed user uninstall keeps the system config and install, and a retry removes the hooks"
-cursor_hooks="$HOME/.cursor/hooks.json"
-[[ -f "$cursor_hooks" ]] || die "$ME has no $cursor_hooks to make unwritable"
+cursor_hooks="/Users/$ALICE/.cursor/hooks.json"
+sudo test -f "$cursor_hooks" || die "$ALICE has no $cursor_hooks to make unwritable"
 sudo chflags uchg "$cursor_hooks"
 expect_uninstall 1
 sudo chflags nouchg "$cursor_hooks"
 sudo test -f "$SYSTEM_CONFIG" || die "a failed uninstall removed $SYSTEM_CONFIG"
 installed || die "a failed uninstall removed the system install"
 expect_uninstall 0
-grep -qF "$BIN" "$cursor_hooks" && die "the retry left $ME's Cursor hook"
+sudo grep -qF "$BIN" "$cursor_hooks" && die "the retry left $ALICE's Cursor hook"
 expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION"
-check_as "$ME" entries "$BIN" $HARNESSES || die "the reinstall didn't restore $ME's hooks"
+check_as "$ALICE" entries "$BIN" $HARNESSES || die "the reinstall didn't restore $ALICE's hooks"
 
-step "create test users"
-uid=5001
-for user in $USERS; do
-    add_user "$user" "$uid"
-    uid=$((uid + 1))
-done
-for user in $USERS; do
-    as_user "$user" cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "$user can read $SYSTEM_CONFIG"
-done
-
-step "with several accounts the profile email goes to nobody"
-mark_log
-expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION"
-new_log | grep -q "not using the profile email: 3 user accounts" || die "the profile email was used with several accounts"
-for user in $USERS; do
-    sudo test -e "/Users/$user/.arize" && die "$user was set up"
-done
-
-step "an account that can't be read exits 1 and nobody gets the profile email"
+step "an unrelated account that can't be read does not block setup"
 mkdir "$work/shim"
-printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
+printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-bob"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
 chmod +x "$work/shim/dscl"
-# Kept in place: uninstall below needs it to find $ME's harnesses.
 config_state() { sudo stat -f '%m' "$SYSTEM_CONFIG" && sudo shasum -a 256 "$SYSTEM_CONFIG"; }
 before="$(config_state)"
+expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION" PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
+[[ "$(config_state)" == "$before" ]] || die "an unrelated account changed the system config"
+
+step "an unreadable selected account exits 1 and keeps the system config"
+printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-alice"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
 mark_log
 expect_exit 1 "$POST_VERSION" "$work/links-works-$POST_VERSION" PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
-new_log | grep -q "cannot read every user account" || die "the unreadable accounts weren't reported"
-[[ "$(config_state)" == "$before" ]] || die "the system config was rewritten with accounts missing from the list"
+new_log | grep -q "cannot read local account $ALICE" || die "the unreadable selected account wasn't reported"
+[[ "$(config_state)" == "$before" ]] || die "the failed lookup changed the system config"
 
 step "uninstall removes every user's setup, the system config and the system install, keeping a user's own config"
 my_hooks="$(hook_files)"
-[[ -n "$my_hooks" ]] || die "$ME has no hook files before uninstall"
+[[ -n "$my_hooks" ]] || die "$ALICE has no hook files before uninstall"
 as_user "$BOB" /bin/sh -c 'mkdir -p .arize/harness && echo "{}" >.arize/harness/config.json'
 expect_uninstall 0
 sudo test -f "/Users/$BOB/.arize/harness/config.json" || die "uninstall removed $BOB's own config.json"
 sudo rm -rf "/Users/$BOB/.arize"
-[[ -e "$HOME/.arize/harness" ]] && die "$ME's ~/.arize/harness is left"
+sudo test -e "/Users/$ALICE/.arize/harness" && die "$ALICE's ~/.arize/harness is left"
 while IFS= read -r file; do
-    grep -qF "$BIN" "$file" 2>/dev/null && die "$file still has a hook that runs $BIN"
+    sudo grep -qF "$BIN" "$file" 2>/dev/null && die "$file still has a hook that runs $BIN"
 done <<<"$my_hooks"
 sudo test -e "$CREDS" && die "$CREDS is left"
 installed && die "the system install is left"

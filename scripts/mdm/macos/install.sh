@@ -1,13 +1,13 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
 # Installs a checksum-verified uv and a system-wide arize-harness, writes the system
-# config for the one user account that has an email, and sets up the listed harnesses for it.
+# config for the local account named in the profile, and sets up its listed harnesses.
 # Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
 #
 # The email comes from the Arize MDM profile (arize-harness.mobileconfig next to this
-# script), whose Email key Iru fills with the assigned user's $EMAIL. It goes to the
-# Mac's only user account. One email per Mac: the system config holds one user ID
-# and only that account can read it.
+# script). Iru fills Email with the assigned user's $EMAIL. IT sets LocalUsername to
+# the Mac's local account short name; replace the template's $LOCAL_USERNAME before
+# deployment. The system config holds one user ID and only that account can read it.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -307,31 +307,44 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Setup: the system config, then `arize-harness setup --scope system` for the user with the email.
+# Setup: the system config, then hooks for the profile's LocalUsername.
 # ---------------------------------------------------------------------------
 
-# Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
-# Returns 1 if dscl cannot list accounts, or 2 if it cannot read one (the rest are still printed).
-list_users() {
-    local accounts name uid home shell
-    accounts="$(dscl . -list /Users UniqueID)" || return 1
-    printf '%s\n' "$accounts" | {
-        incomplete=0
-        while read -r name uid; do
-            case "$name" in "" | _*) continue ;; esac
-            case "$uid" in "" | *[!0-9]*) continue ;; esac
-            [ "$uid" -ge 501 ] || continue
-            shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null)" || { incomplete=1; continue; }
-            shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
-            case "$shell" in "" | */false | */nologin) continue ;; esac
-            home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null)" || { incomplete=1; continue; }
-            # A value with spaces comes on the next line, indented by one space.
-            home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-            [ -n "$home" ] && [ -d "$home" ] || continue
-            printf '%s\t%s\n' "$name" "$home"
-        done
-        [ "$incomplete" = 0 ] || exit 2
+# Read the explicit target. An unedited template must not select another account.
+read_profile_local_user() {
+    LOCAL_USERNAME="$("$PLISTBUDDY" -c "Print :LocalUsername" "$PROFILE_PLIST" 2>/dev/null)" || LOCAL_USERNAME=""
+    if ! [[ "$LOCAL_USERNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+        fail 2 "missing or invalid LocalUsername in $PROFILE_PLIST; replace \$LOCAL_USERNAME with the local account short name or a supported MDM variable"
+    fi
+}
+
+# Print the selected account's actual home. Unrelated accounts are not queried.
+local_user_home() {
+    local user="$1" uid shell home
+    uid="$(dscl . -read "/Users/$user" UniqueID 2>/dev/null)" || {
+        log "error: cannot read local account $user; setup can retry when the account is available" >&2
+        return 1
     }
+    uid="$(printf '%s\n' "$uid" | sed -n 's/^UniqueID: *//p')"
+    case "$uid" in "" | *[!0-9]*) log "error: invalid UID for $user" >&2; return 1 ;; esac
+    [ "$uid" -ge 501 ] || { log "error: $user is a system account" >&2; return 1; }
+    shell="$(dscl . -read "/Users/$user" UserShell 2>/dev/null)" || {
+        log "error: cannot read UserShell for $user" >&2
+        return 1
+    }
+    shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
+    case "$shell" in "" | */false | */nologin) log "error: $user has no login shell" >&2; return 1 ;; esac
+    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null)" || {
+        log "error: cannot read NFSHomeDirectory for $user" >&2
+        return 1
+    }
+    # A value with spaces comes on the next line, indented by one space.
+    home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
+    if [[ "$home" != /* ]] || [ ! -d "$home" ]; then
+        log "error: $user has no existing absolute home directory" >&2
+        return 1
+    fi
+    printf '%s\n' "$home"
 }
 
 # Sets EMAIL to the profile's Email, or to empty with a line saying why.
@@ -389,42 +402,25 @@ setup_harnesses() {
     return "$rc"
 }
 
-# Sets up the Mac's only real account with the profile's email; returns 1 if that failed.
+# Set up only LocalUsername with the profile email, even when other accounts exist.
 setup_users() {
-    local users lookup=0 count user home tab
-    tab="$(printf '\t')"
-    users="$(list_users)" || lookup=$?
-    [ "$lookup" != 1 ] || fail 1 "cannot list user accounts"
-    if [ "$lookup" != 0 ]; then
-        # A missing account could be the only other one, so no account can be the lone one.
-        log "error: cannot read every user account; not using the profile email" >&2
-        return 1
-    fi
-    count="$(printf '%s\n' "$users" | grep -c .)"
-    if [ "$count" = 0 ]; then
-        log "no user accounts found"
-        return 0
-    fi
-    if [ "$count" -gt 1 ]; then
-        log "not using the profile email: $count user accounts, so the assigned user is unknown"
-        return 0
-    fi
-    user="${users%%"$tab"*}"
-    home="${users#*"$tab"}"
+    local home
+    read_profile_local_user
     read_profile_email
     if [ -z "$EMAIL" ]; then
-        log "skipping $user: no email"
+        log "skipping $LOCAL_USERNAME: no email"
         return 0
     fi
     if ! usable_email "$EMAIL"; then
-        log "error: skipping $user: not a usable email: $EMAIL" >&2
+        log "error: skipping $LOCAL_USERNAME: not a usable email: $EMAIL" >&2
         return 1
     fi
-    if ! write_system_config "$user" "$EMAIL"; then
-        log "error: cannot write the system config for $user" >&2
+    home="$(local_user_home "$LOCAL_USERNAME")" || return 1
+    if ! write_system_config "$LOCAL_USERNAME" "$EMAIL"; then
+        log "error: cannot write the system config for $LOCAL_USERNAME" >&2
         return 1
     fi
-    setup_harnesses "$user" "$home"
+    setup_harnesses "$LOCAL_USERNAME" "$home"
 }
 
 main() {

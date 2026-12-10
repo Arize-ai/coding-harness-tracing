@@ -3,6 +3,8 @@
 <!--
   Arize MDM profile for install.sh. Upload as an Iru Custom Profile on the same Blueprint
   as the install script. Iru fills $EMAIL with the email of the user assigned to the Mac;
+  IT must replace $LOCAL_USERNAME with the Mac's local account short name or a supported
+  MDM variable that supplies it. $LOCAL_USERNAME is a template placeholder, not an Iru variable.
   macOS writes it to /Library/Managed Preferences/com.arize.harness.plist.
 -->
 <plist version="1.0">
@@ -22,6 +24,8 @@
 			<integer>1</integer>
 			<key>Email</key>
 			<string>$EMAIL</string>
+			<key>LocalUsername</key>
+			<string>$LOCAL_USERNAME</string>
 		</dict>
 	</array>
 	<key>PayloadDisplayName</key>
