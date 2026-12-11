@@ -351,7 +351,11 @@ def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         if key is None:
             parser.error(f"unknown harness '{args.harness}'")
         header(f"Uninstalling {key} tracing")
-        install_table.load(key).uninstall()
+        try:
+            install_table.load(key).uninstall()
+        except (OSError, ValueError) as e:
+            err(f"Cannot uninstall {key}: {e}")
+            return 1
         _refresh_files()
         return 0
     if not args.all:
