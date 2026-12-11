@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from tests.core.test_cli_commands import POSIX_ONLY, _env, _home, _run
+from tests.core.test_cli_commands import POSIX_ONLY, _cli, _env, _home, _run, creds_env
 from tests.core.test_system_config import _CLI, _write
 
 pytestmark = POSIX_ONLY
@@ -71,8 +71,119 @@ def test_malformed_personal_config_does_not_block_managed_harnesses(deployment, 
     assert state(home)["harnesses"] == {harness: "ready"}
     assert personal.read_text() == "invalid personal JSON"
     result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
     assert personal.read_text() == "invalid personal JSON"
+    assert (home / ".arize/harness/state/mdm.json").exists()
+
+
+@pytest.mark.parametrize(
+    "harness,module,path_expr",
+    [
+        ("cursor", "cursor", "adapter.HOOKS_FILE"),
+        ("claude-code", "claude_code", "adapter.SETTINGS_FILE"),
+        ("kiro", "kiro", 'next(adapter.KIRO_AGENTS_DIR.glob("*.json"))'),
+        ("devin", "devin", "adapter.CONFIG_FILE"),
+        ("opencode", "opencode", "adapter._plugin_file()"),
+        ("omp", "omp", "adapter._plugin_file()"),
+    ],
+)
+def test_removal_read_failure_keeps_history_for_retry(deployment, harness, module, path_expr):
+    home, system, policy = deployment
+    policy["harnesses"] = {harness: {}}
+    _write(system, policy)
+    result = sync(home, system)
+    assert result.returncode == 0, result.stdout + result.stderr
+    policy["harnesses"] = {}
+    _write(system, policy)
+    inject = f"""
+from pathlib import Path
+import tracing.{module}.install as adapter
+blocked = {path_expr}
+original = Path.read_text
+def read_text(path, *args, **kwargs):
+    if path == blocked: raise PermissionError("injected unreadable hook file")
+    return original(path, *args, **kwargs)
+Path.read_text = read_text
+"""
+    result = sync(home, system, inject=inject)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert state(home)["harnesses"] == {harness: "error"}
+    result = sync(home, system)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert state(home)["harnesses"] == {}
+
+
+@pytest.mark.parametrize(
+    "personal_harness,inventory", [("claude-code", "personal"), ("codex", "personal"), ("claude-code", "manifest")]
+)
+def test_full_managed_uninstall_cleans_personal_only_registrations(deployment, personal_harness, inventory):
+    home, system, policy = deployment
+    result = _cli(home, "setup", personal_harness, "-y", **creds_env())
+    assert result.returncode == 0, result.stdout + result.stderr
+    personal = home / ".arize/harness/config.json"
+    if inventory == "manifest":
+        data = json.loads(personal.read_text())
+        data["harnesses"] = {}
+        _write(personal, data)
+    before = personal.read_bytes()
+    policy["harnesses"] = {"cursor": {}}
+    _write(system, policy)
+    assert sync(home, system).returncode == 0
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert personal.read_bytes() == before
+    registration = home / (".claude/settings.json" if personal_harness == "claude-code" else ".codex/config.toml")
+    assert "arize-harness" not in registration.read_text()
+    assert "claude_plugin" not in registration.read_text()
+    assert not (home / ".arize/harness/claude_plugin").exists()
+
+
+@pytest.mark.parametrize(
+    "harness,relative_path", [("cursor", ".cursor/hooks.json"), ("claude-code", ".claude/settings.json")]
+)
+def test_malformed_registration_keeps_removal_history(deployment, harness, relative_path):
+    home, system, policy = deployment
+    policy["harnesses"] = {harness: {}}
+    _write(system, policy)
+    assert sync(home, system).returncode == 0
+    registration = home / relative_path
+    original = registration.read_bytes()
+    registration.write_text("invalid JSON")
+    policy["harnesses"] = {}
+    _write(system, policy)
+    assert sync(home, system).returncode == 1
+    assert state(home)["harnesses"] == {harness: "error"}
+    assert registration.read_text() == "invalid JSON"
+    registration.write_bytes(original)
+    assert sync(home, system).returncode == 0
+    assert state(home)["harnesses"] == {}
+    assert "arize-harness" not in registration.read_text()
+
+
+@pytest.mark.parametrize("contents", ["invalid JSON", '{"harnesses": []}'])
+def test_invalid_manifest_prevents_runtime_wipe(deployment, contents):
+    home, system, _ = deployment
+    assert sync(home, system).returncode == 0
+    manifest = home / ".arize/harness/manifest.json"
+    manifest.write_text(contents)
+    plugin = home / ".arize/harness/claude_plugin"
+    assert plugin.exists()
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert plugin.exists()
+    assert "arize-harness" in (home / ".claude/settings.json").read_text()
+
+
+@pytest.mark.parametrize("harness", ["unknown-harness", "copilot"])
+def test_unresolved_personal_inventory_prevents_managed_wipe(deployment, harness):
+    home, system, _ = deployment
+    assert sync(home, system).returncode == 0
+    personal = home / ".arize/harness/config.json"
+    _write(personal, {"harnesses": {harness: {}}})
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (home / ".arize/harness/claude_plugin").exists()
+    assert "arize-harness" in (home / ".claude/settings.json").read_text()
 
 
 def test_sync_repairs_hooks_even_when_policy_has_not_changed(deployment):

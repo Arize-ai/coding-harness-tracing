@@ -92,6 +92,18 @@ stop a job, it exits without user cleanup. It then removes user hooks, keeping
 personal config and unrelated hook entries. If user cleanup fails, it keeps
 the shared config and runtime for retry. A successful cleanup removes both.
 
+Full removal includes personal harness registrations, even when those harnesses
+are outside the managed set. It reads personal config, managed state, and the
+asset manifest before cleanup. An unreadable or invalid inventory stops removal
+and keeps the runtime. Fix the file and retry. Setup still ignores personal
+config while system config is present.
+
+An unreadable or malformed hook file also causes removal to fail. Periodic
+setup retains that harness in its state and retries removal after the file is
+fixed. Personal Copilot records stop full managed removal because their hooks
+need cleanup in each repository. Remove those hooks and their personal inventory
+entry before retrying.
+
 Initial support is GUI setup only. There is no guarantee that SSH-only use or
 a harness started before the first sync has hook registrations. Native
 system-wide harness configuration and changes to environment precedence are

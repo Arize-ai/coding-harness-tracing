@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import os
 import sys
 from contextlib import nullcontext
@@ -301,6 +302,39 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     return _cmd_uninstall(args, parser)
 
 
+def _uninstall_inventory(path: Path) -> list[str]:
+    """Read cleanup history strictly; only a missing file means no history."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("harnesses", {}), dict):
+        raise ValueError(f"Invalid harness inventory: {path}")
+    return list(data.get("harnesses", {}))
+
+
+def _full_uninstall_harnesses() -> list[str]:
+    from core.setup.assets import manifest_path
+
+    if uses_system_config():
+        from core.setup.managed import ManagedState
+
+        names = _uninstall_inventory(Path(_config.CONFIG_FILE))
+        names += _uninstall_inventory(Path(_config.SYSTEM_CONFIG_FILE))
+        names += list(ManagedState.read().harnesses)
+    else:
+        names = list_installed_harnesses()
+    names += _uninstall_inventory(manifest_path())
+    if uses_system_config():
+        for name in names:
+            key = install_table.resolve(name)
+            if key is None:
+                raise ValueError(f"Cannot remove unknown harness: {name}")
+            if key == "copilot":
+                raise ValueError("Copilot needs per-repository cleanup before full managed removal")
+    return list(dict.fromkeys(names))
+
+
 def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.harness is not None and args.all:
         parser.error("give a harness name or --all, not both")
@@ -326,12 +360,11 @@ def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     # Each harness's uninstall first, so registrations outside the install dir
     # (settings.json hooks, config.toml notify, ...) go before the runtime does.
     failed = []
-    names = [] if uses_system_config() else list_installed_harnesses()
-    if uses_system_config():
-        names += [name for name in _system_harnesses() if name not in names]
-        from core.setup.managed import ManagedState
-
-        names += [name for name in ManagedState.read().harnesses if name not in names]
+    try:
+        names = _full_uninstall_harnesses()
+    except (OSError, ValueError) as e:
+        err(f"Cannot read uninstall inventory; kept ~/.arize/harness for retry: {e}")
+        return 1
     for name in names:
         key = install_table.resolve(name)
         if key is None:

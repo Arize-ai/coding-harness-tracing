@@ -67,12 +67,9 @@ def _install_plugin() -> None:
 def _uninstall_plugin() -> None:
     """Delete the plugin file only when it carries our header marker."""
     plugin_file = _plugin_file()
-    if not plugin_file.is_file():
-        return
-
     try:
         text = plugin_file.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return
 
     if not text.startswith(_HEADER_MARKER):

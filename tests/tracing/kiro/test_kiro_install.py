@@ -249,16 +249,16 @@ class TestUnregisterAllKiroHooks:
         data = json.loads(agent_path.read_text())
         assert data["hooks"] == {}
 
-    def test_skips_malformed_json(self, agents_dir):
+    def test_removal_rejects_malformed_json(self, agents_dir):
         from tracing.kiro.install import _unregister_all_kiro_hooks
 
         bad_file = agents_dir / "bad.json"
         bad_file.write_text("{not valid json!!!")
         original = bad_file.read_text()
 
-        _unregister_all_kiro_hooks()
+        with pytest.raises(json.JSONDecodeError):
+            _unregister_all_kiro_hooks()
 
-        # File untouched, no crash
         assert bad_file.read_text() == original
 
     def test_no_op_when_dir_missing(self, tmp_path, monkeypatch):

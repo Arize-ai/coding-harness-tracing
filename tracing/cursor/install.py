@@ -76,18 +76,24 @@ def uninstall() -> None:
     info("Cursor tracing uninstalled")
 
 
-def _load_hooks() -> dict:
-    """Load HOOKS_FILE as JSON, returning a fresh skeleton if missing or malformed."""
-    if not HOOKS_FILE.exists():
+def _load_hooks(*, strict: bool = False) -> dict:
+    """Load hooks; removal must fail on unreadable or malformed files."""
+    if not strict and not HOOKS_FILE.exists():
         return {"version": 1, "hooks": {}}
     try:
         data = json.loads(HOOKS_FILE.read_text())
         if not isinstance(data, dict):
+            if strict:
+                raise ValueError(f"Expected a JSON mapping in {HOOKS_FILE}")
             return {"version": 1, "hooks": {}}
         data.setdefault("version", 1)
         data.setdefault("hooks", {})
         return data
+    except FileNotFoundError:
+        return {"version": 1, "hooks": {}}
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         return {"version": 1, "hooks": {}}
 
 
@@ -132,10 +138,7 @@ def _unregister_cursor_hooks() -> None:
     Keeps other hooks intact.  Removes event keys that become empty after
     filtering.  No-op if file doesn't exist.  Honors dry_run().
     """
-    if not HOOKS_FILE.exists():
-        return
-
-    data = _load_hooks()
+    data = _load_hooks(strict=True)
     hooks = data.get("hooks", {})
     if not hooks:
         return

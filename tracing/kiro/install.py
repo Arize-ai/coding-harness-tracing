@@ -206,15 +206,16 @@ def _unregister_all_kiro_hooks() -> None:
     """Walk KIRO_AGENTS_DIR; in each agent JSON, remove entries whose
     command is ours. Drop empty event lists. If a file ended up empty AND was created by us
     (description matches the skeleton), delete it."""
-    if not KIRO_AGENTS_DIR.is_dir():
+    try:
+        agent_files = list(KIRO_AGENTS_DIR.iterdir())
+    except FileNotFoundError:
         return
     skeleton_desc = AGENT_SKELETON["description"]
 
-    for agent_file in KIRO_AGENTS_DIR.glob("*.json"):
-        try:
-            data = json.loads(agent_file.read_text())
-        except (OSError, json.JSONDecodeError):
+    for agent_file in agent_files:
+        if agent_file.suffix != ".json":
             continue
+        data = json.loads(agent_file.read_text())
 
         hooks = data.get("hooks") if isinstance(data, dict) else None
         if isinstance(hooks, list):

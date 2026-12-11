@@ -246,12 +246,9 @@ def _unregister_hooks() -> None:
     Drops an event list if it becomes empty, and drops the ``hooks`` key if it
     becomes empty. Everything else in the config is preserved.
     """
-    if not CONFIG_FILE.exists():
-        return
     try:
         config = _parse_config(CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        info(f"Warning: cannot parse {CONFIG_FILE} ({exc}); leaving it untouched")
+    except FileNotFoundError:
         return
 
     hooks = config.get("hooks")
