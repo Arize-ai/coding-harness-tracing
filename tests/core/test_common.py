@@ -540,6 +540,22 @@ class TestResolveKind:
 # ── build_span tests ──────────────────────────────────────────────────────
 
 
+@pytest.fixture
+def pinned_version(monkeypatch):
+    """Pin core.version() to "1.2.3"."""
+    monkeypatch.setattr("core.version", lambda: "1.2.3")
+
+
+@pytest.fixture
+def golden_span_with_metadata(golden_span, pinned_version):
+    """The golden span plus the metadata build_span adds."""
+    span = golden_span["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    span["attributes"].append(
+        {"key": "metadata", "value": {"stringValue": '{"coding-harness-tracing":{"version":"1.2.3"}}'}}
+    )
+    return golden_span
+
+
 class TestBuildSpan:
     def test_basic_structure(self):
         result = build_span(
@@ -669,11 +685,11 @@ class TestBuildSpan:
             attrs={"key": "val", "count": 5},
         )
         span = result["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
-        assert len(span["attributes"]) == 2
+        assert len(span["attributes"]) == 3
         assert span["attributes"][0] == {"key": "key", "value": {"stringValue": "val"}}
         assert span["attributes"][1] == {"key": "count", "value": {"intValue": 5}}
 
-    def test_golden_fixture(self, golden_span):
+    def test_golden_fixture(self, golden_span_with_metadata):
         """Build a span with known inputs and compare against golden fixture."""
         result = build_span(
             name="Turn 1",
@@ -687,7 +703,7 @@ class TestBuildSpan:
             service_name="test-service",
             scope_name="test-scope",
         )
-        assert result == golden_span
+        assert result == golden_span_with_metadata
 
 
 # ── build_span status tests ───────────────────────────────────────────────
@@ -809,10 +825,8 @@ class TestBuildSpanStatus:
         )
         assert self._span(result)["status"] == {"code": 1}
 
-    def test_existing_callers_unaffected_byte_for_byte(self, golden_span):
-        """Calling build_span without status kwargs produces identical output
-        to today's build (golden fixture has ``status == {"code": 1}``).
-        """
+    def test_existing_callers_unaffected_byte_for_byte(self, golden_span_with_metadata):
+        """Calling build_span without status kwargs gives the golden span plus metadata (``status == {"code": 1}``)."""
         result = build_span(
             name="Turn 1",
             kind="LLM",
@@ -825,7 +839,87 @@ class TestBuildSpanStatus:
             service_name="test-service",
             scope_name="test-scope",
         )
-        assert result == golden_span
+        assert result == golden_span_with_metadata
+
+
+# ── build_span metadata tests ─────────────────────────────────────────────
+
+
+@pytest.mark.usefixtures("pinned_version")
+class TestBuildSpanMetadata:
+    """build_span() adds a ``coding-harness-tracing`` object to ``metadata``."""
+
+    def _attrs(self, attrs=None):
+        result = build_span(name="t", kind="LLM", span_id="aa", trace_id="bb", start_ms=1000, attrs=attrs)
+        span = result["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        return {a["key"]: a["value"] for a in span["attributes"]}
+
+    def test_configured_user_id_wins_and_user_id_attr_unchanged(self, monkeypatch):
+        monkeypatch.setenv("ARIZE_USER_ID", "configured")
+        attrs = self._attrs({"user.id": "from-harness"})
+        assert attrs["metadata"] == {
+            "stringValue": '{"coding-harness-tracing":{"user_id":"configured","version":"1.2.3"}}'
+        }
+        assert attrs["user.id"] == {"stringValue": "from-harness"}
+
+    @pytest.mark.parametrize(
+        "span_attrs, expected",
+        [
+            (
+                {"user.id": "me@example.com"},
+                '{"coding-harness-tracing":{"user_id":"me@example.com","version":"1.2.3"}}',
+            ),
+            ({}, '{"coding-harness-tracing":{"version":"1.2.3"}}'),
+        ],
+        ids=["fallback", "neither"],
+    )
+    def test_user_id_from_attr_or_omitted(self, span_attrs, expected):
+        assert self._attrs(span_attrs)["metadata"] == {"stringValue": expected}
+
+    def test_fallback_version_sent_as_is(self, monkeypatch):
+        monkeypatch.setattr("core.version", lambda: "0.0.0")
+        assert self._attrs()["metadata"] == {"stringValue": '{"coding-harness-tracing":{"version":"0.0.0"}}'}
+
+    @pytest.mark.parametrize(
+        "existing, expected",
+        [
+            (
+                '{"team": "a", "coding-harness-tracing": {"version": "stale"}}',
+                '{"coding-harness-tracing":{"version":"1.2.3"},"team":"a"}',
+            ),
+            ({"team": "a"}, '{"coding-harness-tracing":{"version":"1.2.3"},"team":"a"}'),
+            ("foo", '{"coding-harness-tracing":{"version":"1.2.3"},"value":"foo"}'),
+            ("[1]", '{"coding-harness-tracing":{"version":"1.2.3"},"value":"[1]"}'),
+        ],
+    )
+    def test_existing_metadata(self, existing, expected):
+        assert self._attrs({"metadata": existing})["metadata"] == {"stringValue": expected}
+
+    @pytest.mark.parametrize("bad", [float("nan"), object()], ids=["nan", "unserializable"])
+    def test_unencodable_metadata_left_unchanged(self, bad):
+        existing = {"x": bad}
+        assert self._attrs({"metadata": existing})["metadata"] == {"stringValue": str(existing)}
+
+    def test_failure_leaves_span_unchanged(self, monkeypatch):
+        def boom():
+            raise RuntimeError("no version")
+
+        monkeypatch.setattr("core.version", boom)
+        assert self._attrs({"metadata": {"team": "a"}, "k": "v"}) == {
+            "metadata": {"stringValue": "{'team': 'a'}"},
+            "k": {"stringValue": "v"},
+        }
+
+    def test_multi_span_keeps_each_metadata(self):
+        payloads = [
+            build_span(name=f"s{i}", kind="LLM", span_id=f"id{i}", trace_id="t", attrs={"user.id": f"u{i}"})
+            for i in range(2)
+        ]
+        spans = build_multi_span(payloads)["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        metadata = [next(a["value"] for a in s["attributes"] if a["key"] == "metadata") for s in spans]
+        assert metadata == [
+            {"stringValue": f'{{"coding-harness-tracing":{{"user_id":"u{i}","version":"1.2.3"}}}}'} for i in range(2)
+        ]
 
 
 # ── build_multi_span tests ────────────────────────────────────────────────
@@ -2011,7 +2105,7 @@ class TestBuildSpanCustomAttributes:
             attrs={"project.name": "p", "user.id": "u"},
         )
         attrs = self._attrs_dict(result)
-        assert set(attrs.keys()) == {"project.name", "user.id"}
+        assert set(attrs.keys()) == {"project.name", "user.id", "metadata"}
 
     def test_caller_attrs_dict_not_mutated(self, monkeypatch):
 
