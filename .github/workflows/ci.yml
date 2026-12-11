@@ -39,10 +39,11 @@ jobs:
 
   # The Linux and macOS counterpart of windows-offline: builds the wheel and
   # installs it into a throwaway HOME, with the real install.sh --wheel-dir or
-  # with pip and arize-harness setup. Developers run the same script locally,
-  # so a failure here reproduces with one command.
+  # with uv tool install and arize-harness setup. from-old first makes an old
+  # venv install for install.sh to move over. Developers run the same script
+  # locally, so a failure here reproduces with one command.
   unix-offline:
-    name: Unix offline install (${{ matrix.installer }}, ${{ matrix.os }}, ${{ matrix.harness }})
+    name: Unix offline install (${{ matrix.installer }}${{ matrix.from-old && ' from old' || '' }}, ${{ matrix.os }}, ${{ matrix.harness }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -51,6 +52,10 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         harness: [claude]
         installer: [install.sh, arize-harness]
+        from-old: ["", "1"]
+        exclude:
+          - installer: arize-harness
+            from-old: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -66,6 +71,7 @@ jobs:
       - name: Smoke-test ${{ matrix.installer }}
         env:
           SMOKE_INSTALLER: ${{ matrix.installer }}
+          SMOKE_FROM_OLD: ${{ matrix.from-old }}
         run: scripts/smoke-install.sh ${{ matrix.harness }}
 
   # The MDM install path: scripts/mdm/macos/install.sh as real root on a

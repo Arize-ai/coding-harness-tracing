@@ -1,6 +1,6 @@
 # Arize Coding Harness Tracing
 
-> **Important: certificate security update.** Existing installations should update to pip 26.2.2, certifi 2026.10.23, and the latest coding-harness-tracing package. First install Python 3.11 or later, then run the updater:
+> **Important: certificate security update.** Existing installations should update to the latest coding-harness-tracing package. On macOS and Linux the updater moves an old `~/.arize/harness/venv` install to a `uv tool` install; on Windows it updates to pip 26.2.2 and certifi 2026.10.23 (install Python 3.11 or later first). Run the updater:
 >
 > macOS and Linux:
 > ```bash
@@ -13,9 +13,9 @@
 > call "%TEMP%\arize-install.bat" update
 > ```
 >
-> The updater replaces an older managed Python environment and applies all three updates. See the [Python certificate incident notice](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576) for details.
+> The updater replaces an older managed Python environment. See the [Python certificate incident notice](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576) for details.
 >
-> The secured pip bootstrap connects directly to `files.pythonhosted.org` with pip configuration disabled. Environments that depend on pip configuration for a private certificate authority or proxy should use the documented `--wheel-dir` offline installation path.
+> On Windows, the secured pip bootstrap connects directly to `files.pythonhosted.org` with pip configuration disabled. Environments that depend on pip configuration for a private certificate authority or proxy should use the documented `--wheel-dir` offline installation path.
 
 Trace AI coding sessions to [Arize AX](https://arize.com) or [Phoenix](https://github.com/Arize-ai/phoenix) with [OpenInference](https://github.com/Arize-ai/openinference) spans. Each harness integration emits spans for prompts, tool calls, model responses, and session lifecycle events.
 
@@ -23,7 +23,7 @@ Claude Code tracing reconstructs each turn as an `AGENT` span containing per-res
 
 ## Quick Start
 
-You need Python 3.11+ and the harness you want to trace. The commands below are the three most common installs on macOS and Linux. Each one downloads the installer, asks where to send spans (Phoenix or [Arize AX](https://arize.com)), then writes credentials to `~/.arize/harness/config.json`. For Windows commands and the rest of the supported harnesses, see [Supported Harnesses](#supported-harnesses).
+You need the harness you want to trace. On macOS and Linux the installer runs `uv tool install coding-harness-tracing`, installing uv first if it's missing; uv brings its own Python if needed. Windows needs Python 3.11+. The commands below are the three most common installs on macOS and Linux. Each one downloads the installer, asks where to send spans (Phoenix or [Arize AX](https://arize.com)), then writes credentials to `~/.arize/harness/config.json`. For Windows commands and the rest of the supported harnesses, see [Supported Harnesses](#supported-harnesses).
 
 ### Claude Code
 
@@ -166,7 +166,7 @@ Values come from the environment.
 | `ARIZE_LOG_PROMPTS` | `false` | Set `true` to capture prompt text. |
 | `ARIZE_LOG_TOOL_DETAILS` | `false` | Set `true` to capture tool commands, file paths and URLs. |
 | `ARIZE_LOG_TOOL_CONTENT` | `false` | Set `true` to capture tool output. |
-| `ARIZE_WHEEL_DIR` | — | Install from local wheels in this directory instead of downloading the repo. Same as `--wheel-dir`; no network and no remote code execution. Supported by `install.sh` and `install.bat` alike. |
+| `ARIZE_WHEEL_DIR` | — | Install from local wheels in this directory, with no network and no remote code execution. Same as `--wheel-dir`. Supported by `install.sh` and `install.bat` alike; `install.sh` needs uv and Python 3.11+ already on the machine for it. |
 | `ARIZE_KIRO_AGENT` | `arize-traced` | Kiro only — which agent to install hooks into. |
 | `ARIZE_KIRO_SET_DEFAULT` | `false` | Kiro only — also make that agent Kiro's default. |
 
@@ -195,7 +195,9 @@ If a required value is missing, setup exits non-zero and changes nothing. Intera
 
 ### Updating
 
-`install.sh update` pulls the latest code and re-registers every harness already in `config.json`. Re-registering runs each harness's installer, so in a terminal it still asks for each project name, exactly as before.
+`install.sh update` upgrades the `uv tool` install and re-registers every harness already in `config.json`. Re-registering runs each harness's setup, so in a terminal it still asks for each project name, exactly as before.
+
+An old `~/.arize/harness/venv` install is moved over by `install.sh update` or any `install.sh <harness>`: every configured harness is set up from the `uv tool` install first, and only then are the venv and the old source tree removed. `config.json`, `state/`, `logs/`, `manifest.json` and `claude_plugin/` stay. If any setup fails, the old install is left as it was. `install.sh` refuses to touch an `arize-harness` installed another way, such as with pipx, as a binary, or system-wide.
 
 With no terminal to answer on — CI, a cron job, a script — it takes the stored values instead of failing. Credentials aren't re-read on that path, even though a non-interactive `setup` replaces them; only the project name is confirmed, and it keeps whatever is in `config.json`.
 
