@@ -286,7 +286,11 @@ step "a re-run changes nothing"
 before="$(snapshot)"
 expect_exit 0 "$VERSION" "$work/links"
 grep -q "system install is current" "$LOG" || die "the re-run reinstalled"
-[[ "$(snapshot)" == "$before" ]] || die "the re-run changed files"
+after="$(snapshot)"
+if [[ "$after" != "$before" ]]; then
+    diff <(echo "$before") <(echo "$after") || true
+    die "the re-run changed files"
+fi
 
 step "a new key changes only the system config"
 before="$(snapshot)"

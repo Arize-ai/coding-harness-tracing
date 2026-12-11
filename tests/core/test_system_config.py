@@ -193,6 +193,16 @@ class TestRootSetup:
         assert result.returncode == 0, result.stdout + result.stderr
         assert set(json.loads(system.read_text())["harnesses"]) == {"codex"}
 
+    def test_repeated_complete_policy_has_identical_bytes(self, tmp_path, system):
+        home = _home(tmp_path)
+        args = ("setup", "-y", "--scope", "system", "--harnesses", "claude-code", "cursor")
+        env = {**ARIZE, "ARIZE_USER_ID": "employee@example.com"}
+        assert _cli(home, system, "root", *args, **env).returncode == 0
+        before = system.read_bytes()
+        result = _cli(home, system, "root", *args, **env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert system.read_bytes() == before
+
     def test_complete_policy_refreshes_generated_projects_and_backend(self, tmp_path, system):
         _write(
             system, {"harnesses": {"claude-code": {"project_name": "claude-code/old@example.com", "api_key": "old"}}}

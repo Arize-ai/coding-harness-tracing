@@ -67,7 +67,7 @@ def _is_current(path: Path, text: str) -> bool:
 
 def _write(path: Path, config: dict) -> None:
     """Atomically write root:wheel 0644, without exposing a partially written policy."""
-    text = json.dumps(config, indent=2)
+    text = json.dumps(config, indent=2, sort_keys=True)
     if dry_run():
         info(f"would write {path} (root:wheel 0644, readable by local accounts)")
         return
