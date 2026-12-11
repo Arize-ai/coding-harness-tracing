@@ -127,14 +127,14 @@ A free-form identifier attached to every span as `user.id`. Useful when multiple
 The project that groups spans for this harness. Arize AX defaults to `<harness>/<email>`, using the first email address found in this order:
 
 1. The user ID entered during installation.
-2. `ARIZE_USER_ID`. The file named by `ARIZE_ENV_FILE` takes precedence over the process environment.
+2. `ARIZE_USER_ID`.
 3. The saved `harnesses.<harness>.user_id`.
 4. The saved top-level `user_id`.
 5. `git user.email`.
 
 Values that are not email addresses are skipped. If no email is found, the default is the harness name and the installer prints commands that set an email. Phoenix defaults to the harness name. Selecting an email for the project does not change the saved user ID.
 
-Press Enter to accept the default or type another project name. A backend-specific project setting in the file named by `ARIZE_ENV_FILE` overrides the saved project and generated default. Without that file setting, reinstalling keeps the saved project. The installer ignores project variables inherited from the process environment in both interactive and non-interactive mode. A typed project name wins over every default.
+Press Enter to accept the default or type another project name. A saved `harnesses.<harness>.project_name`, then a top-level `project_name` in `config.json`, beats the generated default, so reinstalling keeps the saved project. The installer ignores the project variables in the environment (`ARIZE_PROJECT_NAME`, `PHOENIX_PROJECT`, `PHOENIX_PROJECT_NAME`): harness settings export them into every agent session. A typed project name wins over every default.
 
 #### 5. Content logging
 
@@ -150,17 +150,7 @@ You're only asked these the first time you install a harness — subsequent inst
 
 Pass `--non-interactive` (or `-y`) to skip every prompt above and use the resolution rules below. A missing required value is an error rather than a prompt. Use this mode from a script, from CI, or when a coding agent drives the install.
 
-Values come from the environment, or from a dotenv file named explicitly with `ARIZE_ENV_FILE`. Using a file keeps the API key out of the command line and shell history.
-
-**A named file takes precedence over existing environment variables** — an already-installed harness exports `ARIZE_API_KEY`, `ARIZE_SPACE_ID` and `ARIZE_PROJECT_NAME` into every agent session, and those inherited values should not beat credentials you just wrote to a file. Only the keys below are read out of it, so a file full of unrelated settings is safe to use.
-
-Parsing is [`python-dotenv`](https://pypi.org/project/python-dotenv/)'s `dotenv_values`, so quoting, `export` prefixes, comments and escapes behave as they do for every other dotenv consumer. Like the package's other runtime dependency, `json5`, it is imported by the installer alone — the hooks that run inside a traced session still use nothing outside the stdlib. A line it cannot parse is a hard error rather than a skip: a credential quietly falling back to the environment is the outcome this whole section exists to avoid.
-
-There is deliberately **no automatic `./.env` search**. Because a named file outranks the environment, reading the working directory would let a cloned repository's dotenv choose `ARIZE_OTLP_ENDPOINT` or `PHOENIX_ENDPOINT` while your real credentials came from the environment — installing a config that sends spans and a bearer API key to an endpoint the repo picked, for every later session on the machine. Name the file you mean:
-
-```bash
-ARIZE_ENV_FILE=~/.arize/onboarding.env ./install.sh claude --non-interactive
-```
+Values come from the environment.
 
 ```bash
 ./install.sh claude --non-interactive
@@ -171,40 +161,35 @@ ARIZE_ENV_FILE=~/.arize/onboarding.env ./install.sh claude --non-interactive
 | `ARIZE_API_KEY` + `ARIZE_SPACE_ID` | — | Arize AX credentials. Both required for the Arize backend. |
 | `PHOENIX_ENDPOINT`, `PHOENIX_API_KEY` | `http://localhost:6006` | Phoenix endpoint and optional API key. |
 | `ARIZE_BACKEND` | inferred | `arize` or `phoenix`. Inferred when unset: a space ID means Arize AX, a Phoenix endpoint means Phoenix. When both are present, or an Arize key appears with only a Phoenix endpoint, the install stops and asks you to set this rather than guess — guessing would discard one backend's credentials. |
-| `ARIZE_PROJECT_NAME` | `<harness>/<email>` | Arize AX project. Read only from the file named by `ARIZE_ENV_FILE`, before a saved project or generated default. The installer ignores the process environment value. |
-| `PHOENIX_PROJECT`, `PHOENIX_PROJECT_NAME` | harness name | Phoenix project. Read only from the file named by `ARIZE_ENV_FILE`. `PHOENIX_PROJECT` wins when both are set in that file. The installer ignores process environment values. |
 | `ARIZE_USER_ID` | — | Optional `user.id` on every span. Also an email source for the Arize AX project default when the entered install user ID is blank or is not an email address. |
 | `ARIZE_OTLP_ENDPOINT` | `otlp.arize.com:443` | Override for hosted/dedicated Arize instances. |
 | `ARIZE_LOG_PROMPTS` | `false` | Set `true` to capture prompt text. |
 | `ARIZE_LOG_TOOL_DETAILS` | `false` | Set `true` to capture tool commands, file paths and URLs. |
 | `ARIZE_LOG_TOOL_CONTENT` | `false` | Set `true` to capture tool output. |
-| `ARIZE_ENV_FILE` | — | Dotenv file to read. No file is read unless this is set. A path that is not a readable file is an error, not a fall-back to the environment. |
 | `ARIZE_WHEEL_DIR` | — | Install from local wheels in this directory, with no network and no remote code execution. Same as `--wheel-dir`. Supported by `install.sh` and `install.bat` alike; `install.sh` needs uv and Python 3.11+ already on the machine for it. |
 | `ARIZE_KIRO_AGENT` | `arize-traced` | Kiro only — which agent to install hooks into. |
 | `ARIZE_KIRO_SET_DEFAULT` | `false` | Kiro only — also make that agent Kiro's default. |
 
-In a dotenv file, an unquoted value ends at a whitespace-preceded `#`, so `ARIZE_SPACE_ID=abc # my space` yields `abc`. Quote the value to keep a literal `#`.
-
 Content logging is **off by default here**, unlike the interactive wizard where each question defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
 
-The API key is never echoed. The installer reports only that it found one and where it came from. Resolved settings include their source, such as a dotenv path, `$VAR`, `saved project`, or `default`, so a wrong-credentials install is diagnosable:
+The API key is never echoed. The installer reports only that it found one and where it came from. Resolved settings include their source, such as `$VAR`, `saved project`, or `default`, so a wrong-credentials install is diagnosable:
 
 ```
 [arize] Backend: Arize AX at otlp.arize.com:443 (from default)
-[arize]   space ID: my-space (from /path/to/.env)
-[arize]   API key: found (from /path/to/.env)
+[arize]   space ID: my-space (from $ARIZE_SPACE_ID)
+[arize]   API key: found (from $ARIZE_API_KEY)
 [arize] Project name: codex/dev@example.com (from default)
 ```
 
 An API key on its own is rejected as ambiguous, since both backends use one.
 
-**Re-running setup over a saved harness replaces its backend.** A non-interactive `arize-harness setup <harness>` for a harness that is already configured rewrites its `target`, `endpoint`, `api_key` and `space_id` from the environment or `ARIZE_ENV_FILE`, so re-running it rotates keys. Nothing is inferred on this path:
+**Re-running setup over a saved harness replaces its backend.** A non-interactive `arize-harness setup <harness>` for a harness that is already configured rewrites its `target`, `endpoint`, `api_key` and `space_id` from the environment, so re-running it rotates keys. Nothing is inferred on this path:
 
 - `ARIZE_BACKEND` (or `--backend`) is required.
 - Phoenix needs `PHOENIX_ENDPOINT`. `PHOENIX_API_KEY` is optional, with a warning when it is unset.
 - Arize AX needs `ARIZE_API_KEY` and `ARIZE_SPACE_ID`. `ARIZE_OTLP_ENDPOINT` defaults to `otlp.arize.com:443`, with a warning.
 - `ARIZE_USER_ID`, when set, replaces the saved user ID. When it is unset, the saved one is kept.
-- Logging settings and the collector are kept. The project name is kept unless the file named by `ARIZE_ENV_FILE` sets one (`ARIZE_PROJECT_NAME`, or `PHOENIX_PROJECT` / `PHOENIX_PROJECT_NAME` for Phoenix); see [Project name](#4-project-name).
+- Logging settings and the project name are kept; see [Project name](#4-project-name).
 
 If a required value is missing, setup exits non-zero and changes nothing. Interactive setup keeps the saved backend, as before.
 
@@ -258,6 +243,42 @@ sudo sh -c 'umask 022 && UV_TOOL_DIR=/opt/arize/tools UV_TOOL_BIN_DIR=/usr/local
 ```
 
 Windows has no system-wide install.
+
+### System config (macOS)
+
+On macOS, root can write one config for the machine instead of each user running the setup prompts. It lives at `/Library/Application Support/Arize/harness/config.json`, owned by `root:wheel` with mode `0400` and an ACL that lets one user read it. It has the same shape as `~/.arize/harness/config.json`. Top-level `target`, `endpoint`, `api_key`, `space_id` and `project_name` apply to every harness, and a `harnesses.<harness>` entry overrides them for that harness:
+
+```json
+{
+  "target": "arize",
+  "endpoint": "otlp.arize.com:443",
+  "api_key": "...",
+  "space_id": "...",
+  "user_id": "dev@example.com",
+  "logging": {"prompts": false, "tool_details": false, "tool_content": false},
+  "harnesses": {"claude-code": {"project_name": "claude-code/dev@example.com"}}
+}
+```
+
+**Hooks read one file.** If `~/.arize/harness/config.json` exists, it is used and the system config is ignored entirely. Otherwise the system config is used. Environment variables still override either file. Remove the user config to switch to the system config.
+
+Root writes the system config from the same environment variables as a non-interactive install, then the user registers hooks against it:
+
+```bash
+sudo env ARIZE_BACKEND=arize ARIZE_API_KEY=... ARIZE_SPACE_ID=... ARIZE_USER_ID=dev@example.com \
+  arize-harness setup claude -y --scope system --reader dev
+arize-harness setup claude -y --scope system
+```
+
+| Command | Run as | Effect |
+|---------|--------|--------|
+| `setup [<harness>] --scope system --reader <user>` | root | Writes the backend, `user_id` and `logging` settings, plus the harness's `project_name`, to the system config. Registers no hooks. |
+| `setup <harness> --scope system` | the user | Registers hooks. Checks the system config is readable. Writes no `config.json`. |
+| `setup <harness>` (`--scope user`, the default) | the user | Writes `~/.arize/harness/config.json`. Interactive setup asks first if that would hide an existing system config; non-interactive setup warns. |
+| `uninstall --scope system` | root | Removes the system config. |
+| `uninstall <harness>` or `--all`, with `--scope system` | the user | Removes hooks and runtime files, keeping `~/.arize/harness/config.json`. |
+
+`status` names the system config and says whether it is in use or ignored.
 
 ### Checking what's installed
 

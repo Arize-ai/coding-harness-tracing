@@ -3,6 +3,7 @@
     python -I -B scripts/smoke_wheel_check.py harnesses
     python -I -B scripts/smoke_wheel_check.py entries <arize-harness> <harness>...
     python -I -B scripts/smoke_wheel_check.py no-entries <harness>...
+    python -I -B scripts/smoke_wheel_check.py hook-files <harness>...
     python -I -B scripts/smoke_wheel_check.py hook-list <hook --list output> <harness>...
     python -I -B scripts/smoke_wheel_check.py json <file>
     python -I -B scripts/smoke_wheel_check.py snapshot <out> <dir>...
@@ -117,6 +118,13 @@ def no_entries(names: list[str]) -> int:
     problems = [p for name in names for p in _unparsable(name)]
     problems += [f"{name}: {file}: entry left: {value!r}" for name in names for file, value in _ours(name)]
     return _fail(problems)
+
+
+def hook_files(names: list[str]) -> int:
+    """Prints each existing file that holds a harness's hook entries, one per line."""
+    for file in sorted({file for name in names for file, _ in _values(name)}):
+        print(file)
+    return 0
 
 
 def hook_list(output: Path, names: list[str]) -> int:
@@ -278,6 +286,8 @@ def main(argv: list[str]) -> int:
         return entries(args[0], args[1:])
     if cmd == "no-entries" and args:
         return no_entries(args)
+    if cmd == "hook-files" and args:
+        return hook_files(args)
     if cmd == "hook-list" and len(args) >= 2:
         return hook_list(Path(args[0]), args[1:])
     if cmd == "json" and len(args) == 1:

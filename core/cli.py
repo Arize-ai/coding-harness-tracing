@@ -13,7 +13,7 @@ Usage:
 stdin and any remaining arguments passed through untouched. It is invoked on
 every hook event, so it must start fast: keep this module's imports to the
 standard library, and import anything heavier (``core.setup``, which pulls in
-``python-dotenv``) inside the subcommand that needs it. The other subcommands
+``json5``) inside the subcommand that needs it. The other subcommands
 live in ``core.setup.commands`` and are parsed by argparse there, after
 ``hook`` has been ruled out, so a hook command never exits 2.
 """

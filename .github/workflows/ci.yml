@@ -180,7 +180,7 @@ jobs:
           python -m pip install --isolated --quiet --disable-pip-version-check --no-deps --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
           python -m pip install --quiet wheel
           python -m pip wheel --no-deps -w wheelhouse . || exit /b 1
-          python -m pip download --only-binary :all: --no-deps -d wheelhouse pip==26.2.2 python-dotenv json5 certifi==2026.10.23 || exit /b 1
+          python -m pip download --only-binary :all: --no-deps -d wheelhouse pip==26.2.2 json5 certifi==2026.10.23 || exit /b 1
           dir /b wheelhouse
 
       # USERPROFILE is what install.bat derives INSTALL_DIR from, so pointing it
@@ -189,12 +189,11 @@ jobs:
       - name: Offline install, no prompts
         shell: cmd
         env:
-          ARIZE_ENV_FILE: ${{ github.workspace }}\creds.env
+          ARIZE_API_KEY: ci-not-a-real-key
+          ARIZE_SPACE_ID: ci-space
+          ARIZE_LOG_PROMPTS: "true"
         run: |
           mkdir "%GITHUB_WORKSPACE%\fakehome" 2>nul
-          > "%GITHUB_WORKSPACE%\creds.env" echo ARIZE_API_KEY=ci-not-a-real-key
-          >>"%GITHUB_WORKSPACE%\creds.env" echo ARIZE_SPACE_ID=ci-space
-          >>"%GITHUB_WORKSPACE%\creds.env" echo ARIZE_LOG_PROMPTS=true
           set "USERPROFILE=%GITHUB_WORKSPACE%\fakehome"
           call install.bat claude --wheel-dir "%GITHUB_WORKSPACE%\wheelhouse" --non-interactive
           if errorlevel 1 ( echo install.bat failed & exit /b 1 )
@@ -251,7 +250,9 @@ jobs:
       - name: A failed reinstall fails the update
         shell: cmd
         env:
-          ARIZE_ENV_FILE: ${{ github.workspace }}\creds.env
+          ARIZE_API_KEY: ci-not-a-real-key
+          ARIZE_SPACE_ID: ci-space
+          ARIZE_LOG_PROMPTS: "true"
         run: |
           set "USERPROFILE=%GITHUB_WORKSPACE%\updhome"
           mkdir "%USERPROFILE%" 2>nul
@@ -276,7 +277,9 @@ jobs:
       - name: Repo-mode install still works
         shell: cmd
         env:
-          ARIZE_ENV_FILE: ${{ github.workspace }}\creds.env
+          ARIZE_API_KEY: ci-not-a-real-key
+          ARIZE_SPACE_ID: ci-space
+          ARIZE_LOG_PROMPTS: "true"
         run: |
           mkdir "%GITHUB_WORKSPACE%\repohome" 2>nul
           set "USERPROFILE=%GITHUB_WORKSPACE%\repohome"
