@@ -19,6 +19,7 @@ def status_paths(tmp_path, monkeypatch):
 
     monkeypatch.setattr(status, "INSTALL_DIR", install_dir)
     monkeypatch.setattr(status, "CONFIG_FILE", config_file)
+    monkeypatch.setattr("core.config.CONFIG_FILE", config_file)
     monkeypatch.setattr(setup, "INSTALL_DIR", install_dir)
     monkeypatch.setattr(setup, "VENV_DIR", install_dir / "venv")
 

@@ -49,6 +49,11 @@ def uses_system_config() -> bool:
     return _scope == "system"
 
 
+def load_setup_config(config_path: Optional[str] = None) -> dict:
+    """Read setup's selected source without inspecting an ignored personal file."""
+    return load_config(str(_config.SYSTEM_CONFIG_FILE) if uses_system_config() else config_path)
+
+
 # ---------------------------------------------------------------------------
 # Output helpers (unchanged)
 # ---------------------------------------------------------------------------
@@ -720,7 +725,7 @@ def _system_user_id(harness_name: str) -> str:
         sys.exit(1)
     info(f"Using the system config {path}")
     if CONFIG_FILE.exists():
-        warn(f"{CONFIG_FILE} exists, so hooks ignore the system config; remove it to use the system config.")
+        info(f"Preserved {CONFIG_FILE}; the system config takes priority.")
     harnesses = config.get("harnesses")
     entry = harnesses.get(harness_name) if isinstance(harnesses, dict) else None
     user_id = entry.get("user_id") if isinstance(entry, dict) else None

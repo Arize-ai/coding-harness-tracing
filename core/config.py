@@ -49,17 +49,27 @@ def load_config(config_path=None):
 
 
 def effective_config_path():
-    """The config file hooks read: the user config if it exists, else the system config; None if neither."""
+    """Select managed configuration before personal configuration, without merging them."""
+    try:
+        os.lstat(SYSTEM_CONFIG_FILE)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except PermissionError:
+        # An inaccessible managed directory is an error, not permission to use
+        # personal settings instead. The loader will report the read failure.
+        return str(SYSTEM_CONFIG_FILE)
+    else:
+        return str(SYSTEM_CONFIG_FILE)
     if os.path.isfile(CONFIG_FILE):
         return str(CONFIG_FILE)
-    if os.path.isfile(SYSTEM_CONFIG_FILE):
-        return str(SYSTEM_CONFIG_FILE)
     return None
 
 
 def load_effective_config():
     """Load the one config file in effect; the other is ignored entirely. {} if neither exists."""
     path = effective_config_path()
+    if path == str(SYSTEM_CONFIG_FILE) and not os.path.isfile(path):
+        raise ValueError(f"System config is not a readable file: {path}")
     return load_config(path) if path else {}
 
 

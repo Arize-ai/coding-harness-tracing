@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # MDM smoke test: runs scripts/mdm/macos/install.sh as real root on a fresh Mac,
 # with a stand-in for the Arize MDM profile's plist. Checks the system install, the
-# system config and the setup of the account named in LocalUsername, while other
-# accounts stay unchanged. Last, runs uninstall.sh and
-# checks nothing is left. CI's mdm-macos job runs this script.
+# system config, GUI LaunchAgent and per-user synchronization. Runs uninstall.sh
+# and checks nothing is left. CI's mdm-macos job runs this script.
 #
 #   scripts/smoke-mdm-macos.sh <wheel>
 #
@@ -29,6 +28,9 @@ WHEEL="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
     { echo "smoke-mdm: writes to /opt and /usr/local/bin; run in CI or set SMOKE_MDM_FORCE=1" >&2; exit 2; }
 [[ "$(id -u)" != 0 ]] || { echo "smoke-mdm: run as a normal user with sudo, not as root" >&2; exit 2; }
 sudo -n true 2>/dev/null || { echo "smoke-mdm: needs passwordless sudo" >&2; exit 2; }
+runner_uid="$(id -u)"
+launchctl print "gui/$runner_uid" >/dev/null 2>&1 ||
+    { echo "smoke-mdm: needs an active GUI session to test the real LaunchAgent" >&2; exit 2; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/mdm/macos/install.sh"
@@ -44,6 +46,7 @@ VERSION="$(basename "$WHEEL" | cut -d- -f2)"
 BROKEN_VERSION="99.0.0"  # the version of the broken builds
 CREDS="/Library/Application Support/Arize/harness"
 SYSTEM_CONFIG="$CREDS/config.json"
+AGENT=/Library/LaunchAgents/com.arize.harness.plist
 USERS="smoke-alice smoke-bob"
 ALICE=smoke-alice
 BOB=smoke-bob
@@ -66,7 +69,6 @@ email() { echo "$1@example.com"; }
 profile_email() {
     rm -f "$PROFILE"
     plutil -create xml1 "$PROFILE"
-    plutil -insert LocalUsername -string "$ALICE" "$PROFILE"
     [[ $# == 0 ]] || plutil -insert Email -string "$1" "$PROFILE"
 }
 
@@ -200,29 +202,13 @@ step "a failed first install exits 1 and leaves nothing"
 expect_exit 1 "$BROKEN_VERSION" "$(broken_links unresolvable)"
 installed && die "a failed first install left files behind"
 
-step "create the selected account and an unrelated account"
-uid=5001
-for user in $USERS; do
-    add_user "$user" "$uid"
-    uid=$((uid + 1))
-done
-
-step "an unfilled LocalUsername exits 2 and sets up nobody"
-plutil -replace LocalUsername -string '$LOCAL_USERNAME' "$PROFILE"
-mark_log
-expect_exit 2 "$VERSION" "$work/links"
-new_log | grep -q 'invalid LocalUsername' || die "the unfilled LocalUsername wasn't reported"
-installed && die "an unfilled LocalUsername installed files"
-sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled LocalUsername"
-
 step "a profile Email Iru didn't fill in exits 1 and sets up nobody"
 profile_email '$EMAIL'
 mark_log
 expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
 new_log | grep -qF 'Email is $EMAIL, not an address' || die "the unfilled Email wasn't reported"
 new_log | grep -q "error: no email" || die "the missing email wasn't reported as an error"
-[[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install isn't owned by root"
-reports "$VERSION" || die "$BIN --version, run as $(id -un), doesn't report exactly $VERSION"
+installed && die "invalid email installed shared components"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unfilled Email"
 
 step "a profile with no Email exits 1 and sets up nobody"
@@ -239,29 +225,62 @@ expect_exit 1 "$VERSION" "$work/links" ARIZE_MDM_HARNESSES=claude-code
 new_log | grep -q "not a usable email" || die "the unusable Email wasn't reported"
 sudo test -e "$SYSTEM_CONFIG" && die "the system config was written for an unusable Email"
 
-step "install $VERSION only for LocalUsername, with several accounts present"
+step "install $VERSION before the employee accounts exist"
 profile_email "$(email "$ALICE")"
 expect_exit 0 "$VERSION" "$work/links"
-sudo test -e "/Users/$ALICE/.arize/harness/config.json" && die "MDM setup wrote $ALICE's user config"
-sudo test -e "/Users/$BOB/.arize" && die "MDM setup wrote $BOB's files"
-[[ -e "$HOME/.arize" ]] && die "MDM setup wrote the runner's files"
+[[ "$(stat -f %Su /opt/arize/tools/coding-harness-tracing)" == root ]] || die "the install is not owned by root"
+reports "$VERSION" || die "the shared command does not report $VERSION"
+sudo test -f "$AGENT" || die "the global LaunchAgent is missing"
+[[ "$(sudo stat -f '%Su:%Sg %Lp' "$AGENT")" == "root:wheel 644" ]] || die "the LaunchAgent ownership or mode is wrong"
+[[ "$(plutil -extract LimitLoadToSessionType raw -o - "$AGENT")" == Aqua ]] || die "the LaunchAgent is not GUI-only"
+[[ "$(plutil -extract StartInterval raw -o - "$AGENT")" == 900 ]] || die "the LaunchAgent interval is wrong"
+sudo test -e "/Users/$ALICE/.arize" && die "installation created an employee home"
 
-step "system config: root:wheel 0400, readable by $ALICE only"
-[[ "$(sudo stat -f '%Su:%Sg %Lp' "$SYSTEM_CONFIG")" == "root:wheel 400" ]] || die "$SYSTEM_CONFIG isn't root:wheel 0400"
-[[ "$(ls -led "$SYSTEM_CONFIG" | sed -n 's/^ *[0-9][0-9]*: //p')" == "user:$ALICE allow read" ]] ||
-    die "$SYSTEM_CONFIG's ACL isn't read for $ALICE only"
-as_user "$ALICE" cat "$SYSTEM_CONFIG" >/dev/null || die "$ALICE can't read $SYSTEM_CONFIG"
-as_user "$BOB" cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "$BOB can read $SYSTEM_CONFIG"
-cat "$SYSTEM_CONFIG" >/dev/null 2>&1 && die "the runner can read $SYSTEM_CONFIG"
-[[ "$(system_value user_id)" == "$(email "$ALICE")" ]] || die "the system config's user ID isn't the profile email"
+step "the real LaunchAgent completes setup in the runner GUI session"
+sudo launchctl print "gui/$runner_uid/com.arize.harness" >/dev/null || die "the runner's agent is not loaded"
+ready=0
+for attempt in {1..60}; do
+    if "$PY" -I -c '
+import json, pathlib, sys
+state = json.loads(pathlib.Path.home().joinpath(".arize/harness/state/mdm.json").read_text())
+policy = json.loads(pathlib.Path("/Library/Application Support/Arize/harness/config.json").read_text())
+current = pathlib.Path("/Library/Application Support/Arize/harness/config.json").stat().st_mtime_ns
+sys.exit(0 if state["revision"] == current and set(state["harnesses"]) == set(policy["harnesses"]) and all(v == "ready" for v in state["harnesses"].values()) else 1)
+' >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+done
+[[ "$ready" == 1 ]] || die "the existing GUI agent did not finish setup"
+
+step "shared config: root:wheel 0644, readable but not writable by local users"
+[[ "$(sudo stat -f '%Su:%Sg %Lp' "$SYSTEM_CONFIG")" == "root:wheel 644" ]] || die "the shared config mode is wrong"
+[[ -z "$(ls -led "$SYSTEM_CONFIG" | sed -n 's/^ *[0-9][0-9]*: //p')" ]] || die "the shared config has an ACL"
+cat "$SYSTEM_CONFIG" >/dev/null || die "the runner cannot read the system config"
+[[ "$(system_value user_id)" == "$(email "$ALICE")" ]] || die "the shared email is wrong"
 for h in $HARNESSES; do
-    [[ "$(system_value "harnesses.$h.project_name")" == "$h/$(email "$ALICE")" ]] ||
-        die "the $h project isn't $h/$(email "$ALICE")"
+    [[ "$(system_value "harnesses.$h.project_name")" == "$h/$(email "$ALICE")" ]] || die "the $h project is wrong"
 done
 
-step "$ALICE: harness setup"
-check_as "$ALICE" entries "$BIN" $HARNESSES || die "$ALICE's hooks don't all run $BIN"
-check_as "$ALICE" claude-turn "$BIN" || die "$ALICE's Claude Code hooks logged no dry-run span"
+step "future accounts use the same setup command without a username in policy"
+uid=5001
+for user in $USERS; do
+    add_user "$user" "$uid"
+    uid=$((uid + 1))
+    as_user "$user" cat "$SYSTEM_CONFIG" >/dev/null || die "$user cannot read shared config"
+    as_user "$user" test -w "$SYSTEM_CONFIG" && die "$user can write shared config"
+    # These test accounts have no WindowServer login. Execute the exact job command
+    # as each real user; the launchctl unit tests cover future GUI-domain loading.
+    as_user "$user" "$BIN" setup --scope system --sync -y >>"$LOG" 2>&1 || die "sync failed for $user"
+    check_as "$user" entries "$BIN" $HARNESSES || die "$user has incomplete hooks"
+    sudo test -e "/Users/$user/.arize/harness/config.json" && die "sync wrote a personal config"
+done
+check_as "$ALICE" claude-turn "$BIN" || die "Claude hooks logged no dry-run span"
+
+step "personal configuration remains intact while managed configuration takes priority"
+as_user "$BOB" /bin/sh -c 'echo "{\"user_id\":\"personal\"}" >.arize/harness/config.json'
+as_user "$BOB" "$BIN" setup --scope system --sync -y >>"$LOG" 2>&1 || die "personal config blocked managed setup"
+[[ "$(sudo plutil -extract user_id raw -o - "/Users/$BOB/.arize/harness/config.json")" == personal ]] || die "personal config changed"
+as_user "$BOB" "$BIN" status --json >"$work/bob-status.json" || die "Bob status failed"
+[[ "$(plutil -extract config_in_use raw -o - "$work/bob-status.json")" == "$SYSTEM_CONFIG" ]] || die "personal config hides system config"
 
 step "a re-run changes nothing"
 before="$(snapshot)"
@@ -373,23 +392,20 @@ installed || die "a failed uninstall removed the system install"
 expect_uninstall 0
 sudo grep -qF "$BIN" "$cursor_hooks" && die "the retry left $ALICE's Cursor hook"
 expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION"
+as_user "$ALICE" "$BIN" setup --scope system --sync -y >>"$LOG" 2>&1 || die "sync after reinstall failed"
 check_as "$ALICE" entries "$BIN" $HARNESSES || die "the reinstall didn't restore $ALICE's hooks"
 
-step "an unrelated account that can't be read does not block setup"
-mkdir "$work/shim"
-printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-bob"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
-chmod +x "$work/shim/dscl"
-config_state() { sudo stat -f '%m' "$SYSTEM_CONFIG" && sudo shasum -a 256 "$SYSTEM_CONFIG"; }
-before="$(config_state)"
-expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION" PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
-[[ "$(config_state)" == "$before" ]] || die "an unrelated account changed the system config"
-
-step "an unreadable selected account exits 1 and keeps the system config"
-printf '#!/bin/bash\ncase "$*" in *"-read /Users/smoke-alice"*) exit 56 ;; esac\nexec /usr/bin/dscl "$@"\n' >"$work/shim/dscl"
-mark_log
-expect_exit 1 "$POST_VERSION" "$work/links-works-$POST_VERSION" PATH="$work/shim:/usr/bin:/bin:/usr/sbin:/sbin"
-new_log | grep -q "cannot read local account $ALICE" || die "the unreadable selected account wasn't reported"
-[[ "$(config_state)" == "$before" ]] || die "the failed lookup changed the system config"
+step "policy removal cleans old registrations and can be reversed"
+expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION" ARIZE_MDM_HARNESSES=claude-code
+[[ "$(sudo "$PY" -c 'import json; from pathlib import Path; print(len(json.loads(Path("/Library/Application Support/Arize/harness/config.json").read_text())["harnesses"]))')" == 1 ]] || die "obsolete policy entries remain"
+for user in $USERS; do
+    as_user "$user" "$BIN" setup --scope system --sync -y >>"$LOG" 2>&1 || die "policy cleanup failed"
+    sudo grep -qF "$BIN" "/Users/$user/.cursor/hooks.json" && die "disabled Cursor hooks remain"
+done
+expect_exit 0 "$POST_VERSION" "$work/links-works-$POST_VERSION"
+for user in $USERS; do
+    as_user "$user" "$BIN" setup --scope system --sync -y >>"$LOG" 2>&1 || die "policy repair failed"
+done
 
 step "uninstall removes every user's setup, the system config and the system install, keeping a user's own config"
 my_hooks="$(hook_files)"
@@ -404,6 +420,8 @@ while IFS= read -r file; do
 done <<<"$my_hooks"
 sudo test -e "$CREDS" && die "$CREDS is left"
 installed && die "the system install is left"
+sudo test -e "$AGENT" && die "the LaunchAgent registration is left"
+sudo launchctl print "gui/$runner_uid/com.arize.harness" >/dev/null 2>&1 && die "the GUI job is still loaded"
 
 step "a second uninstall exits 0"
 expect_uninstall 0

@@ -81,6 +81,9 @@ jobs:
           # Tags, so the wheel gets the version a release build would.
           fetch-depth: 0
 
+      - name: Require a GUI session for the LaunchAgent smoke test
+        run: launchctl print "gui/$(id -u)" >/dev/null
+
       # Only builds the wheel; install.sh uses the uv it installs itself.
       - name: Install uv
         uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4

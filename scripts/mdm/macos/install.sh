@@ -1,13 +1,11 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
 # Installs a checksum-verified uv and a system-wide arize-harness, writes the system
-# config for the local account named in the profile, and sets up its listed harnesses.
-# Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
+# config and a global LaunchAgent. User sessions register their own hooks.
+# Exit codes: 0 device ready, 1 installation/config/job failure, 2 bad input or environment.
 #
-# The email comes from the Arize MDM profile (arize-harness.mobileconfig next to this
-# script). Iru fills Email with the assigned user's $EMAIL. IT sets LocalUsername to
-# the Mac's local account short name; replace the template's $LOCAL_USERNAME before
-# deployment. The system config holds one user ID and only that account can read it.
+# The profile supplies the assigned employee's Email. All eligible GUI users use
+# that identity. The shared config, including its export key, is locally readable.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -133,7 +131,9 @@ preflight() {
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
     [ -f "$PROFILE_PLIST" ] || fail 2 "no email source: deploy the Arize MDM profile ($PROFILE_PLIST)"
-    read_profile_local_user
+    read_profile_email
+    [ -n "$EMAIL" ] || fail 1 "no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?"
+    usable_email "$EMAIL" || fail 1 "not a usable email in $PROFILE_PLIST"
 
     local h
     HARNESS_LIST=""
@@ -308,45 +308,8 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Setup: the system config, then hooks for the profile's LocalUsername.
+# Setup: shared configuration and GUI user jobs.
 # ---------------------------------------------------------------------------
-
-# Read the explicit target. An unedited template must not select another account.
-read_profile_local_user() {
-    LOCAL_USERNAME="$("$PLISTBUDDY" -c "Print :LocalUsername" "$PROFILE_PLIST" 2>/dev/null)" || LOCAL_USERNAME=""
-    if ! [[ "$LOCAL_USERNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
-        fail 2 "missing or invalid LocalUsername in $PROFILE_PLIST; replace \$LOCAL_USERNAME with the local account short name or a supported MDM variable"
-    fi
-}
-
-# Print the selected account's actual home. Unrelated accounts are not queried.
-local_user_home() {
-    local user="$1" uid shell home
-    uid="$(dscl . -read "/Users/$user" UniqueID 2>/dev/null)" || {
-        log "error: cannot read local account $user; setup can retry when the account is available" >&2
-        return 1
-    }
-    uid="$(printf '%s\n' "$uid" | sed -n 's/^UniqueID: *//p')"
-    case "$uid" in "" | *[!0-9]*) log "error: invalid UID for $user" >&2; return 1 ;; esac
-    [ "$uid" -ge 501 ] || { log "error: $user is a system account" >&2; return 1; }
-    shell="$(dscl . -read "/Users/$user" UserShell 2>/dev/null)" || {
-        log "error: cannot read UserShell for $user" >&2
-        return 1
-    }
-    shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
-    case "$shell" in "" | */false | */nologin) log "error: $user has no login shell" >&2; return 1 ;; esac
-    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null)" || {
-        log "error: cannot read NFSHomeDirectory for $user" >&2
-        return 1
-    }
-    # A value with spaces comes on the next line, indented by one space.
-    home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-    if [[ "$home" != /* ]] || [ ! -d "$home" ]; then
-        log "error: $user has no existing absolute home directory" >&2
-        return 1
-    fi
-    printf '%s\n' "$home"
-}
 
 # Sets EMAIL to the profile's Email, or to empty with a line saying why.
 read_profile_email() {
@@ -370,57 +333,87 @@ usable_email() {
     return 1
 }
 
-# Writes the system config, readable by user $1, with email $2 as its user ID.
+# Write the complete desired set in one atomic configuration update.
 write_system_config() {
-    local user="$1" email="$2" h
     set -f
-    for h in $HARNESS_LIST; do
-        if ! env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
-            ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$email" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
-            ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
-            "$HARNESS_BIN" setup "$h" -y --scope system --reader "$user" </dev/null; then
-            set +f
-            return 1
-        fi
-    done
+    set -- $HARNESS_LIST
     set +f
+    env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
+        ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$EMAIL" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
+        ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
+        "$HARNESS_BIN" setup -y --scope system --harnesses "$@" </dev/null
 }
 
-# Runs `arize-harness setup <harness> -y --scope system` as user $1 (home $2) for each listed harness.
-setup_harnesses() {
-    local user="$1" home="$2" h rc=0
-    if [ -e "$home/.arize/harness/config.json" ]; then
-        log "$user has $home/.arize/harness/config.json, so their hooks ignore the system config until it is removed"
-    fi
-    set -f
-    for h in $HARNESS_LIST; do
-        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" "$HARNESS_BIN" setup "$h" -y --scope system </dev/null); then
-            log "error: setup $h failed for $user" >&2
-            rc=1
-        fi
-    done
-    set +f
-    return "$rc"
+LAUNCH_AGENT_LABEL="com.arize.harness"
+LAUNCH_AGENT="$SYSTEM_ROOT/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+LAUNCHCTL="${ARIZE_MDM_LAUNCHCTL:-/bin/launchctl}"
+AGENT_CHANGED=0
+
+# List only existing GUI domains. No account home or employee mapping is needed.
+gui_sessions() {
+    local accounts name uid
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    while read -r name uid; do
+        case "$name" in _* | "") continue ;; esac
+        case "$uid" in *[!0-9]* | "") continue ;; esac
+        [ "$uid" -ge 501 ] || continue
+        "$LAUNCHCTL" print "gui/$uid" >/dev/null 2>&1 && printf '%s\n' "$uid"
+    done <<EOF_ACCOUNTS
+$accounts
+EOF_ACCOUNTS
+    return 0
 }
 
-# Set up only LocalUsername with the profile email, even when other accounts exist.
-setup_users() {
-    local home
-    read_profile_email
-    if [ -z "$EMAIL" ]; then
-        log "error: no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?" >&2
+install_launch_agent() {
+    local tmp
+    mkdir -p "$(dirname "$LAUNCH_AGENT")" || return 1
+    tmp="$(mktemp "$LAUNCH_AGENT.XXXXXX")" || return 1
+    cat >"$tmp" <<EOF_AGENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>Label</key><string>$LAUNCH_AGENT_LABEL</string>
+    <key>ProgramArguments</key><array>
+        <string>$HARNESS_BIN</string><string>setup</string><string>--scope</string>
+        <string>system</string><string>--sync</string><string>-y</string>
+    </array>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>900</integer>
+    <key>ProcessType</key><string>Background</string>
+</dict></plist>
+EOF_AGENT
+    if ! chown root:wheel "$tmp" || ! chmod 0644 "$tmp"; then
+        rm -f "$tmp"
         return 1
     fi
-    if ! usable_email "$EMAIL"; then
-        log "error: skipping $LOCAL_USERNAME: not a usable email: $EMAIL" >&2
-        return 1
+    AGENT_CHANGED=0
+    if [ ! -L "$LAUNCH_AGENT" ] && cmp -s "$tmp" "$LAUNCH_AGENT"; then
+        rm -f "$tmp"
+        chown root:wheel "$LAUNCH_AGENT" && chmod 0644 "$LAUNCH_AGENT" || return 1
+    else
+        mv -f "$tmp" "$LAUNCH_AGENT" || { rm -f "$tmp"; return 1; }
+        AGENT_CHANGED=1
     fi
-    home="$(local_user_home "$LOCAL_USERNAME")" || return 1
-    if ! write_system_config "$LOCAL_USERNAME" "$EMAIL"; then
-        log "error: cannot write the system config for $LOCAL_USERNAME" >&2
-        return 1
-    fi
-    setup_harnesses "$LOCAL_USERNAME" "$home"
+}
+
+activate_launch_agent() {
+    local sessions uid loaded
+    sessions="$(gui_sessions)" || return 1
+    while read -r uid; do
+        [ -n "$uid" ] || continue
+        loaded=0
+        "$LAUNCHCTL" print "gui/$uid/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 && loaded=1
+        if [ "$loaded" = 1 ] && [ "$AGENT_CHANGED" = 1 ]; then
+            "$LAUNCHCTL" bootout "gui/$uid/$LAUNCH_AGENT_LABEL" || return 1
+            loaded=0
+        fi
+        if [ "$loaded" = 0 ]; then
+            "$LAUNCHCTL" bootstrap "gui/$uid" "$LAUNCH_AGENT" || return 1
+        fi
+    done <<EOF_SESSIONS
+$sessions
+EOF_SESSIONS
 }
 
 main() {
@@ -434,9 +427,11 @@ main() {
     system_install
     COMMITTING=0
 
-    # Past the commit window: a user's failure never rolls back the system install.
-    setup_users
-    exit "$?"
+    write_system_config || fail 1 "cannot write system configuration"
+    install_launch_agent || fail 1 "cannot install the GUI LaunchAgent"
+    activate_launch_agent || fail 1 "cannot activate the LaunchAgent in existing GUI sessions"
+    log "device ready; user setup runs at GUI login and every 15 minutes"
+    exit 0
 }
 
 main "$@"

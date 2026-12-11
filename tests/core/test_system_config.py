@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 from core.common import env, harness_settings, resolve_backend
-from core.config import load_effective_config
+from core.config import effective_config_path, load_effective_config
 from tests.core.test_cli_commands import POSIX_ONLY, _home, _run, creds_env
 
 ARIZE = creds_env("ARIZE_BACKEND=arize\nARIZE_API_KEY=sys-key\nARIZE_SPACE_ID=sys-space\n")
@@ -23,9 +24,10 @@ core.config.SYSTEM_CONFIG_FILE = Path(sys.argv[1])
 import core.setup.system_config as sc
 sc.system_scope_supported = lambda: True
 sc.is_root = lambda: sys.argv[2] == "root"
-sc._set_reader = lambda path, reader: (Path(path).parent / "reader").write_text(reader)
+sc._clear_acl = lambda path: None
+import core.setup.managed as managed
+managed.eligible_user = lambda: True
 os.chown = lambda *a: None
-sc.pwd.getpwnam = lambda name: None
 from core import cli
 sys.exit(cli.main(sys.argv[3:]))
 """
@@ -73,12 +75,37 @@ class TestEffectiveConfig:
         assert backend["endpoint"] == "otlp.arize.com:443"
         assert env.get_user_id("claude-code") == "sys@example.com"
 
-    def test_user_config_hides_the_system_config_entirely(self):
+    def test_system_config_hides_the_user_config_entirely(self):
         _write(self.system, {"target": "arize", "api_key": "k", "space_id": "s", "user_id": "sys@example.com"})
         _write(self.user, {"logging": {"prompts": False}})
+        assert resolve_backend(_span("claude-code"))["target"] == "arize"
+        assert env.get_user_id("claude-code") == "sys@example.com"
+        assert env.log_prompts is True
+
+    def test_bad_system_config_does_not_fall_back_to_personal_config(self):
+        _write(self.user, {"api_key": "personal"})
+        self.system.parent.mkdir(parents=True)
+        self.system.write_text("invalid JSON")
+        with pytest.raises(ValueError):
+            load_effective_config()
+
+    def test_inaccessible_system_directory_does_not_select_personal_config(self, monkeypatch):
+        _write(self.user, {"user_id": "personal"})
+        original = os.lstat
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == self.system:
+                raise PermissionError("directory access denied")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", denied)
+        assert effective_config_path() == str(self.system)
+
+    def test_bad_managed_config_reports_error_instead_of_exporting(self, monkeypatch):
+        self.system.parent.mkdir(parents=True)
+        self.system.write_text("invalid JSON")
+        monkeypatch.setenv("PHOENIX_ENDPOINT", "http://localhost:6006")
         assert resolve_backend(_span("claude-code"))["target"] == "none"
-        assert env.get_user_id("claude-code") == ""
-        assert env.log_prompts is False
 
     def test_neither_file_is_empty(self):
         assert load_effective_config() == {}
@@ -116,7 +143,7 @@ class TestRootSetup:
     def test_writes_the_system_config_and_nothing_else(self, tmp_path, system):
         home = _home(tmp_path)
         result = _cli(
-            home, system, "root", "setup", "claude", "-y", "--scope", "system", "--reader", "dev",
+            home, system, "root", "setup", "claude", "-y", "--scope", "system",
             **ARIZE, ARIZE_USER_ID="dev@example.com", ARIZE_LOG_PROMPTS="true",
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
@@ -129,15 +156,15 @@ class TestRootSetup:
             "logging": {"prompts": True, "tool_details": False, "tool_content": False},
             "harnesses": {"claude-code": {"project_name": "claude-code/dev@example.com"}},
         }
-        assert (system.stat().st_mode & 0o777) == 0o400
-        assert (system.parent / "reader").read_text() == "dev"
+        assert (system.stat().st_mode & 0o777) == 0o644
+        assert not (system.parent / "reader").exists()
         assert not (home / ".arize").exists()
         assert not (home / ".claude" / "settings.json").exists()
         assert "sys-key" not in result.stdout + result.stderr
 
     def test_second_harness_keeps_the_first_and_rotates_the_key(self, tmp_path, system):
         home = _home(tmp_path)
-        args = ("-y", "--scope", "system", "--reader", "dev")
+        args = ("-y", "--scope", "system")
         assert _cli(home, system, "root", "setup", "claude", *args, **ARIZE).returncode == 0
         rotated = {**ARIZE, "ARIZE_API_KEY": "new-key"}
         result = _cli(home, system, "root", "setup", "codex", *args, **rotated)
@@ -146,14 +173,69 @@ class TestRootSetup:
         assert set(config["harnesses"]) == {"claude-code", "codex"}
         assert config["api_key"] == "new-key"
 
-    def test_needs_a_reader(self, tmp_path, system):
+    def test_does_not_need_a_reader(self, tmp_path, system):
         result = _cli(_home(tmp_path), system, "root", "setup", "claude", "-y", "--scope", "system", **ARIZE)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert system.exists()
+
+    def test_single_reader_option_is_not_supported(self, tmp_path, system):
+        result = _cli(
+            _home(tmp_path), system, "root", "setup", "claude", "-y", "--scope", "system", "--reader", "dev", **ARIZE
+        )
         assert result.returncode == 2
-        assert "--reader" in result.stderr
         assert not system.exists()
 
+    def test_complete_harness_list_replaces_old_entries(self, tmp_path, system):
+        home = _home(tmp_path)
+        args = ("setup", "-y", "--scope", "system", "--harnesses")
+        assert _cli(home, system, "root", *args, "claude", "cursor", **ARIZE).returncode == 0
+        result = _cli(home, system, "root", *args, "codex", **ARIZE)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert set(json.loads(system.read_text())["harnesses"]) == {"codex"}
+
+    def test_complete_policy_refreshes_generated_projects_and_backend(self, tmp_path, system):
+        _write(
+            system, {"harnesses": {"claude-code": {"project_name": "claude-code/old@example.com", "api_key": "old"}}}
+        )
+        result = _cli(
+            _home(tmp_path),
+            system,
+            "root",
+            "setup",
+            "-y",
+            "--scope",
+            "system",
+            "--harnesses",
+            "claude-code",
+            **ARIZE,
+            ARIZE_USER_ID="new@example.com",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        policy = json.loads(system.read_text())
+        assert policy["harnesses"]["claude-code"] == {"project_name": "claude-code/new@example.com"}
+        assert policy["api_key"] == "sys-key"
+
+    def test_invalid_complete_list_preserves_config(self, tmp_path, system):
+        _write(system, {"keep": "unchanged"})
+        before = system.read_bytes()
+        result = _cli(
+            _home(tmp_path),
+            system,
+            "root",
+            "setup",
+            "-y",
+            "--scope",
+            "system",
+            "--harnesses",
+            "claude",
+            "unknown",
+            **ARIZE,
+        )
+        assert result.returncode == 2
+        assert system.read_bytes() == before
+
     def test_missing_credentials_write_nothing(self, tmp_path, system):
-        result = _cli(_home(tmp_path), system, "root", "setup", "claude", "-y", "--scope", "system", "--reader", "dev")
+        result = _cli(_home(tmp_path), system, "root", "setup", "claude", "-y", "--scope", "system")
         assert result.returncode == 1
         assert not system.exists()
 
@@ -174,13 +256,13 @@ class TestUserSetupAgainstSystemConfig:
         assert result.returncode == 1
         assert "No system config" in result.stderr
 
-    def test_warns_when_a_user_config_hides_it(self, tmp_path, system):
+    def test_personal_config_is_preserved_and_does_not_hide_it(self, tmp_path, system):
         home = _home(tmp_path)
         _write(system, {"target": "arize", "api_key": "k", "space_id": "s"})
         _write(home / ".arize" / "harness" / "config.json", {"harnesses": {}})
         result = _cli(home, system, "dev", "setup", "claude", "-y", "--scope", "system")
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "hooks ignore the system config" in result.stderr
+        assert "system config takes priority" in result.stdout
         assert json.loads((home / ".arize" / "harness" / "config.json").read_text()) == {"harnesses": {}}
 
     def test_reader_and_backend_are_refused(self, tmp_path, system):
@@ -192,21 +274,21 @@ class TestUserSetupAgainstSystemConfig:
 
 @POSIX_ONLY
 class TestUserScopeOverSystemConfig:
-    def test_non_interactive_warns_and_writes(self, tmp_path, system):
+    def test_default_setup_uses_managed_config_without_creating_personal_config(self, tmp_path, system):
         home = _home(tmp_path)
         _write(system, {"target": "arize"})
         result = _cli(home, system, "dev", "setup", "claude", "-y", **ARIZE)
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "ignore the system config" in result.stderr
-        assert (home / ".arize" / "harness" / "config.json").exists()
+        assert "Using the system config" in result.stdout
+        assert not (home / ".arize" / "harness" / "config.json").exists()
 
-    def test_interactive_no_changes_nothing(self, tmp_path, system):
+    def test_interactive_setup_also_uses_managed_config(self, tmp_path, system):
         home = _home(tmp_path)
         _write(system, {"target": "arize"})
         result = _cli(home, system, "dev", "setup", "claude", stdin="n\n")
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "Nothing was changed." in result.stdout
-        assert not (home / ".arize").exists()
+        assert "Using the system config" in result.stdout
+        assert not (home / ".arize/harness/config.json").exists()
         assert json.loads(system.read_text()) == {"target": "arize"}
 
 
@@ -276,4 +358,5 @@ def test_status_names_the_config_in_use(tmp_path, system):
 
     _write(home / ".arize" / "harness" / "config.json", {})
     result = _cli(home, system, "dev", "status")
-    assert "(ignored)" in result.stdout
+    assert "(in use)" in result.stdout
+    assert "Personal configuration is preserved and ignored" in result.stdout

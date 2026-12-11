@@ -244,7 +244,7 @@ Windows has no system-wide install.
 
 ### System config (macOS)
 
-On macOS, root can write one config for the machine instead of each user running the setup prompts. It lives at `/Library/Application Support/Arize/harness/config.json`, owned by `root:wheel` with mode `0400` and an ACL that lets one user read it. It has the same shape as `~/.arize/harness/config.json`. Top-level `target`, `endpoint`, `api_key`, `space_id` and `project_name` apply to every harness, and a `harnesses.<harness>` entry overrides them for that harness:
+On macOS, root can write one config for the machine instead of each user running the setup prompts. It lives at `/Library/Application Support/Arize/harness/config.json`, owned by `root:wheel` with mode `0644`. All local accounts can read it, including its export credential; only root can write it. It has the same shape as `~/.arize/harness/config.json`. Top-level `target`, `endpoint`, `api_key`, `space_id` and `project_name` apply to every harness, and a `harnesses.<harness>` entry overrides them for that harness:
 
 ```json
 {
@@ -258,25 +258,31 @@ On macOS, root can write one config for the machine instead of each user running
 }
 ```
 
-**Hooks read one file.** If `~/.arize/harness/config.json` exists, it is used and the system config is ignored entirely. Otherwise the system config is used. Environment variables still override either file. Remove the user config to switch to the system config.
+**Hooks read one file.** The system config takes priority over
+`~/.arize/harness/config.json`. Personal config is preserved and ignored while
+system config exists. Environment variables keep their existing overrides.
+Per-harness settings override global defaults inside the selected file.
 
-Root writes the system config from the same environment variables as a non-interactive install, then the user registers hooks against it:
+Root writes system config; the user registers hooks against it:
 
 ```bash
 sudo env ARIZE_BACKEND=arize ARIZE_API_KEY=... ARIZE_SPACE_ID=... ARIZE_USER_ID=dev@example.com \
-  arize-harness setup claude -y --scope system --reader dev
-arize-harness setup claude -y --scope system
+  arize-harness setup -y --scope system --harnesses claude-code cursor
+arize-harness setup --scope system --sync -y
 ```
 
 | Command | Run as | Effect |
 |---------|--------|--------|
-| `setup [<harness>] --scope system --reader <user>` | root | Writes the backend, `user_id` and `logging` settings, plus the harness's `project_name`, to the system config. Registers no hooks. |
-| `setup <harness> --scope system` | the user | Registers hooks. Checks the system config is readable. Writes no `config.json`. |
-| `setup <harness>` (`--scope user`, the default) | the user | Writes `~/.arize/harness/config.json`. Interactive setup asks first if that would hide an existing system config; non-interactive setup warns. |
+| `setup [<harness>] --scope system` | root | Writes system settings and the optional harness's project. Registers no hooks. |
+| `setup --scope system --harnesses <names...>` | root | Replaces the complete managed harness list in one config write. |
+| `setup --scope system --sync -y` | user | Registers or repairs enabled hooks, removes disabled managed hooks, and records retryable results. |
+| `setup <harness>` | user | Uses system configuration when present; otherwise configures the personal installation. |
 | `uninstall --scope system` | root | Removes the system config. |
-| `uninstall <harness>` or `--all`, with `--scope system` | the user | Removes hooks and runtime files, keeping `~/.arize/harness/config.json`. |
+| `uninstall <harness>` or `--all`, with `--scope system` | user | Removes hooks and runtime files while preserving personal config. |
 
-`status` names the system config and says whether it is in use or ignored.
+`status` identifies the active config and reports per-user managed setup state.
+For automatic GUI login setup with MDM, see the
+[macOS deployment guide](scripts/mdm/macos/README.md).
 
 ### Checking what's installed
 

@@ -10,6 +10,7 @@ import argparse
 import inspect
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional
 
@@ -20,7 +21,6 @@ from core.config import load_config, migrate_yaml_config
 from core.constants import HARNESSES
 from core.runtime import is_binary
 from core.setup import (
-    CONFIG_FILE,
     INSTALL_DIR,
     VENV_DIR,
     NotRegistered,
@@ -174,35 +174,23 @@ def _refresh_files() -> None:
     refresh_and_report()
 
 
-def _user_config_over_system() -> bool:
-    """Before setup creates a user config that would hide the system config: warn, or ask. False to stop."""
-    if CONFIG_FILE.exists() or not Path(_config.SYSTEM_CONFIG_FILE).exists():
-        return True
-    message = (
-        f"Setup will create {CONFIG_FILE}; hooks then use it and ignore the system config "
-        f"{_config.SYSTEM_CONFIG_FILE}. Use --scope system to keep using the system config."
-    )
-    if non_interactive():
-        warn(message)
-        return True
-    print_color(f"warning: {message}", "yellow")
-    try:
-        reply = input("Create the user config anyway? [y/N]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        reply = ""
-    return reply in ("y", "yes")
-
-
 def _setup_system_config(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """``setup --scope system`` as root: write the system config, register no hooks."""
-    if not args.reader:
-        parser.error("setup --scope system, run as root, needs --reader <user>")
     key = None
     if args.harness is not None:
         key = install_table.resolve(args.harness)
         if key is None:
             parser.error(f"unknown harness '{args.harness}'")
-    system_config.write_system_config(key, args.reader)
+    names = None
+    if args.harnesses is not None:
+        names = []
+        for name in args.harnesses:
+            resolved = install_table.resolve(name)
+            if resolved is None or resolved == "copilot":
+                parser.error(f"unsupported system harness '{name}'")
+            if resolved not in names:
+                names.append(resolved)
+    system_config.write_system_config(key, harnesses=names)
     return 0
 
 
@@ -217,19 +205,33 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.backend:
         os.environ["ARIZE_BACKEND"] = args.backend
 
+    if args.sync and (
+        args.scope != "system" or system_config.is_root() or args.harness is not None or args.harnesses is not None
+    ):
+        parser.error("--sync requires --scope system as a user, without a harness argument")
+    if args.harnesses is not None and (
+        args.scope != "system" or not system_config.is_root() or args.harness is not None
+    ):
+        parser.error("--harnesses is for root setup --scope system, without a harness argument")
+
+    # Managed configuration also governs setup invoked without an explicit scope.
+    if not system_config.is_root() and _config.effective_config_path() == str(_config.SYSTEM_CONFIG_FILE):
+        args.scope = "system"
+
     if args.scope == "system":
         if not system_config.system_scope_supported():
             err("--scope system is macOS-only. Nothing was changed.")
             return 2
         if system_config.is_root():
             return _setup_system_config(args, parser)
-        if args.reader:
-            parser.error("--reader is for root, which writes the system config")
         if args.backend:
             parser.error("--backend can't be used with --scope system: the backend comes from the system config")
         set_config_scope("system")
-    elif args.reader:
-        parser.error("--reader needs --scope system")
+
+    if args.sync:
+        from core.setup.managed import synchronize
+
+        return synchronize(lambda key: _setup_one(key, args.with_skills, args.backend))
 
     if args.harness is not None:
         key = install_table.resolve(args.harness)
@@ -241,12 +243,12 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     else:
         keys = _prompt_harnesses(parser)
 
-    if not uses_system_config() and not _user_config_over_system():
-        info("Nothing was changed.")
-        return 0
-    registered = [_setup_one(key, args.with_skills, args.backend) for key in keys]
-    # also refresh files from other harnesses
-    _refresh_files()
+    from core.setup.managed import operation_lock
+
+    with operation_lock() if uses_system_config() else nullcontext():
+        registered = [_setup_one(key, args.with_skills, args.backend) for key in keys]
+        # also refresh files from other harnesses
+        _refresh_files()
     return 0 if all(registered) else 1
 
 
@@ -284,6 +286,22 @@ def _system_harnesses() -> List[str]:
 
 
 def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    managed = _config.effective_config_path() == str(_config.SYSTEM_CONFIG_FILE)
+    if not system_config.is_root() and managed:
+        args.scope = "system"
+    if args.scope == "system" and not system_config.is_root() and system_config.system_scope_supported():
+        from core.setup.managed import operation_lock
+
+        try:
+            with operation_lock():
+                return _cmd_uninstall(args, parser)
+        except (OSError, ValueError) as e:
+            err(f"Cannot remove managed setup: {e}")
+            return 1
+    return _cmd_uninstall(args, parser)
+
+
+def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.harness is not None and args.all:
         parser.error("give a harness name or --all, not both")
     if args.scope == "system":
@@ -308,9 +326,12 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     # Each harness's uninstall first, so registrations outside the install dir
     # (settings.json hooks, config.toml notify, ...) go before the runtime does.
     failed = []
-    names = list_installed_harnesses()
+    names = [] if uses_system_config() else list_installed_harnesses()
     if uses_system_config():
         names += [name for name in _system_harnesses() if name not in names]
+        from core.setup.managed import ManagedState
+
+        names += [name for name in ManagedState.read().harnesses if name not in names]
     for name in names:
         key = install_table.resolve(name)
         if key is None:
@@ -385,7 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="config file to set up: user (~/.arize/harness/config.json) or system (macOS; root writes it, "
         "users register hooks against it)",
     )
-    setup.add_argument("--reader", metavar="USER", help="with --scope system as root: the user who may read it")
+    setup.add_argument("--sync", action="store_true", help="as a user, reconcile hooks with the system harness list")
+    setup.add_argument("--harnesses", nargs="*", help="as root with --scope system, replace the complete harness list")
     setup.add_argument("--with-skills", action="store_true", help="copy harness skills into .agents/skills/")
     setup.set_defaults(func=cmd_setup, parser=setup)
 

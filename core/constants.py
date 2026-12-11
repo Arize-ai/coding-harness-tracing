@@ -21,7 +21,7 @@ class HarnessMetadata(TypedDict):
 BASE_DIR = Path.home() / ".arize" / "harness"
 CONFIG_FILE = BASE_DIR / "config.json"
 CONFIG_FILE_YAML = BASE_DIR / "config.yaml"
-# macOS system config, written by `arize-harness setup --scope system`. Used only when CONFIG_FILE doesn't exist.
+# macOS managed config, written by root. Takes priority over the personal config.
 SYSTEM_CONFIG_FILE = Path("/Library/Application Support/Arize/harness/config.json")
 
 # --- Runtime directories ---

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 
-from core.config import load_config, write_text_if_changed
+from core.config import write_text_if_changed
 from core.setup import (
     INSTALL_DIR,
     configure_harness_backend,
@@ -16,6 +16,7 @@ from core.setup import (
     hook_command_for,
     info,
     install_skills,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -50,7 +51,7 @@ def install(with_skills: bool = False) -> None:
         state_dir.mkdir(parents=True, exist_ok=True)
 
     # If this harness has no entry yet, prompt for backend; otherwise just update project_name.
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
