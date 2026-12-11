@@ -79,11 +79,6 @@ is present. Files are not merged. Per-harness values override global values
 inside the selected file. Setup also uses system scope automatically when
 managed configuration is present.
 
-User setup converts legacy personal `config.yaml` to `config.json` once, using
-the normal migration. It preserves the settings and keeps the original as
-`config.yaml.bak`. Existing personal JSON is never overwritten. System policy
-still takes priority, and later setup runs leave personal settings unchanged.
-
 Removing system configuration makes personal configuration available again.
 It does not restore hook commands removed by uninstall; users can run their
 normal setup command again after the shared runtime is removed.
@@ -96,14 +91,6 @@ removes the LaunchAgent registration and unloads existing jobs. If it cannot
 stop a job, it exits without user cleanup. It then removes user hooks, keeping
 personal config and unrelated hook entries. If user cleanup fails, it keeps
 the shared config and runtime for retry. A successful cleanup removes both.
-
-Full removal includes personal harness registrations, even when those harnesses
-are outside the managed set. It migrates legacy personal YAML first, including
-when removal runs before the first user setup. It reads personal JSON, managed
-state, and the asset manifest before cleanup. An unreadable or invalid inventory stops removal
-and keeps the runtime. Migration failures also stop removal. Fix the file and
-retry. A migration failure does not block managed setup. Successful managed
-removal keeps personal JSON and the YAML backup.
 
 An unreadable or malformed hook file also causes removal to fail. Periodic
 setup retains that harness in its state and retries removal after the file is
