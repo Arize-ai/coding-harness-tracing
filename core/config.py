@@ -150,7 +150,7 @@ def write_text_if_changed(path, text, encoding=None):
 
 
 def _coerce_scalar(raw):
-    """Coerce a scalar YAML value (as written by yaml.safe_dump) to a Python type.
+    """Coerce a legacy YAML scalar or empty mapping to a Python value.
 
     Quoted values are always strings; unquoted values are typed like YAML would
     type them (bools, null, int, float, otherwise the raw string).
@@ -163,6 +163,10 @@ def _coerce_scalar(raw):
     if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
         inner = raw[1:-1]
         return inner.replace("''", "'")
+
+    # The legacy writer uses flow style for empty maps even in block mode.
+    if raw == "{}":
+        return {}
 
     lowered = raw.lower()
     if lowered == "true":
@@ -204,9 +208,11 @@ def parse_yaml_config(text):
 
     Only the bounded schema written by ``yaml.safe_dump(..., default_flow_style=
     False, sort_keys=False)`` is supported: block style, 2-space indentation, no
-    lists, no flow collections, no anchors, no multi-line/folded scalars. Each
-    value is either a nested mapping or a scalar leaf.
+    lists, no nonempty flow collections, no anchors, no multi-line/folded
+    scalars. Each value is either a nested mapping or a scalar leaf.
     """
+    if text.strip() == "{}":
+        return {}
     root = {}
     # Stack of (indent, mapping) pairs; the mapping is where keys at that indent
     # (i.e. deeper than the parent) get assigned.

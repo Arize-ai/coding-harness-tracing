@@ -426,6 +426,22 @@ class TestParseYamlConfig:
 
 
 class TestMigrateYamlConfig:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("{}\n", {}),
+            ("harnesses: {}\n", {"harnesses": {}}),
+            ("harnesses:\n  claude-code: {}\n", {"harnesses": {"claude-code": {}}}),
+        ],
+    )
+    def test_empty_mappings_from_legacy_writer_are_preserved(self, tmp_path, text, expected):
+        yaml_path = tmp_path / "config.yaml"
+        json_path = tmp_path / "config.json"
+        yaml_path.write_text(text)
+        assert migrate_yaml_config(yaml_path, json_path) is True
+        assert json.loads(json_path.read_text()) == expected
+        assert yaml_path.with_name("config.yaml.bak").read_text() == text
+
     @pytest.mark.parametrize("text", ["not yaml", "harnesses: [claude-code]\n"])
     @pytest.mark.parametrize("strict", [False, True])
     def test_invalid_legacy_inventory_is_not_migrated(self, tmp_path, text, strict):
