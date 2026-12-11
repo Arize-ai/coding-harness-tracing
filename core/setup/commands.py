@@ -29,6 +29,7 @@ from core.setup import (
     info,
     is_harness_installed,
     list_installed_harnesses,
+    migrate_personal_config,
     non_interactive,
     preflight_backend_replacement,
     print_color,
@@ -247,6 +248,8 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from core.setup.managed import operation_lock
 
     with operation_lock() if uses_system_config() else nullcontext():
+        if uses_system_config():
+            migrate_personal_config()
         registered = [_setup_one(key, args.with_skills, args.backend) for key in keys]
         # also refresh files from other harnesses
         _refresh_files()
@@ -319,6 +322,7 @@ def _full_uninstall_harnesses() -> list[str]:
     if uses_system_config():
         from core.setup.managed import ManagedState
 
+        migrate_personal_config(strict=True)
         names = _uninstall_inventory(Path(_config.CONFIG_FILE))
         names += _uninstall_inventory(Path(_config.SYSTEM_CONFIG_FILE))
         names += list(ManagedState.read().harnesses)

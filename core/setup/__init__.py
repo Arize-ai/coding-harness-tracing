@@ -32,7 +32,7 @@ STATE_DIR = INSTALL_DIR / "state"
 # Legacy collector artefacts to clean up
 _LEGACY_ARTEFACTS = ("bin/arize-collector", "run/collector.pid", "logs/collector.log")
 
-# "user": setup writes ~/.arize/harness/config.json. "system": it uses the system config and writes no config.
+# "user": setup writes personal config. "system": system policy applies; personal values are preserved.
 _scope = "user"
 
 
@@ -45,13 +45,19 @@ def set_config_scope(scope: str) -> None:
 
 
 def uses_system_config() -> bool:
-    """True when this run registers hooks against the system config and never writes a config file."""
+    """True when this run registers hooks against system policy and preserves personal settings."""
     return _scope == "system"
 
 
 def load_setup_config(config_path: Optional[str] = None) -> dict:
     """Read setup's selected source without inspecting an ignored personal file."""
     return load_config(str(_config.SYSTEM_CONFIG_FILE) if uses_system_config() else config_path)
+
+
+def migrate_personal_config(*, strict: bool = False) -> None:
+    """Convert legacy personal settings once, without applying managed policy to them."""
+    if not dry_run() and _config.migrate_yaml_config(strict=strict):
+        info("Migrated personal config.yaml to config.json; kept config.yaml.bak")
 
 
 # ---------------------------------------------------------------------------

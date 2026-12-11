@@ -227,6 +227,8 @@ def parse_yaml_config(text):
 
         key_part, sep, value_part = line.strip().partition(":")
         key = _strip_key_quotes(key_part)
+        if not sep or not key:
+            raise ValueError("Expected a YAML mapping entry")
 
         if sep and value_part.strip() == "":
             # Key opens a child mapping.
@@ -239,36 +241,44 @@ def parse_yaml_config(text):
     return root
 
 
-def migrate_yaml_config(yaml_path=None, json_path=None):
+def migrate_yaml_config(yaml_path=None, json_path=None, *, strict=False):
     """Convert a legacy config.yaml to config.json, backing up the original.
 
-    Idempotent and fail-soft. Returns True only when a migration was performed:
+    Idempotent and fail-soft unless strict=True. Returns True only on migration:
 
     - No-op (returns False) if the JSON config already exists (never clobber it)
       or if no legacy YAML file exists.
-    - If parsing fails, the original YAML is left untouched, no JSON is written,
-      a warning is emitted to stderr, and False is returned.
+    - Read/parse failures leave the original YAML and create no JSON. Failures
+      raise in strict mode; otherwise warn and return False.
     - On success the parsed config is written via ``save_config`` (chmod 0o600)
       and the original is renamed to ``<yaml_path>.bak``.
     """
     yaml_path = yaml_path or CONFIG_FILE_YAML
     json_path = json_path or CONFIG_FILE
 
-    if os.path.isfile(json_path):
-        return False
-    if not os.path.isfile(yaml_path):
-        return False
-
     try:
-        with open(yaml_path, "r") as f:
-            text = f.read()
+        try:
+            os.stat(json_path)
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        try:
+            with open(yaml_path, "r") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return False
         data = parse_yaml_config(text)
+        harnesses = data.get("harnesses", {})
+        if not isinstance(harnesses, dict) or any(not isinstance(entry, dict) for entry in harnesses.values()):
+            raise ValueError(f"Invalid harness inventory: {yaml_path}")
+        save_config(data, str(json_path))
+        os.rename(str(yaml_path), str(yaml_path) + ".bak")
     except Exception as e:
+        if strict:
+            raise
         sys.stderr.write(f"warning: skipped migrating {yaml_path}: {e}; original left untouched\n")
         return False
-
-    save_config(data, str(json_path))
-    os.rename(str(yaml_path), str(yaml_path) + ".bak")
     return True
 
 

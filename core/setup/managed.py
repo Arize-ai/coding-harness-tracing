@@ -166,6 +166,7 @@ def synchronize(install: Callable[[str], bool]) -> int:
         with operation_lock():
             with _log_output():
                 try:
+                    setup.migrate_personal_config()
                     state = ManagedState.read()
                     return _synchronize(state, desired, revision, install)
                 except (OSError, ValueError) as e:

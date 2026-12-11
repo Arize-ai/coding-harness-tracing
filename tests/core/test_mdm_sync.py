@@ -41,6 +41,159 @@ def state(home):
     return json.loads((home / ".arize/harness/state/mdm.json").read_text())
 
 
+@pytest.fixture
+def legacy_deployment(deployment):
+    home, system, policy = deployment
+    policy["harnesses"] = {"cursor": {}}
+    _write(system, policy)
+    runtime = home / ".arize/harness"
+    plugin = runtime / "tracing/claude_code"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text("{}")
+    executable = runtime / "venv/bin/arize-hook-claude-stop"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    settings = {
+        "plugins": [{"type": "local", "path": str(plugin)}],
+        "hooks": {
+            "Stop": [
+                {"hooks": [{"type": "command", "command": str(executable)}]},
+                {"hooks": [{"type": "command", "command": "echo unrelated"}]},
+            ]
+        },
+        "unrelated": "keep",
+    }
+    _write(home / ".claude/settings.json", settings)
+    yaml = runtime / "config.yaml"
+    yaml.write_text(
+        "user_id: personal@example.com\n"
+        "harnesses:\n"
+        "  claude-code:\n"
+        "    target: phoenix\n"
+        "    endpoint: http://personal\n"
+        "    project_name: personal-claude\n"
+        "logging:\n"
+        "  prompts: false\n"
+    )
+    assert not (runtime / "manifest.json").exists()
+    return home, system, yaml, plugin, executable
+
+
+def test_managed_setup_migrates_personal_yaml_once(legacy_deployment):
+    home, system, yaml, _, executable = legacy_deployment
+    original = yaml.read_bytes()
+    result = sync(home, system)
+    assert result.returncode == 0, result.stdout + result.stderr
+    personal = yaml.with_suffix(".json")
+    expected = {
+        "user_id": "personal@example.com",
+        "harnesses": {
+            "claude-code": {
+                "target": "phoenix",
+                "endpoint": "http://personal",
+                "project_name": "personal-claude",
+            }
+        },
+        "logging": {"prompts": False},
+    }
+    assert json.loads(personal.read_text()) == expected
+    assert not yaml.exists()
+    backup = yaml.with_name("config.yaml.bak")
+    assert backup.read_bytes() == original
+    assert personal.stat().st_mode & 0o777 == 0o600
+    assert state(home)["harnesses"] == {"cursor": "ready"}
+    assert str(executable) in (home / ".claude/settings.json").read_text()
+    before = personal.read_bytes()
+    assert sync(home, system).returncode == 0
+    assert personal.read_bytes() == before
+    assert backup.read_bytes() == original
+
+
+def test_managed_setup_without_sync_also_migrates_yaml(legacy_deployment):
+    home, system, yaml, _, _ = legacy_deployment
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "setup", "cursor", "-y"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert yaml.with_suffix(".json").exists()
+    assert yaml.with_name("config.yaml.bak").exists()
+
+
+@pytest.mark.parametrize("first_sync", [False, True])
+def test_full_uninstall_migrates_legacy_inventory_and_cleans_old_hooks(legacy_deployment, first_sync):
+    home, system, yaml, plugin, executable = legacy_deployment
+    original = yaml.read_bytes()
+    if first_sync:
+        assert sync(home, system).returncode == 0
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    personal = json.loads(yaml.with_suffix(".json").read_text())
+    assert list(personal["harnesses"]) == ["claude-code"]
+    assert personal["user_id"] == "personal@example.com"
+    assert yaml.with_name("config.yaml.bak").read_bytes() == original
+    settings = (home / ".claude/settings.json").read_text()
+    assert str(plugin) not in settings
+    assert str(executable) not in settings
+    assert "echo unrelated" in settings
+    assert not plugin.exists()
+    assert not executable.exists()
+
+
+@pytest.mark.parametrize("failure", ["read", "parse", "write"])
+def test_failed_migration_keeps_runtime_until_uninstall_retry(legacy_deployment, failure):
+    home, system, yaml, plugin, executable = legacy_deployment
+    original = yaml.read_bytes()
+    if failure == "parse":
+        yaml.write_text("harnesses: [claude-code]\n")
+        inject = ""
+    else:
+        inject = f"""
+import builtins
+import core.config as config
+original_open = builtins.open
+def open_config(path, *args, **kwargs):
+    if str(path) == str(config.CONFIG_FILE_YAML): raise PermissionError("injected legacy read failure")
+    return original_open(path, *args, **kwargs)
+def save_config(*args, **kwargs):
+    raise OSError("injected legacy write failure")
+config.{'open = open_config' if failure == 'read' else 'save_config = save_config'}
+"""
+    code = _CLI.replace("from core import cli", inject + "\nfrom core import cli")
+    result = _run(home, [sys.executable, "-c", code, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert plugin.exists() and executable.exists()
+    assert not yaml.with_suffix(".json").exists()
+    assert yaml.exists()
+    # Personal conversion failure must not block managed tracing.
+    result = sync(home, system, inject=inject)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not yaml.with_suffix(".json").exists()
+    assert state(home)["harnesses"] == {"cursor": "ready"}
+    yaml.write_bytes(original)
+    result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not executable.exists()
+
+
+def test_managed_migration_preserves_existing_json(legacy_deployment):
+    home, system, yaml, _, _ = legacy_deployment
+    personal = yaml.with_suffix(".json")
+    personal.write_text('{ "user_id": "json-wins" }\n')
+    original = yaml.read_bytes()
+    result = sync(home, system)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert personal.read_text() == '{ "user_id": "json-wins" }\n'
+    assert yaml.read_bytes() == original
+
+
+def test_managed_dry_run_leaves_legacy_config_unchanged(legacy_deployment):
+    home, system, yaml, _, _ = legacy_deployment
+    original = yaml.read_bytes()
+    result = sync(home, system, inject='os.environ["ARIZE_DRY_RUN"] = "true"')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert yaml.read_bytes() == original
+    assert not yaml.with_suffix(".json").exists()
+    assert not yaml.with_name("config.yaml.bak").exists()
+
+
 def test_sync_registers_every_desired_harness_and_preserves_personal_config(deployment):
     home, system, _ = deployment
     personal = home / ".arize/harness/config.json"
