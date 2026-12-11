@@ -266,6 +266,60 @@ Path.read_text = read_text
     assert state(home)["harnesses"] == {}
 
 
+@pytest.mark.parametrize("operation", ["sync", "full-uninstall"])
+def test_kiro_partial_removal_retains_history_and_retries(deployment, operation):
+    home, system, policy = deployment
+    policy["harnesses"] = {"kiro": {}}
+    _write(system, policy)
+    assert sync(home, system).returncode == 0
+    agents = home / ".kiro/agents"
+    owned = next(agents.glob("*.json"))
+    good = agents / "third.json"
+    data = json.loads(owned.read_text())
+    data["name"] = "personal"
+    data["description"] = "personal"
+    _write(good, data)
+    broken = [agents / "first.json", agents / "second.json"]
+    for path in broken:
+        path.write_text("invalid personal JSON")
+    policy["harnesses"] = {}
+    _write(system, policy)
+    inject = f"""
+from pathlib import Path
+directory = Path({str(agents)!r})
+original_iterdir = Path.iterdir
+def iterdir(path):
+    if path == directory:
+        return iter([directory / "first.json", directory / "second.json", directory / "third.json", Path({str(owned)!r})])
+    return original_iterdir(path)
+Path.iterdir = iterdir
+"""
+
+    def remove(*, inject=""):
+        if operation == "sync":
+            return sync(home, system, inject=inject)
+        code = _CLI.replace("from core import cli", inject + "\nfrom core import cli")
+        return _run(home, [sys.executable, "-c", code, str(system), "dev", "uninstall", "--all", "--scope", "system"])
+
+    result = remove(inject=inject)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "arize-harness" not in good.read_text()
+    assert not owned.exists()
+    assert "kiro" in state(home)["harnesses"]
+    if operation == "sync":
+        assert state(home)["harnesses"]["kiro"] == "error"
+    for path in broken:
+        assert str(path) in result.stdout + result.stderr
+        assert path.read_text() == "invalid personal JSON"
+        _write(path, {"name": "personal", "hooks": {}})
+    result = remove()
+    assert result.returncode == 0, result.stdout + result.stderr
+    if operation == "sync":
+        assert state(home)["harnesses"] == {}
+    else:
+        assert not (home / ".arize/harness/state/mdm.json").exists()
+
+
 @pytest.mark.parametrize(
     "personal_harness,inventory", [("claude-code", "personal"), ("codex", "personal"), ("claude-code", "manifest")]
 )

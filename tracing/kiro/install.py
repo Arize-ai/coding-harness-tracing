@@ -203,56 +203,34 @@ def _is_our_v3_hook(hook: object) -> bool:
 
 
 def _unregister_all_kiro_hooks() -> None:
-    """Walk KIRO_AGENTS_DIR; in each agent JSON, remove entries whose
-    command is ours. Drop empty event lists. If a file ended up empty AND was created by us
-    (description matches the skeleton), delete it."""
+    """Attempt every agent and report all failed paths for retry."""
     try:
-        agent_files = list(KIRO_AGENTS_DIR.iterdir())
+        agent_files = sorted(KIRO_AGENTS_DIR.iterdir())
     except FileNotFoundError:
         return
-    skeleton_desc = AGENT_SKELETON["description"]
 
+    failures = []
     for agent_file in agent_files:
         if agent_file.suffix != ".json":
             continue
-        data = json.loads(agent_file.read_text())
+        try:
+            _unregister_kiro_hooks(agent_file)
+        except (OSError, ValueError) as exc:
+            failures.append(f"{agent_file}: {exc}")
+    if failures:
+        raise ValueError("Could not remove Kiro hooks from:\n" + "\n".join(failures))
 
-        hooks = data.get("hooks") if isinstance(data, dict) else None
-        if isinstance(hooks, list):
-            filtered = [hook for hook in hooks if not _is_our_v3_hook(hook)]
-            if filtered == hooks:
-                continue
-            modified = True
-            hooks[:] = filtered
-            we_created = data.get("description") == skeleton_desc and not hooks
-            if we_created and not dry_run():
-                agent_file.unlink(missing_ok=True)
-                info(f"Removed agent file {agent_file} (created by Arize tracing install)")
-            elif not dry_run():
-                _save_agent(agent_file, data)
-                info(f"Cleaned tracing hooks from {agent_file}")
-            else:
-                info(f"would clean tracing hooks from {agent_file}")
-            continue
-        if not isinstance(hooks, dict):
-            continue
 
-        modified = False
-        for event in list(hooks.keys()):
-            event_list = hooks.get(event, [])
-            if not isinstance(event_list, list):
-                continue
-            filtered = filter_our_hooks(event_list, HARNESS_NAME)
-            if filtered != event_list:
-                modified = True
-            if filtered:
-                hooks[event] = filtered
-            else:
-                del hooks[event]
-
-        if not modified:
-            continue
-
+def _unregister_kiro_hooks(agent_file: Path) -> None:
+    """Remove our entries and delete an empty agent only when we created it."""
+    data = json.loads(agent_file.read_text())
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    skeleton_desc = AGENT_SKELETON["description"]
+    if isinstance(hooks, list):
+        filtered = [hook for hook in hooks if not _is_our_v3_hook(hook)]
+        if filtered == hooks:
+            return
+        hooks[:] = filtered
         we_created = data.get("description") == skeleton_desc and not hooks
         if we_created and not dry_run():
             agent_file.unlink(missing_ok=True)
@@ -262,6 +240,35 @@ def _unregister_all_kiro_hooks() -> None:
             info(f"Cleaned tracing hooks from {agent_file}")
         else:
             info(f"would clean tracing hooks from {agent_file}")
+        return
+    if not isinstance(hooks, dict):
+        return
+
+    modified = False
+    for event in list(hooks.keys()):
+        event_list = hooks.get(event, [])
+        if not isinstance(event_list, list):
+            continue
+        filtered = filter_our_hooks(event_list, HARNESS_NAME)
+        if filtered != event_list:
+            modified = True
+        if filtered:
+            hooks[event] = filtered
+        else:
+            del hooks[event]
+
+    if not modified:
+        return
+
+    we_created = data.get("description") == skeleton_desc and not hooks
+    if we_created and not dry_run():
+        agent_file.unlink(missing_ok=True)
+        info(f"Removed agent file {agent_file} (created by Arize tracing install)")
+    elif not dry_run():
+        _save_agent(agent_file, data)
+        info(f"Cleaned tracing hooks from {agent_file}")
+    else:
+        info(f"would clean tracing hooks from {agent_file}")
 
 
 def _maybe_set_default(name: str) -> None:

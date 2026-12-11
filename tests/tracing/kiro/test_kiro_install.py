@@ -256,10 +256,64 @@ class TestUnregisterAllKiroHooks:
         bad_file.write_text("{not valid json!!!")
         original = bad_file.read_text()
 
-        with pytest.raises(json.JSONDecodeError):
+        with pytest.raises(ValueError, match=r"bad\.json"):
             _unregister_all_kiro_hooks()
 
         assert bad_file.read_text() == original
+
+    @pytest.mark.parametrize("failure", ["read", "parse", "write"])
+    @pytest.mark.parametrize("hook_format", ["legacy", "v3"])
+    def test_attempts_every_file_and_reports_all_failures(self, agents_dir, monkeypatch, failure, hook_format):
+        from tracing.kiro import install
+
+        if hook_format == "legacy":
+            hooks = {"stop": [{"command": HOOK_CMD}, {"command": "echo unrelated"}]}
+        else:
+            hooks = [
+                {"event": "Stop", "action": {"type": "runCommand", "command": HOOK_CMD}},
+                {"event": "Stop", "action": {"type": "runCommand", "command": "echo unrelated"}},
+            ]
+        broken = [agents_dir / "first.json", agents_dir / "second.json"]
+        good = agents_dir / "third.json"
+        for path in [*broken, good]:
+            self._write_agent(path, {"name": path.stem, "description": "personal", "hooks": hooks})
+        if failure == "parse":
+            for path in broken:
+                path.write_text('{"name": "personal", broken}')
+        before = {path: path.read_bytes() for path in broken}
+        original_read = Path.read_text
+        original_save = install._save_agent
+        original_iterdir = Path.iterdir
+
+        def read_text(path, *args, **kwargs):
+            if failure == "read" and path in broken:
+                raise PermissionError("injected read failure")
+            return original_read(path, *args, **kwargs)
+
+        def save_agent(path, data):
+            if failure == "write" and path in broken:
+                raise PermissionError("injected write failure")
+            original_save(path, data)
+
+        def iterdir(path):
+            return iter([*broken, good]) if path == agents_dir else original_iterdir(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", read_text)
+            patch.setattr(Path, "iterdir", iterdir)
+            patch.setattr(install, "_save_agent", save_agent)
+            with pytest.raises((OSError, ValueError)) as exc:
+                install._unregister_all_kiro_hooks()
+        assert HOOK_CMD not in good.read_text()
+        assert "echo unrelated" in good.read_text()
+        for path in broken:
+            assert str(path) in str(exc.value)
+            assert path.read_bytes() == before[path]
+            self._write_agent(path, {"name": path.stem, "hooks": hooks})
+        install._unregister_all_kiro_hooks()
+        for path in [*broken, good]:
+            assert HOOK_CMD not in path.read_text()
+            assert "echo unrelated" in path.read_text()
 
     def test_no_op_when_dir_missing(self, tmp_path, monkeypatch):
         from tracing.kiro.install import _unregister_all_kiro_hooks
