@@ -1,12 +1,13 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
-# Installs a checksum-verified uv and a system-wide arize-harness, then sets up
-# the listed harnesses for every user account that has an email.
+# Installs a checksum-verified uv and a system-wide arize-harness, writes the system
+# config for the local account named in the profile, and sets up its listed harnesses.
 # Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
 #
-# Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
-#   alice alice@example.com
-# Blank lines and lines starting with # are ignored; the first line for a user wins.
+# The email comes from the Arize MDM profile (arize-harness.mobileconfig next to this
+# script). Iru fills Email with the assigned user's $EMAIL. IT sets LocalUsername to
+# the Mac's local account short name; replace the template's $LOCAL_USERNAME before
+# deployment. The system config holds one user ID and only that account can read it.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -15,12 +16,11 @@
 API_KEY=""          # ARIZE_API_KEY: Arize API key (never printed)
 SPACE_ID=""         # ARIZE_SPACE_ID: Arize space ID
 OTLP_ENDPOINT=""    # ARIZE_OTLP_ENDPOINT: optional, setup's default when empty
-PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: exact coding-harness-tracing version to install, e.g. 0.1.0
+PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: "latest" for the newest stable release, or an exact version, e.g. 0.1.0
 PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for Macs that can't reach pypi.org
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
-EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
-IRU_PLIST=""        # ARIZE_MDM_IRU_PLIST: Iru global variables plist
+PROFILE_PLIST=""    # ARIZE_MDM_PROFILE_PLIST: the Arize MDM profile's plist; defaults to its managed preferences path
 PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed Python
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
@@ -33,8 +33,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${PACKAGE_INDEX:=${ARIZE_MDM_PACKAGE_INDEX:-}}"
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
-: "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
-: "${IRU_PLIST:=${ARIZE_MDM_IRU_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
+: "${PROFILE_PLIST:=${ARIZE_MDM_PROFILE_PLIST:-/Library/Managed Preferences/com.arize.harness.plist}}"
 : "${PYTHON_MIRROR:=${UV_PYTHON_INSTALL_MIRROR:-}}"
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
@@ -55,7 +54,6 @@ SUPPORTED_HARNESSES="claude claude-code codex cursor gemini antigravity opencode
 
 # Set only by tests.
 SYSTEM_ROOT="${ARIZE_MDM_SYSTEM_ROOT:-}"
-CREDENTIALS_DIR="${ARIZE_MDM_CREDENTIALS_DIR:-$SYSTEM_ROOT/Library/Application Support/Arize/harness}"
 PLISTBUDDY="${ARIZE_MDM_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 
 ARIZE_DIR="$SYSTEM_ROOT/opt/arize"
@@ -134,19 +132,8 @@ preflight() {
     [ -n "$API_KEY" ] || fail 2 "missing API key (API_KEY or ARIZE_API_KEY)"
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
-
-    # Values go single-quoted into each credentials file.
-    local v
-    for v in "$API_KEY" "$SPACE_ID" "$OTLP_ENDPOINT" "$LOG_PROMPTS" "$LOG_TOOL_DETAILS" "$LOG_TOOL_CONTENT"; do
-        case "$v" in
-            *"'"* | *\\* | *"
-"*) fail 2 "API key, space ID, endpoint and ARIZE_LOG_* values can't contain quotes, backslashes or line breaks" ;;
-        esac
-    done
-
-    if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
-        fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
-    fi
+    [ -f "$PROFILE_PLIST" ] || fail 2 "no email source: deploy the Arize MDM profile ($PROFILE_PLIST)"
+    read_profile_local_user
 
     local h
     HARNESS_LIST=""
@@ -170,9 +157,13 @@ preflight() {
     # check after installing compares like with like.
     local n='(0|[1-9][0-9]*)'
     local normalized="^$n(\.$n)*((a|b|rc)$n)?(\.post$n)?(\.dev$n)?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$"
-    [[ "$PACKAGE_VERSION" =~ $normalized ]] \
-        || fail 2 "PACKAGE_VERSION must be a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
-    REQ="$PACKAGE==$PACKAGE_VERSION"
+    if [ "$PACKAGE_VERSION" = latest ]; then
+        REQ="$PACKAGE"
+    else
+        [[ "$PACKAGE_VERSION" =~ $normalized ]] \
+            || fail 2 "PACKAGE_VERSION must be \"latest\" or a normalized version as published on PyPI, such as 0.1.0 or 0.1.0rc1: $PACKAGE_VERSION"
+        REQ="$PACKAGE==$PACKAGE_VERSION"
+    fi
 
     case "$(uname -m)" in
         arm64) UV_TARGET=aarch64-apple-darwin; UV_SHA256="$UV_SHA256_AARCH64" ;;
@@ -221,8 +212,8 @@ installed_version() {
     case "$out" in "arize-harness "*) echo "${out#arize-harness }" ;; esac
 }
 
-# Runs `uv tool install --python 3.12 ARGS...` with the system-wide settings.
-uv_tool_install() {
+# Runs `uv ARGS...` with the system-wide settings.
+uv_run() {
     # UV_NO_CONFIG ignores uv.toml files on the machine.
     (umask 022 && env \
         UV_NO_CONFIG=1 \
@@ -232,21 +223,74 @@ uv_tool_install() {
         UV_PYTHON_PREFERENCE=only-managed \
         UV_COMPILE_BYTECODE=1 \
         UV_CACHE_DIR="$CACHE_DIR" \
-        "$UV_BIN" tool install --python 3.12 "$@")
+        "$UV_BIN" "$@")
+}
+
+uv_tool_install() { uv_run tool install --python 3.12 "$@"; }
+
+# Prints the newest stable version matching SPEC that uv resolves for Python 3.12, ignoring
+# dependencies. Fails with uv's status: 2 for network or config errors, 1 when nothing matches.
+# Caches in $WORK, so a run that installs nothing leaves /opt/arize untouched.
+resolve_version() {
+    local out
+    out="$(printf '%s\n' "$1" | uv_run pip compile - --no-deps --prerelease disallow --python 3.12 \
+        --no-header --no-annotate --quiet --cache-dir "$WORK/resolve-cache")" || return
+    out="$(printf '%s\n' "$out" | sed -n "s/^$PACKAGE==//p")"
+    [ -n "$out" ] || return 1
+    echo "$out"
 }
 
 system_install() {
-    local prev
+    local prev target rc refresh="" repair=""
     prev="$(installed_version)"
+    # Installed but not reporting a version: reinstall in place, since a plain install is a no-op.
+    [ -n "$prev" ] || [ ! -d "$TOOL_DIR/$PACKAGE" ] || repair=1
+    [ -z "$PYTHON_MIRROR" ] || export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
+    [ -z "$PACKAGE_INDEX" ] || export UV_DEFAULT_INDEX="$PACKAGE_INDEX"
+    # Resolved without installing, so an up-to-date Mac changes nothing. Needs the managed
+    # Python an earlier install left.
+    if [ "$PACKAGE_VERSION" = latest ] && [ -n "$prev" ]; then
+        target="$(resolve_version "$PACKAGE")" || {
+            rc=$?
+            log "warning: could not resolve the latest $PACKAGE (uv exit $rc); kept $prev" >&2
+            return 0
+        }
+        if [ "$target" != "$prev" ]; then
+            # ">=prev,!=prev", since PEP 440's ">prev" excludes prev's post-releases. uv's
+            # "no solution" on exit 1 is the expected answer, so its stderr is shown only otherwise.
+            rc=0
+            resolve_version "$PACKAGE==$target,>=${prev%%+*},!=${prev%%+*}" >/dev/null 2>"$WORK/check.err" || rc=$?
+            if [ "$rc" = 1 ]; then
+                log "warning: the latest $PACKAGE uv resolves, $target, is older than the installed $prev; kept $prev" >&2
+                return 0
+            elif [ "$rc" != 0 ]; then
+                cat "$WORK/check.err" >&2
+                log "warning: could not check $target against the installed $prev (uv exit $rc); kept $prev" >&2
+                return 0
+            fi
+        fi
+        PACKAGE_VERSION="$target"
+        REQ="$PACKAGE==$target"
+        # The install's own cache may hold an index page from before $target was published.
+        refresh=1
+    fi
     if [ "$prev" = "$PACKAGE_VERSION" ]; then
         log "system install is current: $PACKAGE_VERSION"
         return 0
     fi
-    [ -z "$PYTHON_MIRROR" ] || export UV_PYTHON_INSTALL_MIRROR="$PYTHON_MIRROR"
-    [ -z "$PACKAGE_INDEX" ] || export UV_DEFAULT_INDEX="$PACKAGE_INDEX"
     mkdir -p "$BIN_DIR" || fail 1 "cannot create $BIN_DIR"
+    if [ "$PACKAGE_VERSION" = latest ]; then
+        # First install, or a repair: takes the newest stable release uv resolves.
+        if uv_tool_install --prerelease disallow ${repair:+--reinstall} "$REQ" \
+            && PACKAGE_VERSION="$(installed_version)" && [ -n "$PACKAGE_VERSION" ]; then
+            log "system install ready: $PACKAGE_VERSION at $HARNESS_BIN"
+            return 0
+        fi
+        fail 1 "could not install the latest $PACKAGE, or $HARNESS_BIN doesn't report a version"
+    fi
     # A different version replaces the installed one without --force.
-    if uv_tool_install "$REQ" && [ "$(installed_version)" = "$PACKAGE_VERSION" ]; then
+    if uv_tool_install ${refresh:+--refresh-package "$PACKAGE"} ${repair:+--reinstall} "$REQ" \
+        && [ "$(installed_version)" = "$PACKAGE_VERSION" ]; then
         log "system install ready: $PACKAGE_VERSION at $HARNESS_BIN"
         return 0
     fi
@@ -264,32 +308,57 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Per-user setup: a credentials file and `arize-harness setup` for each user.
+# Setup: the system config, then hooks for the profile's LocalUsername.
 # ---------------------------------------------------------------------------
 
-# Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
-# Returns 1 if dscl cannot list accounts.
-list_users() {
-    local accounts name uid home shell
-    accounts="$(dscl . -list /Users UniqueID)" || return 1
-    printf '%s\n' "$accounts" | while read -r name uid; do
-        case "$name" in "" | _*) continue ;; esac
-        case "$uid" in "" | *[!0-9]*) continue ;; esac
-        [ "$uid" -ge 501 ] || continue
-        shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null | sed -n 's/^UserShell: *//p')"
-        case "$shell" in "" | */false | */nologin) continue ;; esac
-        # A value with spaces comes on the next line, indented by one space.
-        home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null \
-            | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-        [ -n "$home" ] && [ -d "$home" ] || continue
-        printf '%s\t%s\n' "$name" "$home"
-    done
+# Read the explicit target. An unedited template must not select another account.
+read_profile_local_user() {
+    LOCAL_USERNAME="$("$PLISTBUDDY" -c "Print :LocalUsername" "$PROFILE_PLIST" 2>/dev/null)" || LOCAL_USERNAME=""
+    if ! [[ "$LOCAL_USERNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+        fail 2 "missing or invalid LocalUsername in $PROFILE_PLIST; replace \$LOCAL_USERNAME with the local account short name or a supported MDM variable"
+    fi
 }
 
-# Prints user $1's email, or nothing. Sources: EMAIL_MAP_FILE.
-email_for() {
-    [ -n "$EMAIL_MAP_FILE" ] || return 0
-    awk -v user="$1" '{ sub(/\r$/, "") } /^[ \t]*(#|$)/ { next } $1 == user { print $2; exit }' "$EMAIL_MAP_FILE"
+# Print the selected account's actual home. Unrelated accounts are not queried.
+local_user_home() {
+    local user="$1" uid shell home
+    uid="$(dscl . -read "/Users/$user" UniqueID 2>/dev/null)" || {
+        log "error: cannot read local account $user; setup can retry when the account is available" >&2
+        return 1
+    }
+    uid="$(printf '%s\n' "$uid" | sed -n 's/^UniqueID: *//p')"
+    case "$uid" in "" | *[!0-9]*) log "error: invalid UID for $user" >&2; return 1 ;; esac
+    [ "$uid" -ge 501 ] || { log "error: $user is a system account" >&2; return 1; }
+    shell="$(dscl . -read "/Users/$user" UserShell 2>/dev/null)" || {
+        log "error: cannot read UserShell for $user" >&2
+        return 1
+    }
+    shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
+    case "$shell" in "" | */false | */nologin) log "error: $user has no login shell" >&2; return 1 ;; esac
+    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null)" || {
+        log "error: cannot read NFSHomeDirectory for $user" >&2
+        return 1
+    }
+    # A value with spaces comes on the next line, indented by one space.
+    home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
+    if [[ "$home" != /* ]] || [ ! -d "$home" ]; then
+        log "error: $user has no existing absolute home directory" >&2
+        return 1
+    fi
+    printf '%s\n' "$home"
+}
+
+# Sets EMAIL to the profile's Email, or to empty with a line saying why.
+read_profile_email() {
+    EMAIL="$("$PLISTBUDDY" -c "Print :Email" "$PROFILE_PLIST" 2>/dev/null)" || EMAIL=""
+    case "$EMAIL" in
+        "") log "no Email in $PROFILE_PLIST" ;;
+        # An Iru variable left unfilled, such as $EMAIL on a Mac with no assigned user.
+        '$'*)
+            log "the profile's Email is $EMAIL, not an address: is a user assigned to this Mac in Iru?"
+            EMAIL=""
+            ;;
+    esac
 }
 
 # True if $1 has one @, not at either end, and no quote or backslash.
@@ -301,44 +370,31 @@ usable_email() {
     return 1
 }
 
-# Writes user $1's credentials file for email $2 unless it is already current.
-write_credentials() {
-    local user="$1" email="$2"
-    local file="$CREDENTIALS_DIR/$user.env" tmp="$CREDENTIALS_DIR/.$user.env.new"
-    rm -f "$tmp"
-    # Staged in the root-only credentials folder, where uninstall.sh finds it if this run is killed.
-    (
-        # Chained with &&: set -e has no effect in a subshell tested by ||.
-        umask 077 && exec >"$tmp" \
-            && echo "ARIZE_BACKEND=arize" \
-            && echo "ARIZE_API_KEY='$API_KEY'" \
-            && echo "ARIZE_SPACE_ID='$SPACE_ID'" \
-            && { [ -z "$OTLP_ENDPOINT" ] || echo "ARIZE_OTLP_ENDPOINT='$OTLP_ENDPOINT'"; } \
-            && echo "ARIZE_USER_ID='$email'" \
-            && { [ -z "$LOG_PROMPTS" ] || echo "ARIZE_LOG_PROMPTS='$LOG_PROMPTS'"; } \
-            && { [ -z "$LOG_TOOL_DETAILS" ] || echo "ARIZE_LOG_TOOL_DETAILS='$LOG_TOOL_DETAILS'"; } \
-            && { [ -z "$LOG_TOOL_CONTENT" ] || echo "ARIZE_LOG_TOOL_CONTENT='$LOG_TOOL_CONTENT'"; }
-    ) || { rm -f "$tmp"; return 1; }
-    if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s "$tmp" "$file" \
-        && [ "$(stat -f '%Su:%Sg %Lp' "$file")" = "root:wheel 400" ] \
-        && [ "$(ls -led "$file" | sed -n 's/^ *[0-9][0-9]*: //p')" = "user:$user allow read" ]; then
-        rm -f "$tmp"
-        return 0
-    fi
-    # Owner, mode and ACL go on after the move, which replaces the file; until then only root can read it.
-    mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
-    chown root:wheel "$file" && chmod 0400 "$file" && chmod -N "$file" && chmod +a "$user allow read" "$file" \
-        || return 1
-    log "wrote credentials for $user"
-}
-
-# Runs `arize-harness setup <harness> -y` as user $1 (home $2) for each listed harness.
-setup_harnesses() {
-    local user="$1" home="$2" h rc=0
+# Writes the system config, readable by user $1, with email $2 as its user ID.
+write_system_config() {
+    local user="$1" email="$2" h
     set -f
     for h in $HARNESS_LIST; do
-        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" ARIZE_ENV_FILE="$CREDENTIALS_DIR/$user.env" \
-            "$HARNESS_BIN" setup "$h" -y </dev/null); then
+        if ! env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
+            ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$email" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
+            ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
+            "$HARNESS_BIN" setup "$h" -y --scope system --reader "$user" </dev/null; then
+            set +f
+            return 1
+        fi
+    done
+    set +f
+}
+
+# Runs `arize-harness setup <harness> -y --scope system` as user $1 (home $2) for each listed harness.
+setup_harnesses() {
+    local user="$1" home="$2" h rc=0
+    if [ -e "$home/.arize/harness/config.json" ]; then
+        log "$user has $home/.arize/harness/config.json, so their hooks ignore the system config until it is removed"
+    fi
+    set -f
+    for h in $HARNESS_LIST; do
+        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" "$HARNESS_BIN" setup "$h" -y --scope system </dev/null); then
             log "error: setup $h failed for $user" >&2
             rc=1
         fi
@@ -347,37 +403,24 @@ setup_harnesses() {
     return "$rc"
 }
 
-# Sets up every real account with an email; returns 1 if any user failed.
+# Set up only LocalUsername with the profile email, even when other accounts exist.
 setup_users() {
-    local users user home email rc=0 found=0
-    users="$(list_users)" || fail 1 "cannot list user accounts"
-    if [ ! -d "$CREDENTIALS_DIR" ]; then
-        mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
+    local home
+    read_profile_email
+    if [ -z "$EMAIL" ]; then
+        log "error: no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?" >&2
+        return 1
     fi
-    while IFS="$(printf '\t')" read -r user home; do
-        [ -n "$user" ] || continue
-        found=1
-        email="$(email_for "$user")"
-        if [ -z "$email" ]; then
-            log "skipping $user: no email"
-            continue
-        fi
-        if ! usable_email "$email"; then
-            log "error: skipping $user: not a usable email: $email" >&2
-            rc=1
-            continue
-        fi
-        if ! write_credentials "$user" "$email"; then
-            log "error: cannot write credentials for $user" >&2
-            rc=1
-            continue
-        fi
-        setup_harnesses "$user" "$home" || rc=1
-    done <<EOF_USERS
-$users
-EOF_USERS
-    [ "$found" = 1 ] || log "no user accounts found"
-    return "$rc"
+    if ! usable_email "$EMAIL"; then
+        log "error: skipping $LOCAL_USERNAME: not a usable email: $EMAIL" >&2
+        return 1
+    fi
+    home="$(local_user_home "$LOCAL_USERNAME")" || return 1
+    if ! write_system_config "$LOCAL_USERNAME" "$EMAIL"; then
+        log "error: cannot write the system config for $LOCAL_USERNAME" >&2
+        return 1
+    fi
+    setup_harnesses "$LOCAL_USERNAME" "$home"
 }
 
 main() {

@@ -140,8 +140,7 @@ export PIP_CONFIG_FILE=/dev/null
 mkdir -p "$work/tmp"
 export TMPDIR="$work/tmp" TEMP="$work/tmp" TMP="$work/tmp"
 
-creds="$work/creds.env"
-printf '%s\n' ARIZE_API_KEY=ci-not-a-real-key ARIZE_SPACE_ID=ci-space > "$creds"
+export ARIZE_API_KEY=ci-not-a-real-key ARIZE_SPACE_ID=ci-space
 installed="$HOME/.arize/harness"
 mgr="$(manager)"
 
@@ -155,11 +154,11 @@ if [[ "$INSTALLER" == arize-harness ]]; then
         --with certifi "${wheel[0]}" ||
         die "uv tool install from $work/wheels failed"
     step "installing with arize-harness setup $HARNESS --non-interactive"
-    ARIZE_ENV_FILE="$creds" "$mgr" setup "$HARNESS" --non-interactive ||
+    "$mgr" setup "$HARNESS" --non-interactive ||
         die "arize-harness setup $HARNESS exited $?"
 else
     step "installing with install.sh $HARNESS --wheel-dir --non-interactive"
-    ARIZE_ENV_FILE="$creds" "$ROOT/install.sh" "$HARNESS" --wheel-dir "$work/wheels" --non-interactive ||
+    "$ROOT/install.sh" "$HARNESS" --wheel-dir "$work/wheels" --non-interactive ||
         die "install.sh $HARNESS exited $?"
 fi
 
@@ -215,7 +214,7 @@ if [[ "$INSTALLER" == arize-harness ]]; then
     echo "update printed the upgrade command and changed nothing"
 else
     step "updating from the local wheelhouse"
-    ARIZE_ENV_FILE="$creds" ARIZE_NONINTERACTIVE=1 "$mgr" update --wheel-dir "$work/wheels" ||
+    ARIZE_NONINTERACTIVE=1 "$mgr" update --wheel-dir "$work/wheels" ||
         die "wheel-based update exited $?"
     "$mgr" status --json > "$work/status-after-update.json" ||
         { rc=$?; cat "$work/status-after-update.json"; die "status after update exited $rc"; }

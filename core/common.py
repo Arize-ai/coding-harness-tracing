@@ -47,8 +47,8 @@ class _Env:
 
         1. ``ARIZE_USER_ID`` env var (env always wins; an explicit empty value
            blanks it)
-        2. ``harnesses.<service_name>.user_id`` in config.json (per-harness)
-        3. top-level ``user_id`` in config.json (global)
+        2. ``harnesses.<service_name>.user_id`` in the config file in effect (per-harness)
+        3. top-level ``user_id`` in that file (global)
         → ``""`` if none set
         """
         raw = os.environ.get("ARIZE_USER_ID")
@@ -91,12 +91,7 @@ class _Env:
         else the config ``project_name``, else ``""``. Adapters supply their own
         fallback (service name or cwd basename) when this returns empty.
         """
-        harness_cfg: dict = {}
-        harnesses = self._top_level_config.get("harnesses")
-        if isinstance(harnesses, dict):
-            entry = harnesses.get(service_name)
-            if isinstance(entry, dict):
-                harness_cfg = entry
+        harness_cfg = harness_settings(self._top_level_config, service_name)
         target = self._resolve_target(harness_cfg)
         return resolve_project_name(target, harness_cfg)
 
@@ -149,22 +144,22 @@ class _Env:
 
     @functools.cached_property
     def _top_level_config(self) -> dict:
-        """Full top-level config.json mapping. Loaded once per process."""
+        """The config file in effect (user, else system), as a mapping. Loaded once per process."""
         try:
-            from core.config import load_config
+            from core.config import load_effective_config
 
-            data = load_config()
+            data = load_effective_config()
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
     @functools.cached_property
     def _logging_config(self) -> dict:
-        """Top-level `logging` block from config.json. Loaded once per process."""
+        """Top-level `logging` block from the config file in effect. Loaded once per process."""
         try:
-            from core.config import load_config
+            from core.config import load_effective_config
 
-            block = load_config().get("logging")
+            block = load_effective_config().get("logging")
             return block if isinstance(block, dict) else {}
         except Exception:
             return {}
@@ -447,6 +442,22 @@ def get_target() -> str:
     return "none"
 
 
+# Top-level keys a harness entry inherits from the same file when it doesn't set them.
+HARNESS_DEFAULT_KEYS = ("target", "endpoint", "api_key", "space_id", "project_name")
+
+
+def harness_settings(cfg: dict, service_name: str) -> dict:
+    """``harnesses.<service_name>`` over the file's top-level backend and project keys."""
+    if not isinstance(cfg, dict):
+        return {}
+    merged = {k: cfg[k] for k in HARNESS_DEFAULT_KEYS if k in cfg}
+    harnesses = cfg.get("harnesses")
+    entry = harnesses.get(service_name) if isinstance(harnesses, dict) else None
+    if isinstance(entry, dict):
+        merged.update(entry)
+    return merged
+
+
 def resolve_project_name(target: str, harness_cfg: dict, fallback: str = "") -> str:
     """Resolve the project name for a resolved backend target.
 
@@ -475,8 +486,9 @@ def resolve_project_name(target: str, harness_cfg: dict, fallback: str = "") -> 
 def resolve_backend(span_dict: dict) -> dict:
     """Resolve backend config for a span payload.
 
-    Precedence per field: env var > harnesses.<service_name> in
-    ~/.arize/harness/config.json > defaults. Used so marketplace-installed
+    Precedence per field: env var > harnesses.<service_name> > top-level keys
+    of the config file in effect (~/.arize/harness/config.json, else the
+    macOS system config) > defaults. Used so marketplace-installed
     plugins (which skip the interactive wizard) can supply credentials
     purely via the runtime env block in ~/.claude/settings.json.
 
@@ -516,13 +528,13 @@ def resolve_backend(span_dict: dict) -> dict:
 
     # Load config (may be empty or missing the harness entry)
     try:
-        from core.config import load_config
+        from core.config import load_effective_config
 
-        cfg = load_config()
+        cfg = load_effective_config()
     except Exception:
         cfg = {}
 
-    harness_cfg = cfg.get("harnesses", {}).get(service_name) or {}
+    harness_cfg = harness_settings(cfg, service_name)
 
     # Resolve target first: env-derived backend takes precedence over config target
     target = env._resolve_target(harness_cfg)

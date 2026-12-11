@@ -266,7 +266,7 @@ Tell the user:
 
 ### Environment Variables Reference
 
-At runtime, project variables override `harnesses.codex.project_name` in `config.json`. During installation, project overrides come only from the file named by `ARIZE_ENV_FILE`. The installer ignores inherited process project variables. Reinstalling preserves the saved name unless a file setting or typed answer replaces it.
+At runtime, project variables override `harnesses.codex.project_name` in `config.json`. The installer ignores project variables in the environment. Reinstalling preserves the saved name unless a typed answer replaces it.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|

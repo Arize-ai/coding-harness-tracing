@@ -1047,7 +1047,7 @@ class TestLoggingFlagPrecedence:
         """Patch core.config.load_config so _Env._logging_config returns *block*."""
 
         monkeypatch.setattr(
-            "core.config.load_config",
+            "core.config.load_effective_config",
             lambda config_path=None: {"logging": block} if block is not None else {},
         )
         # Drop the cached value so the next access re-reads.
@@ -1488,7 +1488,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "phoenix"
@@ -1509,7 +1509,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "arize"
@@ -1524,7 +1524,7 @@ class TestResolveBackend:
         """ARIZE_API_KEY + ARIZE_SPACE_ID with no config entry resolves to arize."""
         monkeypatch.setenv("ARIZE_API_KEY", "ak-env")
         monkeypatch.setenv("ARIZE_SPACE_ID", "space-env")
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "arize"
@@ -1536,7 +1536,7 @@ class TestResolveBackend:
     def test_phoenix_from_env_only(self, monkeypatch):
         """PHOENIX_ENDPOINT alone resolves to phoenix."""
         monkeypatch.setenv("PHOENIX_ENDPOINT", "http://env:6006")
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "phoenix"
@@ -1547,7 +1547,7 @@ class TestResolveBackend:
         """PHOENIX_API_KEY supplies the Phoenix bearer token (env-only install)."""
         monkeypatch.setenv("PHOENIX_ENDPOINT", "http://env:6006")
         monkeypatch.setenv("PHOENIX_API_KEY", "ph-env-key")
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span("opencode"))
         assert result["target"] == "phoenix"
@@ -1565,7 +1565,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("opencode"))
         assert result["target"] == "phoenix"
@@ -1575,7 +1575,7 @@ class TestResolveBackend:
         """ARIZE_API_KEY still works as the Phoenix token when PHOENIX_API_KEY is unset."""
         monkeypatch.setenv("PHOENIX_ENDPOINT", "http://env:6006")
         monkeypatch.setenv("ARIZE_API_KEY", "ak-env")
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span("opencode"))
         assert result["target"] == "phoenix"
@@ -1594,7 +1594,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["project_name"] == "from-env"
@@ -1613,7 +1613,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "phoenix"
@@ -1631,7 +1631,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["project_name"] == "from-phoenix-name"
@@ -1645,7 +1645,7 @@ class TestResolveBackend:
                 "claude-code": {"target": "phoenix", "endpoint": "http://localhost:6006"},
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["project_name"] == "primary"
@@ -1667,7 +1667,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["project_name"] == "my-phoenix-project"
@@ -1685,7 +1685,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "arize"
@@ -1705,7 +1705,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "arize"
@@ -1724,7 +1724,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["api_key"] == "ak-env"
@@ -1734,7 +1734,7 @@ class TestResolveBackend:
 
     def test_no_backend_anywhere(self, capsys, monkeypatch):
         """No env vars and no config entry → none with actionable error."""
-        monkeypatch.setattr("core.config.load_config", lambda: {"harnesses": {}})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {"harnesses": {}})
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result == {"target": "none", "project_name": "claude-code"}
@@ -1745,7 +1745,7 @@ class TestResolveBackend:
     def test_arize_env_missing_space_id(self, capsys, monkeypatch):
         """ARIZE_API_KEY set but not ARIZE_SPACE_ID and no config → none."""
         monkeypatch.setenv("ARIZE_API_KEY", "ak-env")
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "none"
@@ -1764,7 +1764,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "none"
@@ -1780,7 +1780,7 @@ class TestResolveBackend:
                 },
             },
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "none"
@@ -1796,14 +1796,14 @@ class TestResolveBackend:
             },
             "harnesses": {},
         }
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
 
         result = resolve_backend(self._make_span("claude-code"))
         assert result["target"] == "none"
 
     def test_empty_service_name(self, capsys, monkeypatch):
         """Empty service.name attribute → none."""
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         result = resolve_backend(self._make_span(""))
         assert result == {"target": "none", "project_name": ""}
@@ -1812,7 +1812,7 @@ class TestResolveBackend:
 
     def test_no_service_name_attr(self, capsys, monkeypatch):
         """Span with no service.name attribute at all → none."""
-        monkeypatch.setattr("core.config.load_config", lambda: {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda: {})
 
         span = {"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": []}]}
         result = resolve_backend(span)
@@ -1958,7 +1958,7 @@ class TestCustomAttributes:
         _env.__dict__.pop("_top_level_config", None)
 
     def _patch_config(self, monkeypatch, cfg):
-        monkeypatch.setattr("core.config.load_config", lambda config_path=None: cfg or {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda config_path=None: cfg or {})
         env.__dict__.pop("_top_level_config", None)
 
     def test_nothing_set_returns_empty(self, monkeypatch):
@@ -2163,7 +2163,7 @@ class TestGetUserId:
         _env.__dict__.pop("_top_level_config", None)
 
     def _patch_config(self, monkeypatch, cfg):
-        monkeypatch.setattr("core.config.load_config", lambda config_path=None: cfg or {})
+        monkeypatch.setattr("core.config.load_effective_config", lambda config_path=None: cfg or {})
         env.__dict__.pop("_top_level_config", None)
 
     def test_nothing_set_returns_empty(self, monkeypatch):
