@@ -49,17 +49,27 @@ def load_config(config_path=None):
 
 
 def effective_config_path():
-    """The config file hooks read: the user config if it exists, else the system config; None if neither."""
+    """Select managed configuration before personal configuration, without merging them."""
+    try:
+        os.lstat(SYSTEM_CONFIG_FILE)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except PermissionError:
+        # An inaccessible managed directory is an error, not permission to use
+        # personal settings instead. The loader will report the read failure.
+        return str(SYSTEM_CONFIG_FILE)
+    else:
+        return str(SYSTEM_CONFIG_FILE)
     if os.path.isfile(CONFIG_FILE):
         return str(CONFIG_FILE)
-    if os.path.isfile(SYSTEM_CONFIG_FILE):
-        return str(SYSTEM_CONFIG_FILE)
     return None
 
 
 def load_effective_config():
     """Load the one config file in effect; the other is ignored entirely. {} if neither exists."""
     path = effective_config_path()
+    if path == str(SYSTEM_CONFIG_FILE) and not os.path.isfile(path):
+        raise ValueError(f"System config is not a readable file: {path}")
     return load_config(path) if path else {}
 
 
@@ -140,7 +150,7 @@ def write_text_if_changed(path, text, encoding=None):
 
 
 def _coerce_scalar(raw):
-    """Coerce a scalar YAML value (as written by yaml.safe_dump) to a Python type.
+    """Coerce a legacy YAML scalar or empty mapping to a Python value.
 
     Quoted values are always strings; unquoted values are typed like YAML would
     type them (bools, null, int, float, otherwise the raw string).
@@ -153,6 +163,10 @@ def _coerce_scalar(raw):
     if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
         inner = raw[1:-1]
         return inner.replace("''", "'")
+
+    # The legacy writer uses flow style for empty maps even in block mode.
+    if raw == "{}":
+        return {}
 
     lowered = raw.lower()
     if lowered == "true":
@@ -194,9 +208,11 @@ def parse_yaml_config(text):
 
     Only the bounded schema written by ``yaml.safe_dump(..., default_flow_style=
     False, sort_keys=False)`` is supported: block style, 2-space indentation, no
-    lists, no flow collections, no anchors, no multi-line/folded scalars. Each
-    value is either a nested mapping or a scalar leaf.
+    lists, no nonempty flow collections, no anchors, no multi-line/folded
+    scalars. Each value is either a nested mapping or a scalar leaf.
     """
+    if text.strip() == "{}":
+        return {}
     root = {}
     # Stack of (indent, mapping) pairs; the mapping is where keys at that indent
     # (i.e. deeper than the parent) get assigned.
@@ -217,6 +233,8 @@ def parse_yaml_config(text):
 
         key_part, sep, value_part = line.strip().partition(":")
         key = _strip_key_quotes(key_part)
+        if not sep or not key:
+            raise ValueError("Expected a YAML mapping entry")
 
         if sep and value_part.strip() == "":
             # Key opens a child mapping.
@@ -229,36 +247,44 @@ def parse_yaml_config(text):
     return root
 
 
-def migrate_yaml_config(yaml_path=None, json_path=None):
+def migrate_yaml_config(yaml_path=None, json_path=None, *, strict=False):
     """Convert a legacy config.yaml to config.json, backing up the original.
 
-    Idempotent and fail-soft. Returns True only when a migration was performed:
+    Idempotent and fail-soft unless strict=True. Returns True only on migration:
 
     - No-op (returns False) if the JSON config already exists (never clobber it)
       or if no legacy YAML file exists.
-    - If parsing fails, the original YAML is left untouched, no JSON is written,
-      a warning is emitted to stderr, and False is returned.
+    - Read/parse failures leave the original YAML and create no JSON. Failures
+      raise in strict mode; otherwise warn and return False.
     - On success the parsed config is written via ``save_config`` (chmod 0o600)
       and the original is renamed to ``<yaml_path>.bak``.
     """
     yaml_path = yaml_path or CONFIG_FILE_YAML
     json_path = json_path or CONFIG_FILE
 
-    if os.path.isfile(json_path):
-        return False
-    if not os.path.isfile(yaml_path):
-        return False
-
     try:
-        with open(yaml_path, "r") as f:
-            text = f.read()
+        try:
+            os.stat(json_path)
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        try:
+            with open(yaml_path, "r") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return False
         data = parse_yaml_config(text)
+        harnesses = data.get("harnesses", {})
+        if not isinstance(harnesses, dict) or any(not isinstance(entry, dict) for entry in harnesses.values()):
+            raise ValueError(f"Invalid harness inventory: {yaml_path}")
+        save_config(data, str(json_path))
+        os.rename(str(yaml_path), str(yaml_path) + ".bak")
     except Exception as e:
+        if strict:
+            raise
         sys.stderr.write(f"warning: skipped migrating {yaml_path}: {e}; original left untouched\n")
         return False
-
-    save_config(data, str(json_path))
-    os.rename(str(yaml_path), str(yaml_path) + ".bak")
     return True
 
 

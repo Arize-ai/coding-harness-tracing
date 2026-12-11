@@ -557,6 +557,51 @@ class TestUninstall:
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize(
+    "harness,relative_path,failure",
+    [
+        ("cursor", ".cursor/hooks.json", "malformed"),
+        ("claude-code", ".claude/settings.json", "malformed"),
+        ("cursor", ".cursor/hooks.json", "unreadable"),
+    ],
+)
+def test_single_uninstall_reports_file_error_and_can_retry(tmp_path, harness, relative_path, failure):
+    home = _home(tmp_path)
+    result = _cli(home, "setup", harness, "-y", **creds_env())
+    assert result.returncode == 0, result.stdout + result.stderr
+    registration = home / relative_path
+    original = registration.read_bytes()
+    runtime_dir = home / ".arize/harness"
+    before = _snapshot(runtime_dir)
+    if failure == "malformed":
+        registration.write_text("not valid JSON")
+        result = _cli(home, "uninstall", harness)
+        assert registration.read_text() == "not valid JSON"
+    else:
+        code = f"""
+from pathlib import Path
+original = Path.read_text
+def read_text(path, *args, **kwargs):
+    if path == Path.home() / {relative_path!r}:
+        raise PermissionError("injected unreadable hook file")
+    return original(path, *args, **kwargs)
+Path.read_text = read_text
+from core import cli
+raise SystemExit(cli.main(["uninstall", {harness!r}]))
+"""
+        result = _run(home, [sys.executable, "-c", code])
+        assert registration.read_bytes() == original
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"Cannot uninstall {harness}:" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert _snapshot(runtime_dir) == before
+    registration.write_bytes(original)
+    result = _cli(home, "uninstall", harness)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "arize-harness" not in registration.read_text()
+
+
+@POSIX_ONLY
 class TestUninstallMatchesInstallSh:
     def _setup_both(self, tmp_path):
         homes = []

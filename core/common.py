@@ -143,7 +143,7 @@ class _Env:
 
     @functools.cached_property
     def _top_level_config(self) -> dict:
-        """The config file in effect (user, else system), as a mapping. Loaded once per process."""
+        """The config file in effect (system, else user), as a mapping. Loaded once per process."""
         try:
             from core.config import load_effective_config
 
@@ -486,8 +486,8 @@ def resolve_backend(span_dict: dict) -> dict:
     """Resolve backend config for a span payload.
 
     Precedence per field: env var > harnesses.<service_name> > top-level keys
-    of the config file in effect (~/.arize/harness/config.json, else the
-    macOS system config) > defaults. Used so marketplace-installed
+    of the config file in effect (macOS system config, else
+    ~/.arize/harness/config.json) > defaults. Used so marketplace-installed
     plugins (which skip the interactive wizard) can supply credentials
     purely via the runtime env block in ~/.claude/settings.json.
 
@@ -530,7 +530,12 @@ def resolve_backend(span_dict: dict) -> dict:
         from core.config import load_effective_config
 
         cfg = load_effective_config()
-    except Exception:
+    except Exception as e:
+        from core.config import SYSTEM_CONFIG_FILE, effective_config_path
+
+        if effective_config_path() == str(SYSTEM_CONFIG_FILE):
+            error(f"Cannot read managed tracing configuration: {e}")
+            return _none
         cfg = {}
 
     harness_cfg = harness_settings(cfg, service_name)

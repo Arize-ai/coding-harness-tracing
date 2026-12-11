@@ -1,4 +1,4 @@
-"""Write and remove the macOS system config, which only root and one reader can read."""
+"""Write the root-owned, locally readable macOS managed configuration."""
 
 from __future__ import annotations
 
@@ -9,9 +9,6 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
-
-if sys.platform != "win32":  # system scope is macOS-only
-    import pwd
 
 import core.config as _config
 from core.config import holds_text, load_config
@@ -29,7 +26,7 @@ from core.setup import (
     prompt_user_id,
 )
 
-_MODE = 0o400
+_MODE = 0o644
 _CHMOD = "/bin/chmod"
 
 
@@ -56,57 +53,52 @@ def _acl(path: Path) -> list:
     return entries
 
 
-def _set_reader(path: Path, reader: str) -> None:
-    """Replace ``path``'s ACL with read access for ``reader``."""
+def _clear_acl(path: Path) -> None:
+    """Remove legacy named-user ACLs; ordinary mode bits now grant read access."""
     subprocess.run([_CHMOD, "-N", str(path)], check=True, capture_output=True)
-    subprocess.run([_CHMOD, "+a", f"{reader} allow read", str(path)], check=True, capture_output=True)
 
 
-def _is_current(path: Path, text: str, reader: str) -> bool:
+def _is_current(path: Path, text: str) -> bool:
     if path.is_symlink() or not holds_text(str(path), text):
         return False
     st = path.stat()
-    return (
-        st.st_uid == 0
-        and st.st_gid == 0
-        and (st.st_mode & 0o777) == _MODE
-        and _acl(path) == [f"user:{reader} allow read"]
-    )
+    return st.st_uid == 0 and st.st_gid == 0 and (st.st_mode & 0o777) == _MODE and not _acl(path)
 
 
-def _write(path: Path, config: dict, reader: str) -> None:
-    """Write ``config`` to ``path`` as root:wheel 0400 with a read ACL for ``reader``; skips an unchanged file."""
-    text = json.dumps(config, indent=2)
+def _write(path: Path, config: dict) -> None:
+    """Atomically write root:wheel 0644, without exposing a partially written policy."""
+    text = json.dumps(config, indent=2, sort_keys=True)
     if dry_run():
-        info(f"would write {path} (root:wheel 0400, readable by {reader})")
-        return
-    if path.exists() and _is_current(path, text, reader):
-        info(f"System config is current: {path}")
+        info(f"would write {path} (root:wheel 0644, readable by local accounts)")
         return
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for directory in (path.parent.parent, path.parent):
+        if directory.is_symlink():
+            err(f"Refusing a symlinked system config directory: {directory}")
+            sys.exit(1)
+        os.chown(directory, 0, 0)
+        os.chmod(directory, 0o755)
+        _clear_acl(directory)
+    if path.exists() and _is_current(path, text):
+        info(f"System config is current: {path}")
+        return
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config.json.")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
         os.chown(tmp, 0, 0)
         os.chmod(tmp, _MODE)
-        # Owner, mode and ACL go on before the move, so the file is never readable by anyone else.
-        _set_reader(Path(tmp), reader)
+        _clear_acl(Path(tmp))
         os.replace(tmp, path)
     except (OSError, subprocess.CalledProcessError) as e:
         Path(tmp).unlink(missing_ok=True)
         err(f"Cannot write the system config {path}: {e}")
         sys.exit(1)
-    info(f"Wrote the system config {path} (readable by {reader})")
+    info(f"Wrote the system config {path} (readable by local accounts)")
 
 
-def write_system_config(harness: Optional[str], reader: str) -> None:
+def write_system_config(harness: Optional[str], *, harnesses: Optional[list[str]] = None) -> None:
     """Write the backend, user ID and logging settings, plus ``harness``'s project, to the system config."""
-    try:
-        pwd.getpwnam(reader)
-    except KeyError:
-        err(f"--reader {reader}: no such user. Nothing was changed.")
-        sys.exit(2)
     path = _path()
     try:
         config = load_config(str(path))
@@ -126,15 +118,25 @@ def write_system_config(harness: Optional[str], reader: str) -> None:
     if user_id:
         config["user_id"] = user_id
     config["logging"] = ask_content_logging()
-    if harness:
-        harnesses = config.get("harnesses")
-        if not isinstance(harnesses, dict):
-            harnesses = config["harnesses"] = {}
-        entry = harnesses.get(harness)
-        entry = dict(entry) if isinstance(entry, dict) else {}
-        entry["project_name"] = prompt_project_name(harness, target, config, user_id)
-        harnesses[harness] = entry
-    _write(path, config, reader)
+    requested = harnesses if harnesses is not None else [harness] if harness else []
+    previous = config.get("harnesses")
+    previous = previous if isinstance(previous, dict) else {}
+    entries = {} if harnesses is not None else dict(previous)
+    for name in requested:
+        if harnesses is not None:
+            # A complete policy must not retain obsolete per-harness credentials
+            # or projects generated for a previously assigned employee.
+            entry = {}
+            project_config = {key: value for key, value in config.items() if key != "harnesses"}
+        else:
+            saved = previous.get(name)
+            entry = dict(saved) if isinstance(saved, dict) else {}
+            project_config = config
+        entry["project_name"] = prompt_project_name(name, target, project_config, user_id)
+        entries[name] = entry
+    if requested or harnesses is not None:
+        config["harnesses"] = entries
+    _write(path, config)
 
 
 def remove_system_config() -> None:

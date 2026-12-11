@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from core.config import load_config, write_text_if_changed
+from core.config import write_text_if_changed
 from core.setup import (
     INSTALL_DIR,
     configure_harness_backend,
@@ -30,6 +30,7 @@ from core.setup import (
     hook_command_for,
     info,
     install_skills,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -70,7 +71,7 @@ def install(with_skills: bool = False) -> None:
     else:
         state_dir.mkdir(parents=True, exist_ok=True)
 
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     if (config.get("logging") if config else None) is None:
@@ -245,12 +246,9 @@ def _unregister_hooks() -> None:
     Drops an event list if it becomes empty, and drops the ``hooks`` key if it
     becomes empty. Everything else in the config is preserved.
     """
-    if not CONFIG_FILE.exists():
-        return
     try:
         config = _parse_config(CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        info(f"Warning: cannot parse {CONFIG_FILE} ({exc}); leaving it untouched")
+    except FileNotFoundError:
         return
 
     hooks = config.get("hooks")

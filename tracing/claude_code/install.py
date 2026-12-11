@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Optional
 
-from core.config import load_config, write_text_if_changed
+from core.config import write_text_if_changed
 from core.setup import (
     configure_harness_backend,
     dry_run,
@@ -18,6 +18,7 @@ from core.setup import (
     info,
     install_skills,
     is_our_hook_command,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -45,7 +46,7 @@ def install(with_skills: bool = False) -> None:
 
     ensure_shared_runtime()
 
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
@@ -71,13 +72,20 @@ def uninstall() -> None:
     info("Claude Code tracing uninstalled")
 
 
-def _load_settings() -> dict:
-    """Load SETTINGS_FILE as JSON, returning {} if missing or malformed."""
-    if not SETTINGS_FILE.exists():
+def _load_settings(*, strict: bool = False) -> dict:
+    """Load settings; removal must fail on unreadable or malformed files."""
+    if not strict and not SETTINGS_FILE.exists():
         return {}
     try:
-        return json.loads(SETTINGS_FILE.read_text())
+        data = json.loads(SETTINGS_FILE.read_text())
+        if strict and not isinstance(data, dict):
+            raise ValueError(f"Expected a JSON mapping in {SETTINGS_FILE}")
+        return data
+    except FileNotFoundError:
+        return {}
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         return {}
 
 
@@ -159,10 +167,7 @@ def _unregister_claude_hooks() -> None:
     Keeps other hooks, plugins, and env vars intact. No-op if file doesn't
     exist. Honors dry_run().
     """
-    if not SETTINGS_FILE.exists():
-        return
-
-    settings = _load_settings()
+    settings = _load_settings(strict=True)
     if not settings:
         return
 
