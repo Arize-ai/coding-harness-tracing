@@ -307,6 +307,30 @@ class TestUserPromptSubmit:
             _handle_user_prompt_submit({"prompt": "test"})
         assert state.get("trace_count") == "1"
 
+    def test_resumed_session_continues_turn_numbering(self, tmp_path, captured_spans):
+        """After `claude --resume`, SessionEnd has already deleted the session's
+        state, so the first new prompt starts from a fresh state file. It must be
+        numbered after the turns already in the transcript, not Turn 1 again."""
+        transcript = tmp_path / "resumed.jsonl"
+        transcript.write_text(
+            "".join(
+                json.dumps({"type": "user", "isSidechain": False, "promptId": pid, "message": {"content": text}}) + "\n"
+                for pid, text in (("p1", "first"), ("p2", "second"))
+            ),
+            encoding="utf-8",
+        )
+        resumed = StateManager(
+            state_dir=tmp_path,
+            state_file=tmp_path / "state_resumed.json",
+            lock_path=tmp_path / ".lock_resumed",
+        )
+        resumed.init_state()
+        with mock.patch("tracing.claude_code.hooks.handlers.resolve_session", return_value=resumed):
+            _handle_user_prompt_submit(
+                {"session_id": "resumed-session", "prompt": "third", "transcript_path": str(transcript)}
+            )
+        assert resumed.get("trace_count") == "3"
+
     def test_records_trace_start_line(self, mock_resolve, state, captured_spans, transcript_file):
         """Records trace_start_line from transcript file line count."""
         with mock.patch("tracing.claude_code.hooks.handlers.ensure_session_initialized"):
