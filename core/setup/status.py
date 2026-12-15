@@ -25,7 +25,7 @@ import json5
 
 import core.config as _config
 import core.setup as _setup
-from core.common import harness_settings, trace_setting, trace_settings_path
+from core.common import ENV_ONLY_TRACE_HARNESSES, harness_settings, trace_setting, trace_settings_path
 from core.config import load_config
 from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
@@ -230,6 +230,8 @@ def _registration_state(harness: str) -> tuple:
 
 def _tracing_state(harness: str) -> dict:
     """The settings-file toggle only; a harness's own env (e.g. Claude Code's settings.json) is not visible here."""
+    if harness in ENV_ONLY_TRACE_HARNESSES:
+        return {"state": "env_only", "enabled": None, "path": None}
     value, state = trace_setting(harness)
     return {"state": state, "enabled": value, "path": str(trace_settings_path(harness))}
 
@@ -368,7 +370,9 @@ def _format_human(status: dict) -> str:
             if tracing["state"] == "file":
                 lines.append(f"    tracing:  {'on' if tracing['enabled'] else 'off'} ({tracing['path']})")
             elif tracing["state"] == "missing":
-                lines.append(f"    tracing:  on (default; no setting in {tracing['path']})")
+                lines.append(f"    tracing:  not set in {tracing['path']} (falls back to ARIZE_TRACE_ENABLED, else on)")
+            elif tracing["state"] == "env_only":
+                lines.append("    tracing:  set by ARIZE_TRACE_ENABLED in the harness's own config")
             else:
                 lines.append(f"    tracing:  unreadable, treated as off ({tracing['path']})")
         if item.get("missing_command"):

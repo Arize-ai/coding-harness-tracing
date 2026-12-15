@@ -35,17 +35,22 @@ class _Env:
     def trace_enabled(self, harness: str) -> bool:
         """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off.
 
-        With no file, writes the env-derived value to it so the file is the source from then on.
+        Claude Code and Codex use only the env var, which their own configs set. With no file and no
+        env var, writes ``true`` to the file so it is the source from then on.
         """
+        raw = os.environ.get("ARIZE_TRACE_ENABLED")
+        if harness in ENV_ONLY_TRACE_HARNESSES:
+            return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
         value, state = trace_setting(harness)
         if state == "file":
             return bool(value)
         if state == "unreadable":
             return False
-        enabled = os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
+        if raw is not None:
+            return raw.lower() == "true"
         if not trace_settings_path(harness).exists():
-            seed_trace_setting(harness, enabled)
-        return enabled
+            seed_trace_setting(harness, True)
+        return True
 
     @property
     def project_name(self) -> str:
@@ -267,6 +272,10 @@ class _Env:
 
 
 env = _Env()
+
+
+# Their installers write ARIZE_TRACE_ENABLED into the harness's own config, which stays the toggle.
+ENV_ONLY_TRACE_HARNESSES = frozenset({"claude-code", "codex"})
 
 
 def trace_settings_path(harness: str) -> Path:
