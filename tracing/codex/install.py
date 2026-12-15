@@ -197,7 +197,8 @@ def _write_env_file(user_id: str = "") -> None:
         info(f"would write {trace_settings_path(HARNESS_NAME)}")
         return
     values = {"ARIZE_USER_ID": user_id} if user_id else {}
-    update_harness_env(HARNESS_NAME, values=values, defaults={"ARIZE_TRACE_ENABLED": "true"})
+    remove = () if user_id else ("ARIZE_USER_ID",)
+    update_harness_env(HARNESS_NAME, values=values, defaults={"ARIZE_TRACE_ENABLED": "true"}, remove=remove)
 
 
 def _is_our_env_file(path: Path) -> bool:

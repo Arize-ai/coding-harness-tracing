@@ -1292,6 +1292,11 @@ class TestWriteEnvFile:
         codex_install._write_env_file(user_id="alice")
         assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true", "ARIZE_USER_ID": "alice"}
 
+    def test_without_user_id_drops_old_one(self):
+        codex_install._write_env_file(user_id="alice")
+        codex_install._write_env_file()
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true"}
+
     def test_dry_run(self, monkeypatch):
         monkeypatch.setenv("ARIZE_DRY_RUN", "true")
         codex_install._write_env_file()

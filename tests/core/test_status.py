@@ -536,14 +536,23 @@ class TestTracingToggle:
         assert (tracing["enabled"], tracing["source"]) == (False, "env")
         assert "tracing:  off (env: ARIZE_TRACE_ENABLED)" in text
 
-    def test_claude_code_reports_migrated_setting(self, status_paths, settings_dir):
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_legacy_setting_is_reported_without_moving_it(self, status_paths, settings_dir, harness):
         import core.setup.status as status_mod
         from core import common
 
-        _write_config(status_paths, {"harnesses": {"claude-code": {"target": "phoenix", "endpoint": "http://x"}}})
-        common._claude_settings_file().write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        _write_config(status_paths, {"harnesses": {harness: {"target": "phoenix", "endpoint": "http://x"}}})
+        if harness == "claude-code":
+            legacy = common._claude_settings_file()
+            legacy.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        else:
+            legacy = common._codex_env_file()
+            legacy.write_text("export ARIZE_TRACE_ENABLED=false\n")
+        before = legacy.read_text()
         text = status_mod._format_human(status_mod.collect_status())
-        assert f"tracing:  off (file: {settings_dir / 'claude-code.json'})" in text
+        assert f"tracing:  off (file: {legacy})" in text
+        assert legacy.read_text() == before
+        assert not settings_dir.exists()
 
     @pytest.mark.parametrize("raw, word", [("true", "on"), ("false", "off")])
     def test_file_value_reported(self, settings_dir, raw, word):

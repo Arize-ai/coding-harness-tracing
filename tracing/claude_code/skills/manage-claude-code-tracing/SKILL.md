@@ -89,18 +89,17 @@ Then proceed to [Configure Settings](#configure-settings). If the user is on an 
 Configuration has two parts:
 
 1. **Backend config** (`~/.arize/harness/config.json`) -- backend credentials and per-harness settings, read by `send_span()`. This skill creates it.
-2. **Env vars** (`~/.arize/harness/settings/claude-code.json` globally, or `.claude/settings.local.json` per project) -- tracing toggle and user-level env vars. The global file wins over the project file for keys it sets.
+2. **Env vars** (`~/.arize/harness/settings/claude-code.json`) -- tracing toggle and user-level env vars. Its values override Arize env vars set anywhere else, including `.claude/settings.json` files.
 
 ### Ask the user for:
 
-1. **Scope**: Global (`~/.arize/harness/settings/claude-code.json`) or project-local (`.claude/settings.local.json`)
-2. **Backend choice**: Phoenix or Arize AX
-3. **Credentials** (only if no existing config):
+1. **Backend choice**: Phoenix or Arize AX
+2. **Credentials** (only if no existing config):
    - Phoenix: endpoint URL (default: `http://localhost:6006`), optional API key
    - Arize AX: API key and Space ID
-4. **OTLP Endpoint** (Arize AX only, optional): For hosted Arize instances using a custom endpoint. Defaults to `otlp.arize.com:443`.
-5. **Project name** (optional): defaults to `"claude-code"`, stored under `harnesses.claude-code.project_name`
-6. **User ID** (optional): Set `ARIZE_USER_ID` to identify spans by user (useful for teams)
+3. **OTLP Endpoint** (Arize AX only, optional): For hosted Arize instances using a custom endpoint. Defaults to `otlp.arize.com:443`.
+4. **Project name** (optional): defaults to `"claude-code"`, stored under `harnesses.claude-code.project_name`
+5. **User ID** (optional): Set `ARIZE_USER_ID` to identify spans by user (useful for teams)
 
 ### Write the backend config
 
@@ -141,11 +140,7 @@ If the user has a custom OTLP endpoint, set it in `harnesses.claude-code.endpoin
 
 ### Write the Claude settings
 
-**Determine the config file:**
-- Global: `~/.arize/harness/settings/claude-code.json`
-- Project-local: `.claude/settings.local.json` (create directory if needed: `mkdir -p .claude`)
-
-Read the file (or create `{}` if it doesn't exist), then merge env vars into the `"env"` object.
+Write env vars to `~/.arize/harness/settings/claude-code.json`. Read the file (or create `{}` if it doesn't exist), then merge env vars into the `"env"` object.
 
 ```json
 {
@@ -159,14 +154,6 @@ If a custom project name was provided, set it in `harnesses.claude-code.project_
 
 If a user ID was provided, also set `"ARIZE_USER_ID": "<id>"`. This adds a `user.id` attribute to all traced spans.
 
-**Example workflow:**
-```bash
-# For project-local
-mkdir -p .claude
-echo '{}' > .claude/settings.local.json
-# Then use an editor to add env vars
-```
-
 ### Validate
 
 1. **Config exists**: Run `cat ~/.arize/harness/config.json` to verify the config file exists and has correct backend credentials.
@@ -176,17 +163,12 @@ echo '{}' > .claude/settings.local.json
 
 Tell the user:
 - Backend config saved to `~/.arize/harness/config.json`
-- Claude settings saved to the chosen file:
-  - Global: `~/.arize/harness/settings/claude-code.json`
-  - Project-local: `.claude/settings.local.json`
-- Restart the Claude Code session for tracing to take effect
+- Env vars saved to `~/.arize/harness/settings/claude-code.json`; changes apply from the next hook call
 - Spans are sent directly to the backend from hooks — no background process needed
 - After restarting, traces will appear in their Phoenix UI or Arize AX dashboard under the project name
 - Mention `ARIZE_DRY_RUN=true` to test without sending data
 - Mention `ARIZE_VERBOSE=true` for debug output
 - Errors are always written to `~/.arize/harness/logs/claude-code.log`; set `ARIZE_VERBOSE` to `"true"` under `env` in `~/.arize/harness/settings/claude-code.json` to also capture routine hook activity (session_start, span emits, state transitions)
-
-**Note**: Project-local settings override global settings for the same variables.
 
 ## Agent SDK Setup
 

@@ -345,14 +345,24 @@ Precedence, highest first:
 2. The `ARIZE_TRACE_ENABLED` environment variable
 3. On
 
-If the file exists but can't be read or parsed, tracing is off for that harness.
+If the file exists but can't be read or parsed, or an `env` value isn't a string, tracing is off for that harness.
 
-For Claude Code and Codex, the `env` block holds every Arize env var for their hooks, not just the toggle. Earlier releases kept these in `~/.claude/settings.json` (`env`) and `~/.codex/arize-env.sh`. Setup, or the first hook run after an upgrade, moves the Arize keys into `claude-code.json` and `codex.json` and removes them from the old files. Re-running setup or MDM sync keeps an existing `ARIZE_TRACE_ENABLED` value.
+**Claude Code and Codex.** The `env` block holds every Arize env var for their hooks, not just the toggle, and overrides the shell environment. For Claude Code it also overrides Arize env vars in any `.claude/settings*.json`, so set them in `claude-code.json`.
+
+Earlier releases kept these values in `~/.claude/settings.json` (`env`) and `~/.codex/arize-env.sh`. They move to `claude-code.json` and `codex.json` like this:
+
+- Setup, or the first hook run after an upgrade, copies the Arize keys into the new file.
+- A hook run then removes `arize-env.sh`, keeping any lines it didn't move. Setup removes the copied keys from `settings.json`, since Claude Code may be writing that file during a session. The leftovers have no effect.
+- If the copy fails, nothing is removed and the old file is still read.
+- `arize-harness status` reads the old file until the new one exists, and never moves anything.
+
+Re-running setup or MDM sync keeps an existing `ARIZE_TRACE_ENABLED` value. It refuses to overwrite a settings file it can't read. For Codex, it sets `ARIZE_USER_ID` to the configured user ID, or removes it when none is set.
 
 `arize-harness status` shows each harness's value and where it came from:
 
 ```text
 tracing:  off (file: ~/.arize/harness/settings/codex.json)
+tracing:  off (file: ~/.codex/arize-env.sh)
 tracing:  on (env: ARIZE_TRACE_ENABLED)
 tracing:  on (default)
 tracing:  unreadable, treated as off (~/.arize/harness/settings/gemini.json)

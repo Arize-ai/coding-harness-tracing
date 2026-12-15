@@ -266,7 +266,7 @@ def collect_status() -> dict:
             "registration_path": path,
             "missing_command": missing,
             "unparsable_file": unparsable,
-            "tracing": resolve_trace(name),
+            "tracing": resolve_trace(name, migrate=False),
         }
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
