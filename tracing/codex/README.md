@@ -84,7 +84,7 @@ install.bat uninstall codex
 | Arize AX endpoint | `otlp.arize.com:443` |
 | Hook config file | `~/.codex/config.toml` |
 | Hook events handled | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop` (via real Codex hooks); `agent-turn-complete` (via `notify`) for token usage |
-| Env override file | `~/.codex/arize-env.sh` |
+| Env override file | `~/.arize/harness/settings/codex.json` (`env` block) |
 | State directory | `~/.arize/harness/state/codex/` (state files + tool span JSONLs) |
 | Log file | `~/.arize/harness/logs/codex.log` |
 
@@ -111,12 +111,12 @@ Then check:
 - Per-thread state files in `~/.arize/harness/state/codex/` show recent activity.
 - Spans appear in your configured project in Arize AX or Phoenix.
 
-Errors are always logged. For routine hook activity, add `export ARIZE_VERBOSE=true` to `~/.codex/arize-env.sh` (or your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
+Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
 
 ## Troubleshooting
 
 **Hooks not firing.** Run `codex` → `/hooks` and confirm the `arize-harness hook codex` entries are listed and trusted. If they aren't listed at all, re-run the installer.
 
-**No spans appear.** Re-source your shell profile (or open a new terminal) so `~/.codex/arize-env.sh` is loaded. Check `~/.arize/harness/logs/codex.log` for backend/auth errors. Confirm the hooks are trusted via `/hooks`.
+**No spans appear.** Check `arize-harness status` for the tracing line. Check `~/.arize/harness/logs/codex.log` for backend/auth errors. Confirm the hooks are trusted via `/hooks`.
 
-**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `ARIZE_TRACE_ENABLED=false` in `~/.codex/arize-env.sh` and restart Codex. Full uninstall: `./install.sh uninstall codex`.
+**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`; it applies from the next event. Full uninstall: `./install.sh uninstall codex`.

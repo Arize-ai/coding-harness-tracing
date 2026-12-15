@@ -523,40 +523,39 @@ class TestTracingToggle:
         status = status_mod.collect_status()
         return status["harnesses"][0]["tracing"], status_mod._format_human(status)
 
-    def test_missing_file_reports_env_fallback(self, settings_dir):
+    def test_missing_file_reports_default(self, settings_dir, monkeypatch):
+        monkeypatch.delenv("ARIZE_TRACE_ENABLED", raising=False)
         tracing, text = self._report()
-        assert tracing == {
-            "state": "missing",
-            "enabled": None,
-            "path": str(settings_dir / "cursor.json"),
-            "fallback": True,
-        }
-        assert "(falls back to ARIZE_TRACE_ENABLED, else on)" in text
+        assert tracing == {"enabled": True, "source": "default", "path": str(settings_dir / "cursor.json")}
+        assert "tracing:  on (default)" in text
         assert not settings_dir.exists()
 
-    def test_claude_code_reports_its_own_config(self, status_paths, settings_dir):
+    def test_missing_file_reports_env(self, settings_dir, monkeypatch):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        tracing, text = self._report()
+        assert (tracing["enabled"], tracing["source"]) == (False, "env")
+        assert "tracing:  off (env: ARIZE_TRACE_ENABLED)" in text
+
+    def test_claude_code_reports_migrated_setting(self, status_paths, settings_dir):
         import core.setup.status as status_mod
         from core import common
 
         _write_config(status_paths, {"harnesses": {"claude-code": {"target": "phoenix", "endpoint": "http://x"}}})
-        path = common._claude_settings_file()
-        status = status_mod.collect_status()
-        assert status["harnesses"][0]["tracing"]["fallback"] is False
-        assert f"tracing:  not set in {path} (default on)" in status_mod._format_human(status)
-        path.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
-        assert f"tracing:  off ({path})" in status_mod._format_human(status_mod.collect_status())
+        common._claude_settings_file().write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        text = status_mod._format_human(status_mod.collect_status())
+        assert f"tracing:  off (file: {settings_dir / 'claude-code.json'})" in text
 
-    @pytest.mark.parametrize("value, word", [(True, "on"), (False, "off")])
-    def test_file_value_reported(self, settings_dir, value, word):
+    @pytest.mark.parametrize("raw, word", [("true", "on"), ("false", "off")])
+    def test_file_value_reported(self, settings_dir, raw, word):
         settings_dir.mkdir()
-        (settings_dir / "cursor.json").write_text(json.dumps({"trace_enabled": value}))
+        (settings_dir / "cursor.json").write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": raw}}))
         tracing, text = self._report()
-        assert (tracing["state"], tracing["enabled"]) == ("file", value)
-        assert f"tracing:  {word} ({settings_dir / 'cursor.json'})" in text
+        assert (tracing["source"], tracing["enabled"]) == ("file", raw == "true")
+        assert f"tracing:  {word} (file: {settings_dir / 'cursor.json'})" in text
 
-    def test_unreadable_file_is_not_guessed(self, settings_dir):
+    def test_unreadable_file_is_off(self, settings_dir):
         settings_dir.mkdir()
         (settings_dir / "cursor.json").write_text("{broken")
         tracing, text = self._report()
-        assert (tracing["state"], tracing["enabled"]) == ("unreadable", None)
+        assert (tracing["source"], tracing["enabled"]) == ("unreadable", False)
         assert "tracing:  unreadable, treated as off" in text

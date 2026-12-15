@@ -10,7 +10,15 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from core.common import StateManager, env, generate_trace_id, get_timestamp_ms, log, redirect_stderr_to_log_file
+from core.common import (
+    StateManager,
+    apply_harness_env,
+    env,
+    generate_trace_id,
+    get_timestamp_ms,
+    log,
+    redirect_stderr_to_log_file,
+)
 from core.constants import HARNESSES, STATE_BASE_DIR
 
 # --- Module-level constants derived from HARNESSES ---
@@ -18,6 +26,9 @@ _HARNESS = HARNESSES["claude-code"]
 SERVICE_NAME = _HARNESS["service_name"]  # "claude-code"
 SCOPE_NAME = _HARNESS["scope_name"]  # "arize-claude-plugin"
 STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]  # ~/.arize/harness/state/claude-code
+
+# Arize env vars live in settings/claude-code.json, not Claude Code's settings.json.
+apply_harness_env(SERVICE_NAME)
 
 # Route hook stderr to a per-harness log file unless the user already set one.
 os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))

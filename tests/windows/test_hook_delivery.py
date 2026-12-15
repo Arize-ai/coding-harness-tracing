@@ -134,7 +134,7 @@ class TestClaudeHookDelivery(unittest.TestCase):
         settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         settings_env = settings.get("env", {})
         self.assertIsInstance(settings_env, dict)
-        self.assertEqual(settings_env.get("ARIZE_TRACE_ENABLED"), "true")
+        self.assertNotIn("ARIZE_TRACE_ENABLED", settings_env)
 
         session_id = f"windows-test-{uuid.uuid4().hex}"
         hook_env = {

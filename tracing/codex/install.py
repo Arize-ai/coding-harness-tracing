@@ -2,7 +2,7 @@
 """Codex harness install / uninstall module.
 
 Self-contained module that handles:
-- Writing ~/.codex/arize-env.sh (env file)
+- Writing ~/.arize/harness/settings/codex.json (env vars for the notify hook)
 - Updating ~/.codex/config.toml (notify runs ``arize-harness hook codex notify``)
 - Managing the shared config.json harness entry
 - Copying skills
@@ -16,7 +16,8 @@ import re
 import sys
 from pathlib import Path
 
-from core.config import get_value, write_text_if_changed
+from core.common import remove_harness_env, trace_settings_path, update_harness_env
+from core.config import get_value
 from core.setup import (
     CONFIG_FILE,
     NotRegistered,
@@ -190,22 +191,13 @@ def _codex_toml_remove(path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _write_env_file(path: Path, user_id: str = "") -> None:
-    """Write the codex env file with ARIZE env exports."""
+def _write_env_file(user_id: str = "") -> None:
+    """Write settings/codex.json, migrating arize-env.sh; keeps an existing toggle."""
     if dry_run():
-        info(f"would write env file {path}")
+        info(f"would write {trace_settings_path(HARNESS_NAME)}")
         return
-
-    lines = ["export ARIZE_TRACE_ENABLED=true"]
-    if user_id:
-        lines.append(f"export ARIZE_USER_ID={user_id}")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_if_changed(path, "\n".join(lines) + "\n")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    values = {"ARIZE_USER_ID": user_id} if user_id else {}
+    update_harness_env(HARNESS_NAME, values=values, defaults={"ARIZE_TRACE_ENABLED": "true"})
 
 
 def _is_our_env_file(path: Path) -> bool:
@@ -232,7 +224,6 @@ def install(with_skills: bool = False) -> None:
     backend = preflight_backend_replacement(HARNESS_NAME)
     codex_home = get_codex_home()
     codex_config_file = codex_home / "config.toml"
-    codex_env_file = codex_home / "arize-env.sh"
     load_setup_config(str(CONFIG_FILE))
     _toml_load_strict(codex_config_file)
 
@@ -257,12 +248,12 @@ def install(with_skills: bool = False) -> None:
     else:
         info("Using existing logging settings from config.json")
 
-    # 3. Codex config dir + env file.
+    # 3. Codex config dir + env vars.
     if not dry_run():
         codex_home.mkdir(parents=True, exist_ok=True)
     else:
         info(f"would create {codex_home}")
-    _write_env_file(codex_env_file, user_id=user_id)
+    _write_env_file(user_id=user_id)
 
     # 4. Write the notify-only TOML layout.
     registered = _codex_toml_apply(codex_config_file, hook_argv(HARNESS_NAME, "notify"))
@@ -298,7 +289,11 @@ def uninstall() -> None:
     _codex_toml_remove(codex_config_file)
     info(f"Reverted TOML config: {codex_config_file}")
 
-    # 3. Remove env file if ours.
+    # 3. Remove our env vars, and arize-env.sh from older installs if ours.
+    if dry_run():
+        info(f"would remove {trace_settings_path(HARNESS_NAME)}")
+    else:
+        remove_harness_env(HARNESS_NAME)
     if codex_env_file.is_file():
         if _is_our_env_file(codex_env_file):
             if dry_run():

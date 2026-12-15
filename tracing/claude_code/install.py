@@ -6,6 +6,7 @@ import json
 import sys
 from typing import Optional
 
+from core.common import remove_harness_env, trace_settings_path, update_harness_env
 from core.config import write_text_if_changed
 from core.setup import (
     configure_harness_backend,
@@ -58,6 +59,7 @@ def install(with_skills: bool = False) -> None:
         info("Using existing logging settings from config.json")
 
     install_claude_plugin()
+    _write_harness_env()
     _register_claude_hooks()
     if with_skills:
         install_skills(HARNESS_NAME)
@@ -67,9 +69,21 @@ def install(with_skills: bool = False) -> None:
 def uninstall() -> None:
     """Remove Claude Code tracing hooks, harness entry, plugin folder and skills."""
     _unregister_claude_hooks()
+    if dry_run():
+        info(f"would remove {trace_settings_path(HARNESS_NAME)}")
+    else:
+        remove_harness_env(HARNESS_NAME)
     remove_harness_entry(HARNESS_NAME)
     remove_harness_files(HARNESS_NAME)
     info("Claude Code tracing uninstalled")
+
+
+def _write_harness_env() -> None:
+    """Move legacy env vars into settings/claude-code.json; keep an existing toggle."""
+    if dry_run():
+        info(f"would write {trace_settings_path(HARNESS_NAME)}")
+        return
+    update_harness_env(HARNESS_NAME, defaults={"ARIZE_TRACE_ENABLED": "true"})
 
 
 def _load_settings(*, strict: bool = False) -> dict:
@@ -125,14 +139,6 @@ def _register_claude_hooks() -> None:
     plugins[:] = [p for p in plugins if not _is_our_plugin(p, {str(harness_dir("claude-code"))})]
     if not any(_is_our_plugin(p, {plugin_dir}) for p in plugins):
         plugins.append({"type": "local", "path": plugin_dir})
-
-    # Set env vars (only if absent). We deliberately do NOT bake
-    # ARIZE_PROJECT_NAME here: the project name lives in config.json
-    # (harnesses.claude-code.project_name) so edits there take effect, and a
-    # baked env var would otherwise shadow config and leak into the Phoenix
-    # backend (which honors PHOENIX_PROJECT instead) — see issue #74.
-    env_block = settings.setdefault("env", {})
-    env_block.setdefault("ARIZE_TRACE_ENABLED", "true")
 
     # Clear our old entries from events we no longer register.
     hooks = settings.setdefault("hooks", {})
@@ -194,7 +200,7 @@ def _unregister_claude_hooks() -> None:
         if not hooks:
             del settings["hooks"]
 
-    # Remove our env keys so stale values don't linger post-uninstall.
+    # Remove env keys older installs wrote here.
     if "env" in settings and isinstance(settings["env"], dict):
         env_block = settings["env"]
         for key in ARIZE_ENV_KEYS:

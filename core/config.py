@@ -18,6 +18,7 @@ CLI usage:
 import json
 import os
 import sys
+from typing import Literal
 
 from core.constants import CONFIG_FILE, CONFIG_FILE_YAML, SYSTEM_CONFIG_FILE
 
@@ -71,6 +72,36 @@ def load_effective_config():
     if path == str(SYSTEM_CONFIG_FILE) and not os.path.isfile(path):
         raise ValueError(f"System config is not a readable file: {path}")
     return load_config(path) if path else {}
+
+
+# Read outcomes shared by read_json_file() and json_field().
+ReadState = Literal["ok", "missing", "unreadable"]
+READ_OK: ReadState = "ok"
+READ_MISSING: ReadState = "missing"
+READ_UNREADABLE: ReadState = "unreadable"
+
+
+def read_json_file(path):
+    """Return (data, state): (None, "missing") with no file, (None, "unreadable") on a read or parse error."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), READ_OK
+    except FileNotFoundError:
+        return None, READ_MISSING
+    except (OSError, ValueError):
+        return None, READ_UNREADABLE
+
+
+def json_field(data, *keys):
+    """Walk nested objects by *keys*: (value, "ok"), (None, "missing") for an absent key,
+    or (None, "unreadable") when a level along the way is not an object."""
+    for key in keys:
+        if not isinstance(data, dict):
+            return None, READ_UNREADABLE
+        if key not in data:
+            return None, READ_MISSING
+        data = data[key]
+    return data, READ_OK
 
 
 def get_value(config, dotted_key):

@@ -17,9 +17,12 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, Optional, TextIO
+from typing import IO, TYPE_CHECKING, Literal, Optional, TextIO, TypedDict
 
 from core.otlp_proto import otlp_json_to_protobuf
+
+if TYPE_CHECKING:
+    from core.config import ReadState
 
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
@@ -33,24 +36,8 @@ class _Env:
     """
 
     def trace_enabled(self, harness: str) -> bool:
-        """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off.
-
-        Claude Code and Codex read ARIZE_TRACE_ENABLED from their own config file instead, with no env
-        fallback. With no file and no env var, writes ``true`` to settings/<harness>.json.
-        """
-        value, state = trace_setting(harness)
-        if state == "file":
-            return bool(value)
-        if state == "unreadable":
-            return False
-        if harness in OWN_CONFIG_TRACE_HARNESSES:
-            return True
-        raw = os.environ.get("ARIZE_TRACE_ENABLED")
-        if raw is not None:
-            return raw.lower() == "true"
-        if not trace_settings_path(harness).exists():
-            seed_trace_setting(harness, True)
-        return True
+        """See resolve_trace()."""
+        return resolve_trace(harness)["enabled"]
 
     @property
     def project_name(self) -> str:
@@ -274,8 +261,10 @@ class _Env:
 env = _Env()
 
 
-# Their installers write ARIZE_TRACE_ENABLED into the harness's own config, which stays the toggle.
-OWN_CONFIG_TRACE_HARNESSES = frozenset({"claude-code", "codex"})
+class TraceSetting(TypedDict):
+    enabled: bool
+    source: Literal["file", "env", "default", "unreadable"]
+    path: str
 
 
 def _claude_settings_file() -> Path:
@@ -291,87 +280,101 @@ def _codex_env_file() -> Path:
 
 
 def trace_settings_path(harness: str) -> Path:
-    """settings/<harness>.json, or the harness's own config for Claude Code and Codex."""
-    if harness == "claude-code":
-        return _claude_settings_file()
-    if harness == "codex":
-        return _codex_env_file()
+    """settings/<harness>.json."""
     from core import constants
 
     return constants.SETTINGS_DIR / f"{harness}.json"
 
 
-def _own_config_toggle(harness: str, text: str) -> tuple[Optional[bool], str]:
-    """ARIZE_TRACE_ENABLED from ~/.claude/settings.json ``env`` or the last assignment in arize-env.sh."""
-    raw: object = None
-    if harness == "claude-code":
-        data = json.loads(text)
-        if not isinstance(data, dict):
-            return None, "unreadable"
-        block = data.get("env")
-        if block is None:
-            return None, "missing"
-        if not isinstance(block, dict):
-            return None, "unreadable"
-        raw = block.get("ARIZE_TRACE_ENABLED")
-    else:
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[len("export ") :]
-            key, sep, value = line.partition("=")
-            if sep and key.strip() == "ARIZE_TRACE_ENABLED":
-                raw = value.strip().strip("\"'")
-    if raw is None:
-        return None, "missing"
-    if not isinstance(raw, str):
-        return None, "unreadable"
-    return raw.lower() == "true", "file"
+def harness_env(harness: str) -> "tuple[Optional[dict], ReadState]":
+    """The ``env`` block of settings/<harness>.json, after migrating any legacy env vars.
 
-
-def trace_setting(harness: str) -> tuple[Optional[bool], str]:
-    """Read the toggle from the file trace_settings_path() names.
-
-    Returns (value, state): (None, "missing") with no file or key, (None, "unreadable")
-    when the file or value is unusable, else (value, "file").
+    Returns (block, state); a block that isn't an object of strings is unreadable.
     """
-    try:
-        path = trace_settings_path(harness)
-    except (OSError, ValueError, RuntimeError):
-        return None, "unreadable"
-    if harness in OWN_CONFIG_TRACE_HARNESSES:
-        try:
-            return _own_config_toggle(harness, path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None, "missing"
-        except (OSError, ValueError):
-            return None, "unreadable"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None, "missing"
-    except (OSError, ValueError):
-        return None, "unreadable"
-    if not isinstance(data, dict):
-        return None, "unreadable"
-    if "trace_enabled" not in data:
-        return None, "missing"
-    value = data["trace_enabled"]
-    if not isinstance(value, bool):
-        return None, "unreadable"
-    return value, "file"
+    from core.config import READ_OK, READ_UNREADABLE, json_field, read_json_file
+
+    migrate_legacy_env(harness)
+    data, state = read_json_file(trace_settings_path(harness))
+    if state == READ_OK:
+        data, state = json_field(data, "env")
+    if state != READ_OK:
+        return None, state
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        return None, READ_UNREADABLE
+    return data, READ_OK
 
 
-def seed_trace_setting(harness: str, enabled: bool) -> bool:
-    """Create settings/<harness>.json with ``trace_enabled``; never replaces an existing file.
+def apply_harness_env(harness: str) -> None:
+    """Copy the ``env`` block of settings/<harness>.json into os.environ, overriding it."""
+    block, _ = harness_env(harness)
+    if block:
+        os.environ.update(block)
 
-    Returns True if this call created it. Errors are swallowed so a hook never fails over it.
+
+def resolve_trace(harness: str) -> TraceSetting:
+    """settings/<harness>.json ``env.ARIZE_TRACE_ENABLED`` > ARIZE_TRACE_ENABLED env var > on.
+
+    A settings file that exists but can't be read is off.
     """
+    path = str(trace_settings_path(harness))
+    block, state = harness_env(harness)
+    if block is not None and "ARIZE_TRACE_ENABLED" in block:
+        return TraceSetting(enabled=block["ARIZE_TRACE_ENABLED"].lower() == "true", source="file", path=path)
+    if state == "unreadable":
+        return TraceSetting(enabled=False, source="unreadable", path=path)
+    raw = os.environ.get("ARIZE_TRACE_ENABLED")
+    if raw is not None:
+        return TraceSetting(enabled=raw.lower() == "true", source="env", path=path)
+    return TraceSetting(enabled=True, source="default", path=path)
+
+
+def update_harness_env(harness: str, values: Optional[dict] = None, defaults: Optional[dict] = None) -> Path:
+    """Write settings/<harness>.json: set *values*, add *defaults* only for missing keys.
+
+    Raises ValueError when the existing file can't be read, so a user's setting is never clobbered.
+    """
+    from core.config import READ_MISSING, READ_OK, read_json_file, write_text_if_changed
+
+    migrate_legacy_env(harness)
     path = trace_settings_path(harness)
+    data, state = read_json_file(path)
+    if state == READ_MISSING:
+        data = {}
+    elif state != READ_OK or not isinstance(data, dict) or not isinstance(data.get("env", {}), dict):
+        raise ValueError(f"Cannot read {path}")
+    block = data.setdefault("env", {})
+    block.update(values or {})
+    for key, value in (defaults or {}).items():
+        block.setdefault(key, value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_if_changed(path, json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _owner_only(path)
+    return path
+
+
+def _owner_only(path: Path) -> None:
+    # The env block can hold API keys.
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def remove_harness_env(harness: str) -> None:
+    """Delete settings/<harness>.json if present."""
+    try:
+        trace_settings_path(harness).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _create_once(path: Path, text: str) -> bool:
+    """Create *path* with *text*, atomically; never replaces an existing file."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"trace_enabled": enabled}) + "\n", encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
+        _owner_only(tmp)
         # link() fails if the file appeared meanwhile, and readers never see a partial file.
         os.link(tmp, path)
         return True
@@ -382,6 +385,83 @@ def seed_trace_setting(harness: str, enabled: bool) -> bool:
             tmp.unlink()
         except OSError:
             pass
+
+
+def _parse_env_lines(text: str) -> dict:
+    """``KEY=VALUE`` / ``export KEY=VALUE`` lines, as arize-env.sh was always read (no shell expansion)."""
+    found = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        key, sep, value = line.partition("=")
+        if sep and key.strip():
+            found[key.strip()] = value.strip().strip("\"'")
+    return found
+
+
+def _legacy_claude_env() -> tuple[dict, dict]:
+    """Arize keys in the ``env`` block of ~/.claude/settings.json, and the parsed file."""
+    from core.config import read_json_file
+    from tracing.claude_code.constants import ARIZE_ENV_KEYS
+
+    data, _ = read_json_file(_claude_settings_file())
+    block = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return {}, {}
+    moved = {k: v for k, v in block.items() if (k in ARIZE_ENV_KEYS or k.startswith("ARIZE_")) and isinstance(v, str)}
+    return moved, data
+
+
+def _drop_legacy_claude_env(data: dict, moved: dict) -> None:
+    from core.config import write_text_if_changed
+
+    block = data["env"]
+    for key in moved:
+        block.pop(key, None)
+    if not block:
+        del data["env"]
+    write_text_if_changed(_claude_settings_file(), json.dumps(data, indent=2) + "\n")
+
+
+def _drop_legacy_codex_env(path: Path, text: str) -> None:
+    rest = [
+        ln for ln in text.splitlines() if ln.strip() and not _parse_env_lines(ln) and not ln.strip().startswith("#")
+    ]
+    if rest:
+        path.write_text("\n".join(rest) + "\n", encoding="utf-8")
+    else:
+        path.unlink()
+
+
+def migrate_legacy_env(harness: str) -> bool:
+    """Move Claude Code's or Codex's old Arize env vars into a new settings/<harness>.json.
+
+    No-op when that file exists or there's nothing to move. Returns whether it migrated; never raises.
+    """
+    if harness not in ("claude-code", "codex"):
+        return False
+    path = trace_settings_path(harness)
+    try:
+        if path.exists():
+            return False
+        if harness == "claude-code":
+            moved, data = _legacy_claude_env()
+        else:
+            legacy = _codex_env_file()
+            text = legacy.read_text(encoding="utf-8") if legacy.is_file() else ""
+            moved = _parse_env_lines(text)
+        if not moved or not _create_once(path, json.dumps({"env": moved}, indent=2) + "\n"):
+            return False
+        if harness == "claude-code":
+            _drop_legacy_claude_env(data, moved)
+        else:
+            _drop_legacy_codex_env(legacy, text)
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def redact_content(allowed: bool, content: str) -> str:

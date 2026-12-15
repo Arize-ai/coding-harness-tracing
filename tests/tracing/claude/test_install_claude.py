@@ -131,11 +131,23 @@ class TestFreshInstall:
         hooks = settings.get("hooks", {})
         assert len(hooks) == 16
 
-        env = settings.get("env", {})
-        assert env.get("ARIZE_TRACE_ENABLED") == "true"
-        # project_name lives in config.json only; baking ARIZE_PROJECT_NAME here
-        # used to shadow config.json edits and leak into the Phoenix backend (#74).
-        assert "ARIZE_PROJECT_NAME" not in env
+        # Arize env vars live in settings/claude-code.json, not Claude's settings.json.
+        assert "env" not in settings
+        from core.common import trace_settings_path
+
+        harness_env = json.loads(trace_settings_path("claude-code").read_text())["env"]
+        assert harness_env == {"ARIZE_TRACE_ENABLED": "true"}
+
+    def test_reinstall_keeps_trace_disabled(self, fake_home, monkeypatch):
+        import tracing.claude_code.install as claude_install
+        from core.common import trace_settings_path
+
+        _mock_prompts(monkeypatch)
+        claude_install.install(with_skills=False)
+        path = trace_settings_path("claude-code")
+        path.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        claude_install.install(with_skills=False)
+        assert json.loads(path.read_text()) == {"env": {"ARIZE_TRACE_ENABLED": "false"}}
 
     def test_install_fresh_writes_flat_harness_entry(self, fake_home, monkeypatch):
         """Fresh install writes all backend fields directly under harnesses.claude-code."""
@@ -482,8 +494,9 @@ class TestUninstall:
         # Inject extra Arize env keys + a non-Arize key that must be preserved.
         settings_file = fake_home / ".claude" / "settings.json"
         settings = json.loads(settings_file.read_text())
-        settings["env"].update(
+        settings.setdefault("env", {}).update(
             {
+                "ARIZE_TRACE_ENABLED": "true",
                 "ARIZE_USER_ID": "user-42",
                 "ARIZE_API_KEY": "ak-secret",
                 "ARIZE_SPACE_ID": "sp-abc",
@@ -511,6 +524,10 @@ class TestUninstall:
 
         # Non-Arize env survives
         assert env.get("UNRELATED_VAR") == "keep-me"
+
+        from core.common import trace_settings_path
+
+        assert not trace_settings_path("claude-code").exists()
 
     def test_uninstall_drops_env_block_when_emptied(self, fake_home, monkeypatch):
         """If removing Arize keys leaves env empty, the env block is dropped."""

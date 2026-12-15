@@ -89,11 +89,11 @@ Then proceed to [Configure Settings](#configure-settings). If the user is on an 
 Configuration has two parts:
 
 1. **Backend config** (`~/.arize/harness/config.json`) -- backend credentials and per-harness settings, read by `send_span()`. This skill creates it.
-2. **Claude settings** (`~/.claude/settings.json` or `.claude/settings.local.json`) -- tracing feature flags and user-level env vars
+2. **Env vars** (`~/.arize/harness/settings/claude-code.json` globally, or `.claude/settings.local.json` per project) -- tracing toggle and user-level env vars. The global file wins over the project file for keys it sets.
 
 ### Ask the user for:
 
-1. **Scope**: Global (`~/.claude/settings.json`) or project-local (`.claude/settings.local.json`)
+1. **Scope**: Global (`~/.arize/harness/settings/claude-code.json`) or project-local (`.claude/settings.local.json`)
 2. **Backend choice**: Phoenix or Arize AX
 3. **Credentials** (only if no existing config):
    - Phoenix: endpoint URL (default: `http://localhost:6006`), optional API key
@@ -142,7 +142,7 @@ If the user has a custom OTLP endpoint, set it in `harnesses.claude-code.endpoin
 ### Write the Claude settings
 
 **Determine the config file:**
-- Global: `~/.claude/settings.json`
+- Global: `~/.arize/harness/settings/claude-code.json`
 - Project-local: `.claude/settings.local.json` (create directory if needed: `mkdir -p .claude`)
 
 Read the file (or create `{}` if it doesn't exist), then merge env vars into the `"env"` object.
@@ -177,14 +177,14 @@ echo '{}' > .claude/settings.local.json
 Tell the user:
 - Backend config saved to `~/.arize/harness/config.json`
 - Claude settings saved to the chosen file:
-  - Global: `~/.claude/settings.json`
+  - Global: `~/.arize/harness/settings/claude-code.json`
   - Project-local: `.claude/settings.local.json`
 - Restart the Claude Code session for tracing to take effect
 - Spans are sent directly to the backend from hooks — no background process needed
 - After restarting, traces will appear in their Phoenix UI or Arize AX dashboard under the project name
 - Mention `ARIZE_DRY_RUN=true` to test without sending data
 - Mention `ARIZE_VERBOSE=true` for debug output
-- Errors are always written to `~/.arize/harness/logs/claude-code.log`; set `ARIZE_VERBOSE` to `"true"` under `env` in `~/.claude/settings.json` to also capture routine hook activity (session_start, span emits, state transitions)
+- Errors are always written to `~/.arize/harness/logs/claude-code.log`; set `ARIZE_VERBOSE` to `"true"` under `env` in `~/.arize/harness/settings/claude-code.json` to also capture routine hook activity (session_start, span emits, state transitions)
 
 **Note**: Project-local settings override global settings for the same variables.
 

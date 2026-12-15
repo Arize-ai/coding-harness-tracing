@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.common import (
+    apply_harness_env,
     build_multi_span,
     build_span,
     debug_dump,
@@ -34,7 +35,7 @@ from core.common import (
 from core.common import send_span as send_span_to_backend
 from core.constants import MODEL_FAMILY_SYSTEMS
 from tracing.codex.constants import get_codex_home
-from tracing.codex.hooks.adapter import SCOPE_NAME, SERVICE_NAME, check_requirements, load_env_file
+from tracing.codex.hooks.adapter import SCOPE_NAME, SERVICE_NAME, check_requirements
 
 # Root of Codex's per-session rollout transcripts.
 _CODEX_SESSIONS_ROOT = Path.home() / ".codex" / "sessions"
@@ -717,7 +718,7 @@ def notify() -> None:
     expects no stdout response.
     """
     try:
-        load_env_file(get_codex_home() / "arize-env.sh")
+        apply_harness_env(SERVICE_NAME)
         if not check_requirements():
             return
         raw = sys.argv[1] if len(sys.argv) > 1 else "{}"
