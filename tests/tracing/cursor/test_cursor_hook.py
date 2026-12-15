@@ -2057,7 +2057,7 @@ class TestProjectNameInjection:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         cfg = {"harnesses": {"cursor": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sent = self._drive_and_capture(monkeypatch)
@@ -2075,7 +2075,7 @@ class TestProjectNameInjection:
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         monkeypatch.setenv("PHOENIX_PROJECT", "from-phoenix-env")
         cfg = {"harnesses": {"cursor": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sent = self._drive_and_capture(monkeypatch)

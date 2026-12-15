@@ -1,6 +1,7 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM uninstall for macOS (Iru Custom Script, runs as root).
-# Runs `arize-harness uninstall --all` as each user, then removes the credentials files and the system install.
+# Runs `arize-harness uninstall --all --scope system` as each user, which keeps their own config.json,
+# then removes the system config and the system install.
 # Exit codes: 0 done, 1 a user's uninstall or a removal failed, 2 bad environment.
 
 # ---------------------------------------------------------------------------
@@ -15,7 +16,8 @@ set -u
 
 # Set only by tests.
 SYSTEM_ROOT="${ARIZE_MDM_SYSTEM_ROOT:-}"
-CREDENTIALS_DIR="${ARIZE_MDM_CREDENTIALS_DIR:-$SYSTEM_ROOT/Library/Application Support/Arize/harness}"
+# Removed by `arize-harness uninstall --scope system`; by hand only when the system install is gone.
+SYSTEM_CONFIG="$SYSTEM_ROOT/Library/Application Support/Arize/harness/config.json"
 
 # Same paths as install.sh (scripts/smoke-mdm-macos.sh checks they match).
 # shellcheck disable=SC2034
@@ -26,6 +28,39 @@ PYTHON_DIR="$ARIZE_DIR/python"
 CACHE_DIR="$ARIZE_DIR/cache"
 BIN_DIR="$SYSTEM_ROOT/usr/local/bin"
 HARNESS_BIN="$BIN_DIR/arize-harness"
+}
+
+LAUNCH_AGENT_LABEL="com.arize.harness"
+LAUNCH_AGENT="$SYSTEM_ROOT/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+LAUNCHCTL="${ARIZE_MDM_LAUNCHCTL:-/bin/launchctl}"
+
+# List only existing GUI domains. No account home or employee mapping is needed.
+gui_sessions() {
+    local accounts name uid
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    while read -r name uid; do
+        case "$name" in _* | "") continue ;; esac
+        case "$uid" in *[!0-9]* | "") continue ;; esac
+        [ "$uid" -ge 501 ] || continue
+        "$LAUNCHCTL" print "gui/$uid" >/dev/null 2>&1 && printf '%s\n' "$uid"
+    done <<EOF_ACCOUNTS
+$accounts
+EOF_ACCOUNTS
+    return 0
+}
+
+stop_launch_agent() {
+    local sessions uid
+    rm -f "$LAUNCH_AGENT" || return 1
+    sessions="$(gui_sessions)" || return 1
+    while read -r uid; do
+        [ -n "$uid" ] || continue
+        if "$LAUNCHCTL" print "gui/$uid/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1; then
+            "$LAUNCHCTL" bootout "gui/$uid/$LAUNCH_AGENT_LABEL" || return 1
+        fi
+    done <<EOF_SESSIONS
+$sessions
+EOF_SESSIONS
 }
 
 log() { echo "arize-mdm: $*"; }
@@ -65,7 +100,7 @@ system_harness_installed() {
     [ -x "$HARNESS_BIN" ]
 }
 
-# Runs a full uninstall as each user; sets FAILED=1 if any fails.
+# Removes each user's hooks, keeping their own config.json; sets FAILED=1 if any fails.
 uninstall_users() {
     if ! system_harness_installed; then
         log "no system arize-harness at $HARNESS_BIN; skipping per-user uninstall"
@@ -75,7 +110,7 @@ uninstall_users() {
     users="$(list_users)" || fail 1 "cannot list user accounts; nothing removed"
     while IFS="$(printf '\t')" read -r name home; do
         [ -n "$name" ] || continue
-        if (cd "$home" && sudo -n -u "$name" -H "$HARNESS_BIN" uninstall --all) </dev/null; then
+        if (cd "$home" && sudo -n -u "$name" -H "$HARNESS_BIN" uninstall --all --scope system) </dev/null; then
             log "uninstalled for $name"
         else
             log "error: uninstall failed for $name" >&2
@@ -87,20 +122,19 @@ $users
 EOF_USERS
 }
 
-remove_credentials() {
-    local file
-    # .<user>.env.new is install.sh's temp file, left if it was interrupted mid-write.
-    for file in "$CREDENTIALS_DIR"/*.env "$CREDENTIALS_DIR"/.*.env.new; do
-        [ -e "$file" ] || [ -L "$file" ] || continue
-        if rm -f "$file"; then
-            log "removed $file"
-        else
-            log "error: cannot remove $file" >&2
-            FAILED=1
-        fi
-    done
-    [ -d "$CREDENTIALS_DIR" ] && rmdir "$CREDENTIALS_DIR" 2>/dev/null && log "removed $CREDENTIALS_DIR"
-    [ -d "$CREDENTIALS_DIR" ] && log "kept $CREDENTIALS_DIR: not empty"
+remove_system_config() {
+    if system_harness_installed; then
+        "$HARNESS_BIN" uninstall --scope system </dev/null || { log "error: cannot remove the system config" >&2; FAILED=1; }
+        return 0
+    fi
+    [ -e "$SYSTEM_CONFIG" ] || [ -L "$SYSTEM_CONFIG" ] || return 0
+    if rm -f "$SYSTEM_CONFIG"; then
+        log "removed $SYSTEM_CONFIG"
+        rmdir "$(dirname "$SYSTEM_CONFIG")" "$(dirname "$(dirname "$SYSTEM_CONFIG")")" 2>/dev/null
+    else
+        log "error: cannot remove $SYSTEM_CONFIG" >&2
+        FAILED=1
+    fi
     return 0
 }
 
@@ -120,11 +154,13 @@ main() {
     preflight
     FAILED=0
     FAILED_USERS=""
+    stop_launch_agent || fail 1 "cannot stop the LaunchAgent; kept shared configuration and runtime"
     uninstall_users
-    remove_credentials
+    # The system config lists the harnesses a re-run must retry, so it goes with the install.
     if [ -n "$FAILED_USERS" ] && [ "$FORCE" != 1 ]; then
-        fail 1 "kept the system install so a re-run can retry $FAILED_USERS; set FORCE=1 (or ARIZE_MDM_FORCE=1) to remove it anyway"
+        fail 1 "kept the system install and config so a re-run can retry $FAILED_USERS; set FORCE=1 (or ARIZE_MDM_FORCE=1) to remove them anyway"
     fi
+    remove_system_config
     remove_system_install
     [ -z "$FAILED_USERS" ] || fail 1 "removed the system install; remove the hooks of $FAILED_USERS by hand"
     [ "$FAILED" = 0 ] || fail 1 "finished, but at least one step failed (see above)"

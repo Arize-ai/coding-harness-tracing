@@ -23,7 +23,9 @@ from typing import Iterator, List, Optional, Sequence, Tuple
 
 import json5
 
+import core.config as _config
 import core.setup as _setup
+from core.common import harness_settings
 from core.config import load_config
 from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
@@ -228,16 +230,24 @@ def _registration_state(harness: str) -> tuple:
 
 def collect_status() -> dict:
     """Build the full status payload. Contains no secrets."""
-    config = load_config(str(CONFIG_FILE)) or {}
+    system_file = Path(_config.SYSTEM_CONFIG_FILE)
+    selected = _config.effective_config_path()
+    in_use = Path(selected) if selected else None
+    config_error = None
+    try:
+        config = (load_config(str(in_use)) or {}) if in_use else {}
+    except (OSError, ValueError) as e:
+        config = {}
+        config_error = str(e)
     harnesses = config.get("harnesses")
     if not isinstance(harnesses, dict):
         harnesses = {}
 
     entries = []
     for name in sorted(harnesses):
-        entry = harnesses[name]
-        if not isinstance(entry, dict):
+        if not isinstance(harnesses[name], dict):
             continue
+        entry = harness_settings(config, name)
 
         registered, path, missing = _registration_state(name)
         unparsable = None
@@ -265,17 +275,30 @@ def collect_status() -> dict:
     # guessing in the other direction. Only an explicit False counts.
     unregistered = [item["name"] for item in entries if item["registered"] is False]
 
+    from core.setup.managed import status as managed_status
+
+    managed = in_use == system_file
+    managed_setup = managed_status(config) if managed else None
     return {
         "install_dir": str(INSTALL_DIR),
         "installed": INSTALL_DIR.exists(),
         "arize_harness": str(arize_harness_path()),
         "config_file": str(CONFIG_FILE),
         "config_exists": CONFIG_FILE.exists(),
+        "system_config_file": str(system_file),
+        "system_config_exists": system_file.exists(),
+        "config_in_use": str(in_use) if in_use else None,
+        "config_source": "system" if managed else "user" if in_use else None,
+        "config_error": config_error,
+        "managed_setup": managed_setup,
         "user_id": config.get("user_id") or "",
         "logging": config.get("logging"),
         "harnesses": entries,
         "unregistered": unregistered,
-        "healthy": bool(entries) and not unregistered,
+        "healthy": bool(entries)
+        and not unregistered
+        and not config_error
+        and not (managed_setup and managed_setup["status"] == "failed"),
     }
 
 
@@ -286,6 +309,16 @@ def _format_human(status: dict) -> str:
         f"Installed:    {'yes' if status['installed'] else 'no'}",
         f"Config:       {status['config_file']}" f"{'' if status['config_exists'] else ' (missing)'}",
     ]
+    if status["system_config_exists"]:
+        in_use = status["config_in_use"] == status["system_config_file"]
+        lines.append(f"System config: {status['system_config_file']}" f"{' (in use)' if in_use else ' (ignored)'}")
+        if not in_use:
+            lines.append("  System configuration could not be selected.")
+        elif status["config_exists"]:
+            lines.append("  Personal configuration is preserved and ignored while managed configuration is present.")
+        lines.append(f"Managed user setup: {status['managed_setup']['status']}")
+    if status["config_error"]:
+        lines.append(f"Config error: {status['config_error']}")
 
     if status["user_id"]:
         lines.append(f"User ID:      {status['user_id']}")
@@ -364,6 +397,8 @@ def main(argv: Optional[list] = None) -> int:
     else:
         print(_format_human(status))
 
+    if status["config_error"] or (status["managed_setup"] and status["managed_setup"]["status"] == "failed"):
+        return 2
     if not status["harnesses"]:
         return 1
     return 2 if status["unregistered"] else 0

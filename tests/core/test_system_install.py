@@ -15,14 +15,13 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import dotenv
 import json5
 import pytest
 
 from core.constants import HARNESSES
 from core.hook_table import canonical_harness
 from tests._pyproject import REPO_ROOT
-from tests.core.test_cli_commands import ARIZE_CREDS, _env, _home
+from tests.core.test_cli_commands import ARIZE_CREDS, _env, _home, creds_env
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="no system-wide install on Windows")
 
@@ -70,7 +69,7 @@ def system(tmp_path_factory):
     for package in ("core", "tracing"):
         shutil.copytree(REPO_ROOT / package, site / package, ignore=shutil.ignore_patterns("__pycache__"))
     # Runtime dependencies from this environment, after the copied package on sys.path.
-    deps = {str(Path(dotenv.__file__).parent.parent), str(Path(json5.__file__).parent.parent)}
+    deps = {str(Path(json5.__file__).parent.parent)}
     (site / "_deps.pth").write_text("\n".join(sorted(deps)) + "\n")
     (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "coding-harness-tracing" }]\n')
     script = prefix / "bin" / "arize-harness"
@@ -90,14 +89,13 @@ def _user(root: Path, name: str) -> Tuple[Path, Path]:
     home = _home(root / "users", f"{name}-{uuid.uuid4().hex[:8]}")
     for sub in (".cursor", ".gemini", ".kiro", ".config/devin"):
         (home / sub).mkdir(parents=True, exist_ok=True)
-    (home / "creds.env").write_text(CREDS)
     project = home / "project"
     project.mkdir()
     return home, project
 
 
 def _system_env(root: Path, home: Path, **extra: str) -> Dict[str, str]:
-    env = _env(home, ARIZE_ENV_FILE=str(home / "creds.env"), **extra)
+    env = _env(home, **{**creds_env(CREDS), **extra})
     env.pop("PYTHONPATH", None)  # run the system install's package, not this checkout
     tmp = str(root / "tmp")
     env.update(TMPDIR=tmp, TEMP=tmp, TMP=tmp, PATH=f"{root / 'usr' / 'local' / 'bin'}{os.pathsep}{env['PATH']}")

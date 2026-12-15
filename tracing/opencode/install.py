@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import sys
 
-from core.config import load_config
 from core.setup import (
     configure_harness_backend,
     dry_run,
     ensure_shared_runtime,
     info,
     install_skills,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -67,12 +67,9 @@ def _install_plugin() -> None:
 def _uninstall_plugin() -> None:
     """Delete the plugin file only when it carries our header marker."""
     plugin_file = _plugin_file()
-    if not plugin_file.is_file():
-        return
-
     try:
         text = plugin_file.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return
 
     if not text.startswith(_HEADER_MARKER):
@@ -95,7 +92,7 @@ def install(with_skills: bool = False) -> None:
     backend = preflight_backend_replacement(HARNESS_NAME)
     ensure_shared_runtime()
 
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet.

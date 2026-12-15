@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 
-from core.config import load_config, write_text_if_changed
+from core.config import write_text_if_changed
 from core.setup import (
     INSTALL_DIR,
     configure_harness_backend,
@@ -16,6 +16,7 @@ from core.setup import (
     hook_command_for,
     info,
     install_skills,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -50,7 +51,7 @@ def install(with_skills: bool = False) -> None:
         state_dir.mkdir(parents=True, exist_ok=True)
 
     # If this harness has no entry yet, prompt for backend; otherwise just update project_name.
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
@@ -75,18 +76,24 @@ def uninstall() -> None:
     info("Cursor tracing uninstalled")
 
 
-def _load_hooks() -> dict:
-    """Load HOOKS_FILE as JSON, returning a fresh skeleton if missing or malformed."""
-    if not HOOKS_FILE.exists():
+def _load_hooks(*, strict: bool = False) -> dict:
+    """Load hooks; removal must fail on unreadable or malformed files."""
+    if not strict and not HOOKS_FILE.exists():
         return {"version": 1, "hooks": {}}
     try:
         data = json.loads(HOOKS_FILE.read_text())
         if not isinstance(data, dict):
+            if strict:
+                raise ValueError(f"Expected a JSON mapping in {HOOKS_FILE}")
             return {"version": 1, "hooks": {}}
         data.setdefault("version", 1)
         data.setdefault("hooks", {})
         return data
+    except FileNotFoundError:
+        return {"version": 1, "hooks": {}}
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         return {"version": 1, "hooks": {}}
 
 
@@ -131,10 +138,7 @@ def _unregister_cursor_hooks() -> None:
     Keeps other hooks intact.  Removes event keys that become empty after
     filtering.  No-op if file doesn't exist.  Honors dry_run().
     """
-    if not HOOKS_FILE.exists():
-        return
-
-    data = _load_hooks()
+    data = _load_hooks(strict=True)
     hooks = data.get("hooks", {})
     if not hooks:
         return

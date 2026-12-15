@@ -648,7 +648,7 @@ class TestBuildAndSendSpans:
 
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         cfg = {"harnesses": {"codex": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         turn = {

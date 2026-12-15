@@ -1,20 +1,22 @@
 """``arize-harness setup | uninstall | status | update``: install.sh's commands, run from the installed package.
 
 Imported by ``core/cli.py`` only once one of these subcommands is chosen, never
-on the ``hook`` path, so it may import ``core.setup`` (and with it
-``python-dotenv``).
+on the ``hook`` path, so it may import ``core.setup`` (and with it ``json5``).
 """
 
 from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional
 
 import core
+import core.config as _config
 from core import install_table
 from core.config import load_config, migrate_yaml_config
 from core.constants import HARNESSES
@@ -27,9 +29,13 @@ from core.setup import (
     info,
     is_harness_installed,
     list_installed_harnesses,
+    migrate_personal_config,
     non_interactive,
     preflight_backend_replacement,
     print_color,
+    set_config_scope,
+    system_config,
+    uses_system_config,
     warn,
 )
 from core.setup.runner import (
@@ -136,13 +142,14 @@ def _prompt_harnesses(parser: argparse.ArgumentParser) -> List[str]:
 def _setup_one(key: str, with_skills: bool, backend: Optional[str]) -> bool:
     """Set up one harness; returns False if its hooks could not be registered."""
     header(f"Installing {key} tracing")
-    # Before the YAML migration below, which writes; the installer resolves it again, with output.
-    preflight_backend_replacement(key, quiet=True)
-    info("Migrating legacy config.yaml to config.json (if present)...")
-    if migrate_yaml_config():
-        print("Migrated config.yaml -> config.json")
+    if not uses_system_config():
+        # Before the YAML migration below, which writes; the installer resolves it again, with output.
+        preflight_backend_replacement(key, quiet=True)
+        info("Migrating legacy config.yaml to config.json (if present)...")
+        if migrate_yaml_config():
+            print("Migrated config.yaml -> config.json")
 
-    if backend and not non_interactive():
+    if backend and not non_interactive() and not uses_system_config():
         entry = (load_config().get("harnesses") or {}).get(key)
         if isinstance(entry, dict) and "target" in entry:
             warn(f"{key} is already configured for {entry['target']}; keeping it and ignoring --backend {backend}")
@@ -169,6 +176,26 @@ def _refresh_files() -> None:
     refresh_and_report()
 
 
+def _setup_system_config(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """``setup --scope system`` as root: write the system config, register no hooks."""
+    key = None
+    if args.harness is not None:
+        key = install_table.resolve(args.harness)
+        if key is None:
+            parser.error(f"unknown harness '{args.harness}'")
+    names = None
+    if args.harnesses is not None:
+        names = []
+        for name in args.harnesses:
+            resolved = install_table.resolve(name)
+            if resolved is None or resolved == "copilot":
+                parser.error(f"unsupported system harness '{name}'")
+            if resolved not in names:
+                names.append(resolved)
+    system_config.write_system_config(key, harnesses=names)
+    return 0
+
+
 def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     # Checked before any prompt: hooks registered from a temporary install would break.
     try:
@@ -180,6 +207,34 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.backend:
         os.environ["ARIZE_BACKEND"] = args.backend
 
+    if args.sync and (
+        args.scope != "system" or system_config.is_root() or args.harness is not None or args.harnesses is not None
+    ):
+        parser.error("--sync requires --scope system as a user, without a harness argument")
+    if args.harnesses is not None and (
+        args.scope != "system" or not system_config.is_root() or args.harness is not None
+    ):
+        parser.error("--harnesses is for root setup --scope system, without a harness argument")
+
+    # Managed configuration also governs setup invoked without an explicit scope.
+    if not system_config.is_root() and _config.effective_config_path() == str(_config.SYSTEM_CONFIG_FILE):
+        args.scope = "system"
+
+    if args.scope == "system":
+        if not system_config.system_scope_supported():
+            err("--scope system is macOS-only. Nothing was changed.")
+            return 2
+        if system_config.is_root():
+            return _setup_system_config(args, parser)
+        if args.backend:
+            parser.error("--backend can't be used with --scope system: the backend comes from the system config")
+        set_config_scope("system")
+
+    if args.sync:
+        from core.setup.managed import synchronize
+
+        return synchronize(lambda key: _setup_one(key, args.with_skills, args.backend))
+
     if args.harness is not None:
         key = install_table.resolve(args.harness)
         if key is None:
@@ -190,9 +245,14 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     else:
         keys = _prompt_harnesses(parser)
 
-    registered = [_setup_one(key, args.with_skills, args.backend) for key in keys]
-    # also refresh files from other harnesses
-    _refresh_files()
+    from core.setup.managed import operation_lock
+
+    with operation_lock() if uses_system_config() else nullcontext():
+        if uses_system_config():
+            migrate_personal_config()
+        registered = [_setup_one(key, args.with_skills, args.backend) for key in keys]
+        # also refresh files from other harnesses
+        _refresh_files()
     return 0 if all(registered) else 1
 
 
@@ -201,15 +261,101 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _uninstall_system_scope(args: argparse.Namespace) -> Optional[int]:
+    """Handle ``--scope system``: as root remove the system config; else keep config files. None to continue."""
+    if not system_config.system_scope_supported():
+        err("--scope system is macOS-only. Nothing was changed.")
+        return 2
+    if args.harness is None and not args.all:
+        if not system_config.is_root():
+            err("uninstall --scope system without a harness or --all removes the system config; run it as root.")
+            return 2
+        header("Removing the system config")
+        system_config.remove_system_config()
+        return 0
+    if system_config.is_root():
+        err("Run uninstall --scope system with a harness or --all as the user whose hooks to remove, not root.")
+        return 2
+    set_config_scope("system")
+    return None
+
+
+def _system_harnesses() -> List[str]:
+    """The harnesses in the system config, or [] if it can't be read."""
+    try:
+        harnesses = load_config(str(_config.SYSTEM_CONFIG_FILE)).get("harnesses")
+    except (OSError, ValueError):
+        return []
+    return list(harnesses) if isinstance(harnesses, dict) else []
+
+
 def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    managed = _config.effective_config_path() == str(_config.SYSTEM_CONFIG_FILE)
+    if not system_config.is_root() and managed:
+        args.scope = "system"
+    if args.scope == "system" and not system_config.is_root() and system_config.system_scope_supported():
+        from core.setup.managed import operation_lock
+
+        try:
+            with operation_lock():
+                return _cmd_uninstall(args, parser)
+        except (OSError, ValueError) as e:
+            err(f"Cannot remove managed setup: {e}")
+            return 1
+    return _cmd_uninstall(args, parser)
+
+
+def _uninstall_inventory(path: Path) -> list[str]:
+    """Read cleanup history strictly; only a missing file means no history."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("harnesses", {}), dict):
+        raise ValueError(f"Invalid harness inventory: {path}")
+    return list(data.get("harnesses", {}))
+
+
+def _full_uninstall_harnesses() -> list[str]:
+    from core.setup.assets import manifest_path
+
+    if uses_system_config():
+        from core.setup.managed import ManagedState
+
+        migrate_personal_config(strict=True)
+        names = _uninstall_inventory(Path(_config.CONFIG_FILE))
+        names += _uninstall_inventory(Path(_config.SYSTEM_CONFIG_FILE))
+        names += list(ManagedState.read().harnesses)
+    else:
+        names = list_installed_harnesses()
+    names += _uninstall_inventory(manifest_path())
+    if uses_system_config():
+        for name in names:
+            key = install_table.resolve(name)
+            if key is None:
+                raise ValueError(f"Cannot remove unknown harness: {name}")
+            if key == "copilot":
+                raise ValueError("Copilot needs per-repository cleanup before full managed removal")
+    return list(dict.fromkeys(names))
+
+
+def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.harness is not None and args.all:
         parser.error("give a harness name or --all, not both")
+    if args.scope == "system":
+        rc = _uninstall_system_scope(args)
+        if rc is not None:
+            return rc
     if args.harness is not None:
         key = install_table.resolve(args.harness)
         if key is None:
             parser.error(f"unknown harness '{args.harness}'")
         header(f"Uninstalling {key} tracing")
-        install_table.load(key).uninstall()
+        try:
+            install_table.load(key).uninstall()
+        except (OSError, ValueError) as e:
+            err(f"Cannot uninstall {key}: {e}")
+            return 1
         _refresh_files()
         return 0
     if not args.all:
@@ -222,7 +368,12 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     # Each harness's uninstall first, so registrations outside the install dir
     # (settings.json hooks, config.toml notify, ...) go before the runtime does.
     failed = []
-    for name in list_installed_harnesses():
+    try:
+        names = _full_uninstall_harnesses()
+    except (OSError, ValueError) as e:
+        err(f"Cannot read uninstall inventory; kept ~/.arize/harness for retry: {e}")
+        return 1
+    for name in names:
         key = install_table.resolve(name)
         if key is None:
             warn(f"Unknown harness: {name} (skipping)")
@@ -237,7 +388,7 @@ def cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         err(f"Kept ~/.arize/harness so a re-run can retry: {', '.join(failed)}.")
         return 1
     # Keep the running package, which may live under ~/.arize/harness.
-    wipe_shared_runtime(keep_running_package=True)
+    wipe_shared_runtime(keep_running_package=True, keep_config=uses_system_config())
     return 0
 
 
@@ -287,8 +438,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--non-interactive",
         "-y",
         action="store_true",
-        help="ask nothing; read settings from the environment or ARIZE_ENV_FILE",
+        help="ask nothing; read settings from the environment",
     )
+    setup.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        default="user",
+        help="config file to set up: user (~/.arize/harness/config.json) or system (macOS; root writes it, "
+        "users register hooks against it)",
+    )
+    setup.add_argument("--sync", action="store_true", help="as a user, reconcile hooks with the system harness list")
+    setup.add_argument("--harnesses", nargs="*", help="as root with --scope system, replace the complete harness list")
     setup.add_argument("--with-skills", action="store_true", help="copy harness skills into .agents/skills/")
     setup.set_defaults(func=cmd_setup, parser=setup)
 
@@ -298,6 +458,12 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("harness", nargs="?", help="harness to remove")
     uninstall.add_argument(
         "--all", action="store_true", help="remove every harness, then ~/.arize/harness config, state and logs"
+    )
+    uninstall.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        default="user",
+        help="system: as root, remove the system config; with a harness or --all, keep ~/.arize/harness/config.json",
     )
     uninstall.set_defaults(func=cmd_uninstall, parser=uninstall)
 

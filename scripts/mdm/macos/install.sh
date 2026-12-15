@@ -1,14 +1,11 @@
 #!/bin/bash
 # Arize coding harness tracing: MDM install for macOS (Iru Custom Script, runs as root).
-# Installs a checksum-verified uv and a system-wide arize-harness, then sets up
-# the listed harnesses for every user account that has an email.
-# Exit codes: 0 done, 1 install or a user's setup failed, 2 bad input or environment.
+# Installs a checksum-verified uv and a system-wide arize-harness, writes the system
+# config and a global LaunchAgent. User sessions register their own hooks.
+# Exit codes: 0 device ready, 1 installation/config/job failure, 2 bad input or environment.
 #
-# Email map file (EMAIL_MAP_FILE): one "username email" pair per line, e.g.
-#   alice alice@example.com
-# Blank lines and lines starting with # are ignored; the first line for a user wins.
-# Without a map entry, the only account on the Mac gets EMAIL from an MDM profile
-# plist (EMAIL_PLIST, Iru's Global Variables by default). One of the two sources is required.
+# The profile supplies the assigned employee's Email. All eligible GUI users use
+# that identity. The shared config, including its export key, is locally readable.
 
 # ---------------------------------------------------------------------------
 # Settings. IT sets these in the library item; an empty value falls back to
@@ -21,8 +18,7 @@ PACKAGE_VERSION=""  # ARIZE_MDM_PACKAGE_VERSION: "latest" for the newest stable 
 PACKAGE_INDEX=""    # ARIZE_MDM_PACKAGE_INDEX: optional package index URL, for Macs that can't reach pypi.org
 UV_SOURCE=""        # ARIZE_MDM_UV_SOURCE: empty for the pinned uv release, or a local uv-<target>.tar.gz
 HARNESSES=""        # ARIZE_MDM_HARNESSES: space- or comma-separated, e.g. "claude-code cursor codex"
-EMAIL_MAP_FILE=""   # ARIZE_MDM_EMAIL_MAP_FILE: file of "username email" lines
-EMAIL_PLIST=""      # ARIZE_MDM_EMAIL_PLIST: MDM profile plist with an EMAIL key; defaults to Iru's global variables
+PROFILE_PLIST=""    # ARIZE_MDM_PROFILE_PLIST: the Arize MDM profile's plist; defaults to its managed preferences path
 PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed Python
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
@@ -35,8 +31,7 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${PACKAGE_INDEX:=${ARIZE_MDM_PACKAGE_INDEX:-}}"
 : "${UV_SOURCE:=${ARIZE_MDM_UV_SOURCE:-}}"
 : "${HARNESSES:=${ARIZE_MDM_HARNESSES:-}}"
-: "${EMAIL_MAP_FILE:=${ARIZE_MDM_EMAIL_MAP_FILE:-}}"
-: "${EMAIL_PLIST:=${ARIZE_MDM_EMAIL_PLIST:-/Library/Managed Preferences/io.kandji.globalvariables.plist}}"
+: "${PROFILE_PLIST:=${ARIZE_MDM_PROFILE_PLIST:-/Library/Managed Preferences/com.arize.harness.plist}}"
 : "${PYTHON_MIRROR:=${UV_PYTHON_INSTALL_MIRROR:-}}"
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
@@ -57,7 +52,6 @@ SUPPORTED_HARNESSES="claude claude-code codex cursor gemini antigravity opencode
 
 # Set only by tests.
 SYSTEM_ROOT="${ARIZE_MDM_SYSTEM_ROOT:-}"
-CREDENTIALS_DIR="${ARIZE_MDM_CREDENTIALS_DIR:-$SYSTEM_ROOT/Library/Application Support/Arize/harness}"
 PLISTBUDDY="${ARIZE_MDM_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 
 ARIZE_DIR="$SYSTEM_ROOT/opt/arize"
@@ -136,22 +130,10 @@ preflight() {
     [ -n "$API_KEY" ] || fail 2 "missing API key (API_KEY or ARIZE_API_KEY)"
     [ -n "$SPACE_ID" ] || fail 2 "missing space ID (SPACE_ID or ARIZE_SPACE_ID)"
     [ -n "$PACKAGE_VERSION" ] || fail 2 "missing package version (PACKAGE_VERSION)"
-
-    # Values go single-quoted into each credentials file.
-    local v
-    for v in "$API_KEY" "$SPACE_ID" "$OTLP_ENDPOINT" "$LOG_PROMPTS" "$LOG_TOOL_DETAILS" "$LOG_TOOL_CONTENT"; do
-        case "$v" in
-            *"'"* | *\\* | *"
-"*) fail 2 "API key, space ID, endpoint and ARIZE_LOG_* values can't contain quotes, backslashes or line breaks" ;;
-        esac
-    done
-
-    if [ -n "$EMAIL_MAP_FILE" ] && { [ ! -f "$EMAIL_MAP_FILE" ] || [ ! -r "$EMAIL_MAP_FILE" ]; }; then
-        fail 2 "email map file missing or unreadable: $EMAIL_MAP_FILE"
-    fi
-    if [ -z "$EMAIL_MAP_FILE" ] && [ ! -f "$EMAIL_PLIST" ]; then
-        fail 2 "no email source: set EMAIL_MAP_FILE or deploy an MDM profile with an EMAIL key ($EMAIL_PLIST)"
-    fi
+    [ -f "$PROFILE_PLIST" ] || fail 2 "no email source: deploy the Arize MDM profile ($PROFILE_PLIST)"
+    read_profile_email
+    [ -n "$EMAIL" ] || fail 1 "no email in $PROFILE_PLIST; is a user assigned to this Mac in Iru?"
+    usable_email "$EMAIL" || fail 1 "not a usable email in $PROFILE_PLIST"
 
     local h
     HARNESS_LIST=""
@@ -326,60 +308,20 @@ system_install() {
 }
 
 # ---------------------------------------------------------------------------
-# Per-user setup: a credentials file and `arize-harness setup` for each user.
+# Setup: shared configuration and GUI user jobs.
 # ---------------------------------------------------------------------------
 
-# Prints "name<TAB>home" for each real account: UID >= 501, not _-prefixed, a shell other than false/nologin, a home folder.
-# Returns 1 if dscl cannot list accounts, or 2 if it cannot read one (the rest are still printed).
-list_users() {
-    local accounts name uid home shell
-    accounts="$(dscl . -list /Users UniqueID)" || return 1
-    printf '%s\n' "$accounts" | {
-        incomplete=0
-        while read -r name uid; do
-            case "$name" in "" | _*) continue ;; esac
-            case "$uid" in "" | *[!0-9]*) continue ;; esac
-            [ "$uid" -ge 501 ] || continue
-            shell="$(dscl . -read "/Users/$name" UserShell 2>/dev/null)" || { incomplete=1; continue; }
-            shell="$(printf '%s\n' "$shell" | sed -n 's/^UserShell: *//p')"
-            case "$shell" in "" | */false | */nologin) continue ;; esac
-            home="$(dscl . -read "/Users/$name" NFSHomeDirectory 2>/dev/null)" || { incomplete=1; continue; }
-            # A value with spaces comes on the next line, indented by one space.
-            home="$(printf '%s\n' "$home" | sed -e '1s/^NFSHomeDirectory://' -e 's/^ //' | tr -d '\n')"
-            [ -n "$home" ] && [ -d "$home" ] || continue
-            printf '%s\t%s\n' "$name" "$home"
-        done
-        [ "$incomplete" = 0 ] || exit 2
-    }
-}
-
-# Sets IRU_EMAIL and IRU_USER, the one account it goes to, from the plist and list_users output $1.
-pick_iru_user() {
-    IRU_EMAIL=""
-    IRU_USER=""
-    [ -f "$EMAIL_PLIST" ] || return 0
-    IRU_EMAIL="$("$PLISTBUDDY" -c "Print :EMAIL" "$EMAIL_PLIST" 2>/dev/null)" || IRU_EMAIL=""
-    [ -n "$IRU_EMAIL" ] || return 0
-    # The plist's USERNAME is the Iru username, not a macOS short name, so only a lone account qualifies.
-    local count
-    count="$(printf '%s\n' "$1" | grep -c .)"
-    if [ "$count" = 1 ]; then
-        IRU_USER="${1%%$(printf '\t')*}"
-    elif [ "$count" -gt 1 ]; then
-        log "not using the Iru email: $count user accounts, so the assigned user is unknown"
-    fi
-}
-
-# Prints user $1's email, or nothing. The map file wins; then the Iru email for IRU_USER only.
-email_for() {
-    local email=""
-    if [ -n "$EMAIL_MAP_FILE" ]; then
-        email="$(awk -v user="$1" '{ sub(/\r$/, "") } /^[ \t]*(#|$)/ { next } $1 == user { print $2; exit }' "$EMAIL_MAP_FILE")"
-    fi
-    if [ -z "$email" ] && [ -n "$IRU_USER" ] && [ "$1" = "$IRU_USER" ]; then
-        email="$IRU_EMAIL"
-    fi
-    [ -z "$email" ] || echo "$email"
+# Sets EMAIL to the profile's Email, or to empty with a line saying why.
+read_profile_email() {
+    EMAIL="$("$PLISTBUDDY" -c "Print :Email" "$PROFILE_PLIST" 2>/dev/null)" || EMAIL=""
+    case "$EMAIL" in
+        "") log "no Email in $PROFILE_PLIST" ;;
+        # An Iru variable left unfilled, such as $EMAIL on a Mac with no assigned user.
+        '$'*)
+            log "the profile's Email is $EMAIL, not an address: is a user assigned to this Mac in Iru?"
+            EMAIL=""
+            ;;
+    esac
 }
 
 # True if $1 has one @, not at either end, and no quote or backslash.
@@ -391,92 +333,87 @@ usable_email() {
     return 1
 }
 
-# Writes user $1's credentials file for email $2 unless it is already current.
-write_credentials() {
-    local user="$1" email="$2"
-    local file="$CREDENTIALS_DIR/$user.env" tmp="$CREDENTIALS_DIR/.$user.env.new"
-    rm -f "$tmp"
-    # Staged in the root-only credentials folder, where uninstall.sh finds it if this run is killed.
-    (
-        # Chained with &&: set -e has no effect in a subshell tested by ||.
-        umask 077 && exec >"$tmp" \
-            && echo "ARIZE_BACKEND=arize" \
-            && echo "ARIZE_API_KEY='$API_KEY'" \
-            && echo "ARIZE_SPACE_ID='$SPACE_ID'" \
-            && { [ -z "$OTLP_ENDPOINT" ] || echo "ARIZE_OTLP_ENDPOINT='$OTLP_ENDPOINT'"; } \
-            && echo "ARIZE_USER_ID='$email'" \
-            && { [ -z "$LOG_PROMPTS" ] || echo "ARIZE_LOG_PROMPTS='$LOG_PROMPTS'"; } \
-            && { [ -z "$LOG_TOOL_DETAILS" ] || echo "ARIZE_LOG_TOOL_DETAILS='$LOG_TOOL_DETAILS'"; } \
-            && { [ -z "$LOG_TOOL_CONTENT" ] || echo "ARIZE_LOG_TOOL_CONTENT='$LOG_TOOL_CONTENT'"; }
-    ) || { rm -f "$tmp"; return 1; }
-    if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s "$tmp" "$file" \
-        && [ "$(stat -f '%Su:%Sg %Lp' "$file")" = "root:wheel 400" ] \
-        && [ "$(ls -led "$file" | sed -n 's/^ *[0-9][0-9]*: //p')" = "user:$user allow read" ]; then
-        rm -f "$tmp"
-        return 0
-    fi
-    # Owner, mode and ACL go on after the move, which replaces the file; until then only root can read it.
-    mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
-    chown root:wheel "$file" && chmod 0400 "$file" && chmod -N "$file" && chmod +a "$user allow read" "$file" \
-        || return 1
-    log "wrote credentials for $user"
-}
-
-# Runs `arize-harness setup <harness> -y` as user $1 (home $2) for each listed harness.
-setup_harnesses() {
-    local user="$1" home="$2" h rc=0
+# Write the complete desired set in one atomic configuration update.
+write_system_config() {
     set -f
-    for h in $HARNESS_LIST; do
-        if ! (cd "$home" && sudo -H -u "$user" env HOME="$home" ARIZE_ENV_FILE="$CREDENTIALS_DIR/$user.env" \
-            "$HARNESS_BIN" setup "$h" -y </dev/null); then
-            log "error: setup $h failed for $user" >&2
-            rc=1
-        fi
-    done
+    set -- $HARNESS_LIST
     set +f
-    return "$rc"
+    env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
+        ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$EMAIL" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
+        ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
+        "$HARNESS_BIN" setup -y --scope system --harnesses "$@" </dev/null
 }
 
-# Sets up every real account with an email; returns 1 if any user failed.
-setup_users() {
-    local users user home email rc=0 found=0 lookup=0
-    users="$(list_users)" || lookup=$?
-    [ "$lookup" != 1 ] || fail 1 "cannot list user accounts"
-    if [ ! -d "$CREDENTIALS_DIR" ]; then
-        mkdir -p "$CREDENTIALS_DIR" && chmod 0755 "$CREDENTIALS_DIR" || fail 1 "cannot create $CREDENTIALS_DIR"
+LAUNCH_AGENT_LABEL="com.arize.harness"
+LAUNCH_AGENT="$SYSTEM_ROOT/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+LAUNCHCTL="${ARIZE_MDM_LAUNCHCTL:-/bin/launchctl}"
+AGENT_CHANGED=0
+
+# List only existing GUI domains. No account home or employee mapping is needed.
+gui_sessions() {
+    local accounts name uid
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    while read -r name uid; do
+        case "$name" in _* | "") continue ;; esac
+        case "$uid" in *[!0-9]* | "") continue ;; esac
+        [ "$uid" -ge 501 ] || continue
+        "$LAUNCHCTL" print "gui/$uid" >/dev/null 2>&1 && printf '%s\n' "$uid"
+    done <<EOF_ACCOUNTS
+$accounts
+EOF_ACCOUNTS
+    return 0
+}
+
+install_launch_agent() {
+    local tmp
+    mkdir -p "$(dirname "$LAUNCH_AGENT")" || return 1
+    tmp="$(mktemp "$LAUNCH_AGENT.XXXXXX")" || return 1
+    cat >"$tmp" <<EOF_AGENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>Label</key><string>$LAUNCH_AGENT_LABEL</string>
+    <key>ProgramArguments</key><array>
+        <string>$HARNESS_BIN</string><string>setup</string><string>--scope</string>
+        <string>system</string><string>--sync</string><string>-y</string>
+    </array>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>900</integer>
+    <key>ProcessType</key><string>Background</string>
+</dict></plist>
+EOF_AGENT
+    if ! chown root:wheel "$tmp" || ! chmod 0644 "$tmp"; then
+        rm -f "$tmp"
+        return 1
     fi
-    if [ "$lookup" = 0 ]; then
-        pick_iru_user "$users"
+    AGENT_CHANGED=0
+    if [ ! -L "$LAUNCH_AGENT" ] && cmp -s "$tmp" "$LAUNCH_AGENT"; then
+        rm -f "$tmp"
+        chown root:wheel "$LAUNCH_AGENT" && chmod 0644 "$LAUNCH_AGENT" || return 1
     else
-        # A missing account could be the only other one, so no account can be the lone one.
-        IRU_USER=""
-        log "error: cannot read every user account; not using the Iru email" >&2
-        rc=1
+        mv -f "$tmp" "$LAUNCH_AGENT" || { rm -f "$tmp"; return 1; }
+        AGENT_CHANGED=1
     fi
-    while IFS="$(printf '\t')" read -r user home; do
-        [ -n "$user" ] || continue
-        found=1
-        email="$(email_for "$user")"
-        if [ -z "$email" ]; then
-            log "skipping $user: no email"
-            continue
+}
+
+activate_launch_agent() {
+    local sessions uid loaded
+    sessions="$(gui_sessions)" || return 1
+    while read -r uid; do
+        [ -n "$uid" ] || continue
+        loaded=0
+        "$LAUNCHCTL" print "gui/$uid/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 && loaded=1
+        if [ "$loaded" = 1 ] && [ "$AGENT_CHANGED" = 1 ]; then
+            "$LAUNCHCTL" bootout "gui/$uid/$LAUNCH_AGENT_LABEL" || return 1
+            loaded=0
         fi
-        if ! usable_email "$email"; then
-            log "error: skipping $user: not a usable email: $email" >&2
-            rc=1
-            continue
+        if [ "$loaded" = 0 ]; then
+            "$LAUNCHCTL" bootstrap "gui/$uid" "$LAUNCH_AGENT" || return 1
         fi
-        if ! write_credentials "$user" "$email"; then
-            log "error: cannot write credentials for $user" >&2
-            rc=1
-            continue
-        fi
-        setup_harnesses "$user" "$home" || rc=1
-    done <<EOF_USERS
-$users
-EOF_USERS
-    [ "$found" = 1 ] || log "no user accounts found"
-    return "$rc"
+    done <<EOF_SESSIONS
+$sessions
+EOF_SESSIONS
 }
 
 main() {
@@ -490,9 +427,11 @@ main() {
     system_install
     COMMITTING=0
 
-    # Past the commit window: a user's failure never rolls back the system install.
-    setup_users
-    exit "$?"
+    write_system_config || fail 1 "cannot write system configuration"
+    install_launch_agent || fail 1 "cannot install the GUI LaunchAgent"
+    activate_launch_agent || fail 1 "cannot activate the LaunchAgent in existing GUI sessions"
+    log "device ready; user setup runs at GUI login and every 15 minutes"
+    exit 0
 }
 
 main "$@"

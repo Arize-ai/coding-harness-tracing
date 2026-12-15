@@ -193,7 +193,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.delenv("ARIZE_PROJECT_NAME", raising=False)
         monkeypatch.delenv("GEMINI_SESSION_ID", raising=False)
         cfg = {"harnesses": {"gemini": {"project_name": "from-config", "target": "phoenix"}}}
-        monkeypatch.setattr("core.config.load_config", lambda: cfg)
+        monkeypatch.setattr("core.config.load_effective_config", lambda: cfg)
         core_env.invalidate_caches()
 
         sm = self._make_state(gemini_state_dir, "proj-config")
@@ -240,7 +240,7 @@ class TestEnsureSessionInitialized:
         monkeypatch.delenv("GEMINI_SESSION_ID", raising=False)
 
         monkeypatch.setattr(
-            "core.config.load_config",
+            "core.config.load_effective_config",
             lambda config_path=None: {
                 "user_id": "global@x",
                 "harnesses": {adapter.SERVICE_NAME: {"user_id": "scoped@x"}},

@@ -29,7 +29,7 @@ _ISOLATED_ENV_EXEMPT = frozenset({"ARIZE_LOG_FILE"})
 def isolate_config(tmp_path, monkeypatch):
     """Isolate every test from the developer's real ~/.arize/harness/config.json.
 
-    Three independent leaks are closed here:
+    Three independent leaks are closed here (the macOS system config is redirected too):
 
     1. ``core.config.load_config`` binds its path via ``from core.constants
        import CONFIG_FILE``, so patching ``core.constants.CONFIG_FILE`` (as
@@ -53,6 +53,7 @@ def isolate_config(tmp_path, monkeypatch):
     for key in [k for k in os.environ if k.startswith(_ISOLATED_ENV_PREFIXES) and k not in _ISOLATED_ENV_EXEMPT]:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("core.config.CONFIG_FILE", tmp_path / "no-such-config.json")
+    monkeypatch.setattr("core.config.SYSTEM_CONFIG_FILE", tmp_path / "no-such-system-config.json")
     env.invalidate_caches()
     yield
     env.invalidate_caches()

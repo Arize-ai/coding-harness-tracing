@@ -427,14 +427,15 @@ class TestUnregisterHooks:
         _unregister_hooks()
         assert not config_file.exists()
 
-    def test_no_op_on_malformed_config(self, config_file):
+    def test_removal_rejects_malformed_config(self, config_file):
         from tracing.devin.install import _unregister_hooks
 
         config_file.parent.mkdir(parents=True, exist_ok=True)
         config_file.write_text("{not valid json!!!")
         original = config_file.read_text()
 
-        _unregister_hooks()
+        with pytest.raises(ValueError):
+            _unregister_hooks()
 
         assert config_file.read_text() == original
 

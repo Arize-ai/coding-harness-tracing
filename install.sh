@@ -362,37 +362,22 @@ Flags:
   --json                With `status`: emit machine-readable JSON. Exit code is
                         0 all wired up, 1 nothing configured, 2 hooks missing.
   --non-interactive, -y Ask nothing; use defaults, saved values, and settings
-                        from the environment or ARIZE_ENV_FILE. Missing
-                        required values are an error.
+                        from the environment. Missing required values are an
+                        error.
 
 Non-interactive install:
-  Values come from the environment, or from a dotenv file named with
-  ARIZE_ENV_FILE — which keeps the API key out of the command line and shell
-  history. A named file outranks the environment, so there is no automatic
-  ./.env search: a cloned repo's dotenv must not get to choose the endpoint
-  your credentials are sent to.
+  Values come from the environment.
 
   ARIZE_API_KEY, ARIZE_SPACE_ID     Arize AX credentials (both required)
   PHOENIX_ENDPOINT, PHOENIX_API_KEY Phoenix credentials
   ARIZE_BACKEND                     arize|phoenix (default: inferred — a space
                                     ID means Arize AX, a Phoenix endpoint
                                     means Phoenix)
-  ARIZE_PROJECT_NAME                AX project from ARIZE_ENV_FILE only
-                                    (default: <harness>/<email>; harness ID
-                                    if no email is available)
-  PHOENIX_PROJECT, PHOENIX_PROJECT_NAME
-                                    Phoenix project from ARIZE_ENV_FILE only
-                                    (default: harness ID; PHOENIX_PROJECT wins)
   ARIZE_USER_ID                     Optional user ID stamped on spans
   ARIZE_OTLP_ENDPOINT               Override otlp.arize.com:443
   ARIZE_LOG_PROMPTS                 Set true to capture prompt text (off here)
   ARIZE_LOG_TOOL_DETAILS            Set true to capture tool commands and paths
   ARIZE_LOG_TOOL_CONTENT            Set true to capture tool output
-
-  Example — credentials straight from a dotenv file, nothing exported:
-    ax api-keys create --env-file ~/.arize/onboarding.env
-    echo 'ARIZE_SPACE_ID=<space-id>' >> ~/.arize/onboarding.env
-    ARIZE_ENV_FILE=~/.arize/onboarding.env ./install.sh claude --non-interactive
 
 EOF
 }

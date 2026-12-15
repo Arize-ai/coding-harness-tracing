@@ -22,7 +22,7 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 # Imported only by core/setup; hooks stay stdlib-only.
-dependencies = ["python-dotenv>=1.0", "json5>=0.17"]
+dependencies = ["json5>=0.17"]
 
 [project.urls]
 Homepage = "https://github.com/Arize-ai/coding-harness-tracing"

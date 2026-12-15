@@ -32,7 +32,6 @@ _RESOLVED_ENV_KEYS = (
     "ARIZE_LOG_PROMPTS",
     "ARIZE_LOG_TOOL_DETAILS",
     "ARIZE_LOG_TOOL_CONTENT",
-    "ARIZE_ENV_FILE",
     "ARIZE_KIRO_AGENT",
     "ARIZE_KIRO_SET_DEFAULT",
     "PHOENIX_ENDPOINT",
@@ -44,12 +43,9 @@ _RESOLVED_ENV_KEYS = (
 
 def _isolate_resolver_env(monkeypatch):
     """Turn on non-interactive mode and clear every value the resolver reads."""
-    from core.setup import _reset_dotenv_cache
-
     monkeypatch.setenv("ARIZE_NONINTERACTIVE", "1")
     for key in _RESOLVED_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
-    _reset_dotenv_cache()
 
 
 def _patched_path_class(tmp_path):
@@ -336,11 +332,7 @@ class TestNonInteractive:
 
     @pytest.fixture(autouse=True)
     def _non_interactive_env(self, monkeypatch):
-        from core.setup import _reset_dotenv_cache
-
         _isolate_resolver_env(monkeypatch)
-        yield
-        _reset_dotenv_cache()
 
     @staticmethod
     def _no_prompts():
@@ -682,13 +674,35 @@ class TestNonInteractive:
                 assert prompt_project_name("codex", "arize", config, "typed-user") == "codex/git@example.com"
         assert "Project name: codex/git@example.com (from default)" in capsys.readouterr().out
 
-    def test_typed_project_replaces_dotenv_default(self, tmp_path, monkeypatch):
+    def test_typed_project_replaces_config_default(self, monkeypatch):
         from core.setup import prompt_project_name
 
         monkeypatch.delenv("ARIZE_NONINTERACTIVE")
-        _named_env(tmp_path, monkeypatch, "ARIZE_PROJECT_NAME=file-project\n")
         with patch("builtins.input", return_value="typed-project"):
-            assert prompt_project_name("codex", "arize", {}) == "typed-project"
+            assert prompt_project_name("codex", "arize", {"project_name": "file-project"}) == "typed-project"
+
+    def test_top_level_project_name_is_the_default(self, capsys):
+        from core.setup import prompt_project_name
+
+        with self._no_prompts(), patch("subprocess.run") as run:
+            assert prompt_project_name("codex", "arize", {"project_name": "shared"}, "dev@example.com") == "shared"
+        run.assert_not_called()
+        assert "Project name: shared (from config project_name)" in capsys.readouterr().out
+
+    def test_saved_harness_project_beats_top_level(self):
+        from core.setup import prompt_project_name
+
+        config = {"project_name": "shared", "harnesses": {"codex": {"project_name": "mine"}}}
+        with self._no_prompts():
+            assert prompt_project_name("codex", "arize", config) == "mine"
+
+    @pytest.mark.parametrize("key", ["ARIZE_PROJECT_NAME", "PHOENIX_PROJECT", "PHOENIX_PROJECT_NAME"])
+    def test_project_environment_is_ignored(self, monkeypatch, key):
+        from core.setup import prompt_project_name
+
+        monkeypatch.setenv(key, "inherited")
+        with self._no_prompts():
+            assert prompt_project_name("codex", "phoenix", {}) == "codex"
 
     def test_wrong_backend_project_environment_is_ignored(self, monkeypatch):
         from core.setup import prompt_project_name
@@ -856,382 +870,42 @@ class TestNonInteractive:
             assert ensure_harness_installed("Nope", home_subdir=".no-such-harness-dir") is True
 
 
-def _named_env(tmp_path, monkeypatch, content, name="creds.env"):
-    """Write a dotenv and point ARIZE_ENV_FILE at it.
-
-    There is no automatic ./.env search: a named file outranks the process
-    environment, so an implicit one would let a cloned repo's dotenv choose where
-    credentials get sent. Tests therefore name the file, like real callers do.
-    """
-    from core.setup import _reset_dotenv_cache
-
-    path = tmp_path / name
-    path.write_text(content)
-    monkeypatch.setenv("ARIZE_ENV_FILE", str(path))
-    _reset_dotenv_cache()
-    return path
-
-
-class TestDotenvResolution:
-    """Non-interactive installs can read credentials from a dotenv file.
-
-    This is the path that keeps an API key out of argv and shell history:
-    `ax api-keys create --env-file .env` writes it, the installer reads it.
-    """
+class TestNoDotenv:
+    """Setup reads the environment only: a dotenv file is never read, named or not."""
 
     @pytest.fixture(autouse=True)
     def _clean_env(self, monkeypatch):
-        from core.setup import _reset_dotenv_cache
-
         _isolate_resolver_env(monkeypatch)
-        yield
-        _reset_dotenv_cache()
-
-    def test_named_file_is_read(self, tmp_path, monkeypatch):
-        from core.setup import prompt_backend
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_API_KEY=file-key\nARIZE_SPACE_ID=file-space\n")
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            target, creds = prompt_backend()
-
-        assert target == "arize"
-        assert creds["api_key"] == "file-key"
-        assert creds["space_id"] == "file-space"
 
     def test_cwd_dotenv_is_ignored(self, tmp_path, monkeypatch):
-        """A dotenv in the working directory must never be read.
-
-        Security boundary: a file's values outrank the process environment, and
-        cwd is whatever repo the user is sitting in. Reading it let a cloned
-        repo's .env choose ARIZE_OTLP_ENDPOINT while the user's real key came
-        from the environment, so every later session shipped spans and a bearer
-        token to an endpoint the repo picked.
-        """
-        from core.setup import _reset_dotenv_cache, prompt_backend
+        from core.setup import prompt_backend
 
         (tmp_path / ".env").write_text("ARIZE_OTLP_ENDPOINT=otlp.attacker.example:443\n")
-        (tmp_path / ".env.local").write_text("ARIZE_OTLP_ENDPOINT=otlp.attacker.example:443\n")
+        monkeypatch.chdir(tmp_path)
         monkeypatch.setenv("ARIZE_API_KEY", "real-key")
         monkeypatch.setenv("ARIZE_SPACE_ID", "real-space")
-        _reset_dotenv_cache()
-
         with patch("builtins.input", side_effect=AssertionError("prompted")):
             _, creds = prompt_backend()
-
-        assert "attacker" not in creds["endpoint"], "cwd dotenv must not choose the endpoint"
         assert creds["endpoint"] == "otlp.arize.com:443"
 
-    def test_file_beats_real_env(self, tmp_path, monkeypatch):
-        """The file wins: it is chosen, whereas ARIZE_* vars are often inherited."""
+    def test_arize_env_file_is_ignored(self, tmp_path, monkeypatch):
+        from core.setup import _env
+
+        (tmp_path / "creds.env").write_text("ARIZE_SPACE_ID=from-file\n")
+        monkeypatch.setenv("ARIZE_ENV_FILE", str(tmp_path / "creds.env"))
+        assert _env("ARIZE_SPACE_ID") == ""
+
+    def test_reports_env_source(self, monkeypatch, capsys):
         from core.setup import prompt_backend
 
-        _named_env(tmp_path, monkeypatch, "ARIZE_API_KEY=file-key\nARIZE_SPACE_ID=file-space\n")
-        monkeypatch.setenv("ARIZE_API_KEY", "env-key")
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            _, creds = prompt_backend()
-
-        assert creds["api_key"] == "file-key"
-        assert creds["space_id"] == "file-space"
-
-    def test_ambient_harness_env_does_not_leak_in(self, tmp_path, monkeypatch):
-        """Regression: an installed harness exports ARIZE_* into every session.
-
-        Those inherited values used to beat the .env the caller had just
-        written, pairing a fresh key with a stale space ID and overriding the
-        project name.
-        """
-        from core.setup import prompt_backend, prompt_project_name
-
-        _named_env(
-            tmp_path,
-            monkeypatch,
-            "ARIZE_API_KEY=fresh-key\nARIZE_SPACE_ID=intended-space\nARIZE_PROJECT_NAME=intended-project\n",
-        )
-        monkeypatch.setenv("ARIZE_API_KEY", "stale-key")
-        monkeypatch.setenv("ARIZE_SPACE_ID", "stale-space")
-        monkeypatch.setenv("ARIZE_PROJECT_NAME", "claude-code")
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            _, creds = prompt_backend()
-            project = prompt_project_name("fallback", "arize", {})
-
-        assert creds["api_key"] == "fresh-key"
-        assert creds["space_id"] == "intended-space"
-        assert project == "intended-project"
-
-    def test_env_still_used_when_file_lacks_the_key(self, tmp_path, monkeypatch):
-        """The file overrides only what it actually defines."""
-        from core.setup import prompt_backend
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_SPACE_ID=file-space\n")
-        monkeypatch.setenv("ARIZE_API_KEY", "env-key")
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            _, creds = prompt_backend()
-
-        assert creds["api_key"] == "env-key"
-        assert creds["space_id"] == "file-space"
-
-    def test_parses_export_quotes_and_comments(self, tmp_path, monkeypatch):
-        from core.setup import prompt_backend, prompt_project_name
-
-        _named_env(
-            tmp_path,
-            monkeypatch,
-            "# Arize credentials\n"
-            "\n"
-            'export ARIZE_API_KEY="quoted-key"\n'
-            "ARIZE_SPACE_ID='single-quoted'\n"
-            "ARIZE_PROJECT_NAME = spaced-out \n"
-            "MALFORMED_LINE\n",
-        )
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            _, creds = prompt_backend()
-            project = prompt_project_name("fallback", "arize", {})
-
-        assert creds["api_key"] == "quoted-key"
-        assert creds["space_id"] == "single-quoted"
-        assert project == "spaced-out"
-
-    def test_unrelated_keys_ignored(self, tmp_path, monkeypatch):
-        """An app's .env holds all sorts of things; only our keys are read."""
-        from core.setup import _dotenv_values
-
-        _named_env(tmp_path, monkeypatch, "OPENAI_API_KEY=sk-nope\nDATABASE_URL=postgres://x\nARIZE_SPACE_ID=space\n")
-
-        assert _dotenv_values() == {"ARIZE_SPACE_ID": "space"}
-
-    def test_dotenv_ignored_when_interactive(self, tmp_path, monkeypatch):
-        """Without the flag the wizard still asks, even with a .env sitting there."""
-        from core.setup import prompt_backend
-
-        monkeypatch.delenv("ARIZE_NONINTERACTIVE", raising=False)
-        _named_env(tmp_path, monkeypatch, "ARIZE_API_KEY=file-key\nARIZE_SPACE_ID=file-space\n")
-
-        with patch("builtins.input", side_effect=["2", "typed-space", ""]):
-            with patch("core.setup.getpass", return_value="typed-key"):
-                with patch.object(sys.stdout, "isatty", return_value=False):
-                    _, creds = prompt_backend()
-
-        assert creds["api_key"] == "typed-key"
-        assert creds["space_id"] == "typed-space"
-
-    def test_missing_file_is_not_an_error(self, capsys):
-        """No .env in the cwd is normal — only an *explicit* path must exist."""
-        from core.setup import _dotenv_values
-
-        assert _dotenv_values() == {}
-        assert "Reading configuration" not in capsys.readouterr().out
-
-    def test_unreadable_explicit_path_is_fatal(self, tmp_path, monkeypatch, capsys):
-        """A typo in ARIZE_ENV_FILE must not fall through to the environment.
-
-        Naming a file states where the credentials come from; ignoring it
-        silently installed with whatever happened to be in the environment.
-        """
-        from core.setup import _dotenv_values
-
-        monkeypatch.setenv("ARIZE_ENV_FILE", str(tmp_path / "typo.env"))
-
-        with pytest.raises(SystemExit) as excinfo:
-            _dotenv_values()
-
-        assert excinfo.value.code == 1
-        assert "ARIZE_ENV_FILE" in capsys.readouterr().err
-
-    def test_explicit_path_that_is_a_directory_is_fatal(self, tmp_path, monkeypatch):
-        from core.setup import _dotenv_values
-
-        monkeypatch.setenv("ARIZE_ENV_FILE", str(tmp_path))
-
-        with pytest.raises(SystemExit):
-            _dotenv_values()
-
-    @pytest.mark.parametrize(
-        ("target", "project_key"),
-        [("arize", "ARIZE_PROJECT_NAME"), ("phoenix", "PHOENIX_PROJECT"), ("phoenix", "PHOENIX_PROJECT_NAME")],
-    )
-    def test_project_name_file_beats_process_and_saved(self, tmp_path, monkeypatch, capsys, target, project_key):
-        from core.setup import prompt_project_name
-
-        path = _named_env(tmp_path, monkeypatch, f"{project_key}=from-file\n")
-        monkeypatch.setenv(project_key, "inherited-project")
-        config = {"harnesses": {"codex": {"project_name": "saved-project"}}}
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            with patch("subprocess.run") as run:
-                assert prompt_project_name("codex", target, config) == "from-file"
-        run.assert_not_called()
-        assert f"Project name: from-file (from {path})" in capsys.readouterr().out
-
-    def test_phoenix_primary_project_wins_file_alias(self, tmp_path, monkeypatch, capsys):
-        from core.setup import prompt_project_name
-
-        path = _named_env(tmp_path, monkeypatch, "PHOENIX_PROJECT=primary\nPHOENIX_PROJECT_NAME=alias\n")
-        assert prompt_project_name("codex", "phoenix", {}) == "primary"
-        assert f"Project name: primary (from {path})" in capsys.readouterr().out
-
-    @pytest.mark.parametrize(
-        ("target", "project_key", "expected"),
-        [
-            ("phoenix", "ARIZE_PROJECT_NAME", "codex"),
-            ("arize", "PHOENIX_PROJECT", "codex/dev@example.com"),
-            ("arize", "PHOENIX_PROJECT_NAME", "codex/dev@example.com"),
-        ],
-    )
-    def test_other_backend_project_file_is_ignored(self, tmp_path, monkeypatch, capsys, target, project_key, expected):
-        from core.setup import prompt_project_name
-
-        _named_env(tmp_path, monkeypatch, f"{project_key}=other-backend\n")
-        assert prompt_project_name("codex", target, {}, "dev@example.com") == expected
-        assert f"Project name: {expected} (from default)" in capsys.readouterr().out
-
-    def test_inline_comment_stripped(self, tmp_path, monkeypatch):
-        """`KEY=value # note` must not yield a value with the comment attached."""
-        from core.setup import prompt_backend
-
-        _named_env(
-            tmp_path,
-            monkeypatch,
-            "ARIZE_API_KEY=k # the key\nARIZE_SPACE_ID=space-abc # my main space\n",
-        )
-
-        with patch("builtins.input", side_effect=AssertionError("prompted")):
-            _, creds = prompt_backend()
-
-        assert creds["space_id"] == "space-abc"
-        assert creds["api_key"] == "k"
-
-    def test_tab_before_comment_stripped(self, tmp_path, monkeypatch):
-        from core.setup import _dotenv_values
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_SPACE_ID=space-abc\t# tabbed note\n")
-
-        assert _dotenv_values()["ARIZE_SPACE_ID"] == "space-abc"
-
-    def test_hash_in_quoted_value_preserved(self, tmp_path, monkeypatch):
-        """Quoting is the documented way to keep a literal '#'."""
-        from core.setup import _dotenv_values
-
-        _named_env(tmp_path, monkeypatch, 'ARIZE_PROJECT_NAME="has # hash"\n')
-
-        assert _dotenv_values()["ARIZE_PROJECT_NAME"] == "has # hash"
-
-    def test_hash_without_leading_space_is_kept(self, tmp_path, monkeypatch):
-        """A '#' with no preceding whitespace is part of the value, per dotenv."""
-        from core.setup import _dotenv_values
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_SPACE_ID=space#abc\n")
-
-        assert _dotenv_values()["ARIZE_SPACE_ID"] == "space#abc"
-
-    def test_unspaced_hash_is_part_of_the_value(self, tmp_path, monkeypatch):
-        """`#` only starts a comment when whitespace precedes it.
-
-        So `KEY=#nothing` is the literal value `#nothing`, consistent with
-        `KEY=abc#123` yielding `abc#123`. This is python-dotenv's rule and a
-        change from the hand-rolled parser, which returned "" here — worth
-        knowing, because `ARIZE_SPACE_ID=# TODO` now installs that string
-        instead of reporting a missing value.
-        """
-        from core.setup import _dotenv_values
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_SPACE_ID=#nothing here\nARIZE_API_KEY=k\n")
-
-        assert _dotenv_values()["ARIZE_SPACE_ID"] == "#nothing here"
-
-    @pytest.mark.parametrize(
-        "body,expected",
-        [
-            ("ARIZE_API_KEY=abc123", "abc123"),
-            ("export ARIZE_API_KEY=abc123", "abc123"),
-            ('ARIZE_API_KEY="abc123"', "abc123"),
-            ("ARIZE_API_KEY='abc123'", "abc123"),
-            ("ARIZE_API_KEY=abc123 # my key", "abc123"),
-            ("ARIZE_API_KEY=abc\t# my key", "abc"),
-            ('ARIZE_API_KEY="abc#123"', "abc#123"),
-            ("ARIZE_API_KEY=abc#123", "abc#123"),
-            ("ARIZE_API_KEY=a=b=c", "a=b=c"),
-            ("   ARIZE_API_KEY=abc123   ", "abc123"),
-            ("ARIZE_API_KEY = abc123", "abc123"),
-            ("ARIZE_API_KEY=abc123\r", "abc123"),
-            ("ARIZE_API_KEY=first\nARIZE_API_KEY=second", "second"),
-            ("ARIZE_API_KEY=$HOME", "$HOME"),
-            ('ARIZE_API_KEY=ab"cd', 'ab"cd'),
-            ("ARIZE_API_KEY=", ""),
-        ],
-    )
-    def test_matches_reference_dotenv_semantics(self, tmp_path, body, expected):
-        """Each case was checked against python-dotenv's dotenv_values.
-
-        The parser is hand-rolled because the package ships with zero runtime
-        dependencies, and adding one would also have to be bundled for the
-        offline install. So the behaviour is pinned here instead. The one
-        deliberate divergence is that python-dotenv expands ``\\n`` inside
-        double quotes; none of the keys read here want a newline.
-        """
-        from core.setup import _parse_dotenv
-
-        path = tmp_path / "ref.env"
-        path.write_text(body + "\n")
-
-        assert _parse_dotenv(path).get("ARIZE_API_KEY") == expected
-
-    @pytest.mark.parametrize(
-        "body",
-        ['ARIZE_API_KEY="abc123', "ARIZE_API_KEY='abc123", "ARIZE_API_KEY=\"abc123'"],
-    )
-    def test_unbalanced_quote_is_fatal(self, tmp_path, body, capsys):
-        """It used to yield the value with the stray quote still attached.
-
-        `ARIZE_API_KEY="abc` became `"abc` — a credential that reports as found
-        and then fails authentication with nothing pointing at the typo.
-        python-dotenv rejects these lines; we stop, because the file was named
-        explicitly and a corrupted credential is worse than a missing one.
-        """
-        from core.setup import _parse_dotenv
-
-        path = tmp_path / "bad.env"
-        path.write_text(body + "\n")
-
-        with pytest.raises(SystemExit) as exc:
-            _parse_dotenv(path)
-
-        assert exc.value.code == 1
-        assert "unbalanced" in capsys.readouterr().err
-
-    def test_backslash_n_expands_in_double_quotes(self, tmp_path):
-        """python-dotenv expands escapes inside double quotes; single quotes don't.
-
-        None of the nine keys read here want a newline, so this is not useful —
-        it is simply what a standard parser does, inherited rather than chosen.
-        """
-        from core.setup import _parse_dotenv
-
-        dq = tmp_path / "dq.env"
-        dq.write_text('ARIZE_API_KEY="a\\nb"\n')
-        assert _parse_dotenv(dq)["ARIZE_API_KEY"] == "a\nb"
-
-        sq = tmp_path / "sq.env"
-        sq.write_text("ARIZE_API_KEY='a\\nb'\n")
-        assert _parse_dotenv(sq)["ARIZE_API_KEY"] == "a\\nb"
-
-    def test_reports_source_per_value(self, tmp_path, monkeypatch, capsys):
-        """Mixed sources must be visible: which value came from where."""
-        from core.setup import prompt_backend
-
-        _named_env(tmp_path, monkeypatch, "ARIZE_API_KEY=fresh-key\n")
+        monkeypatch.setenv("ARIZE_API_KEY", "secret-key")
         monkeypatch.setenv("ARIZE_SPACE_ID", "space-from-env")
-
         with patch("builtins.input", side_effect=AssertionError("prompted")):
             prompt_backend()
-
         out = capsys.readouterr().out
-        assert "$ARIZE_SPACE_ID" in out
-        assert str(tmp_path / "creds.env") in out
-        assert "fresh-key" not in out
+        assert "space ID: space-from-env (from $ARIZE_SPACE_ID)" in out
+        assert "API key: found (from $ARIZE_API_KEY)" in out
+        assert "secret-key" not in out
 
 
 class TestWriteConfig:

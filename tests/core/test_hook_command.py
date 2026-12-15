@@ -7,7 +7,7 @@ import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List
+from typing import Callable, Dict, Iterator, List, Optional
 
 import pytest
 
@@ -25,7 +25,7 @@ from core.setup import (
     registered_command_path,
     runner,
 )
-from tests.core.test_cli_commands import ARIZE_CREDS, _home, _write_creds
+from tests.core.test_cli_commands import ARIZE_CREDS, _home, creds_env
 
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="runs the installers against POSIX config paths")
 
@@ -514,11 +514,11 @@ def link_home(tmp_path):
     return home, link
 
 
-def _harness_cli(home: Path, link: Path, *args: str) -> "object":
+def _harness_cli(home: Path, link: Path, *args: str, creds: Optional[Dict[str, str]] = None) -> "object":
     """Run ``arize-harness`` through the link, so setup registers the link."""
     from tests.core.test_cli_commands import _run
 
-    return _run(home, [str(link), *args], ARIZE_ENV_FILE=str(home / "creds.env"))
+    return _run(home, [str(link), *args], **(creds_env() if creds is None else creds))
 
 
 @POSIX_ONLY
@@ -527,11 +527,11 @@ class TestInstallers:
     def test_migrates_old_entries_keeps_others_and_is_idempotent(self, name, link_home):
         home, link = link_home
         harness = HARNESSES[name]
-        _write_creds(home, ARIZE_CREDS + "ARIZE_BACKEND=arize\n")
+        creds = creds_env(ARIZE_CREDS + "ARIZE_BACKEND=arize\n")
         harness.seed(home, home)
         files = harness.files(home, home)
 
-        first = _harness_cli(home, link, "setup", name, "--non-interactive")
+        first = _harness_cli(home, link, "setup", name, "--non-interactive", creds=creds)
         assert first.returncode == 0, first.stdout + first.stderr
         after_one = _snapshot(home)
 
@@ -554,14 +554,14 @@ class TestInstallers:
             assert not any(isinstance(p, dict) and p["path"].endswith("tracing/claude_code") for p in plugins)
             assert len(ours) == len(set(map(str, ours)))
 
-        second = _harness_cli(home, link, "setup", name, "--non-interactive")
+        second = _harness_cli(home, link, "setup", name, "--non-interactive", creds=creds)
         assert second.returncode == 0, second.stdout + second.stderr
         assert _snapshot(home) == after_one
 
-        status = _harness_cli(home, link, "status", "--json")
+        status = _harness_cli(home, link, "status", "--json", creds=creds)
         assert status.returncode == 0, status.stdout + status.stderr
 
-        gone = _harness_cli(home, link, "uninstall", name)
+        gone = _harness_cli(home, link, "uninstall", name, creds=creds)
         assert gone.returncode == 0, gone.stdout + gone.stderr
         left = [v for f in files for v in _commands(f)]
         assert not any(is_our_hook_command(v, name) for v in left), left
@@ -572,7 +572,6 @@ class TestInstallers:
 
     def test_status_not_registered_once_the_command_is_gone(self, name, link_home):
         home, link = link_home
-        _write_creds(home)
         result = _harness_cli(home, link, "setup", name, "--non-interactive")
         assert result.returncode == 0, result.stdout + result.stderr
         real = link.resolve()
@@ -605,9 +604,9 @@ class TestApostropheInPath:
         link = home / "o'brien" / "bin" / "arize-harness"
         link.parent.mkdir(parents=True)
         link.symlink_to(old_link.resolve())
-        _write_creds(home, ARIZE_CREDS + "ARIZE_BACKEND=arize\n")
+        creds = creds_env(ARIZE_CREDS + "ARIZE_BACKEND=arize\n")
 
-        first = _harness_cli(home, link, "setup", "copilot", "--non-interactive")
+        first = _harness_cli(home, link, "setup", "copilot", "--non-interactive", creds=creds)
         assert first.returncode == 0, first.stdout + first.stderr
         hooks = home / ".github" / "hooks" / "hooks.json"
         assert "o''brien" in hooks.read_text()
@@ -617,7 +616,7 @@ class TestApostropheInPath:
         assert item["registered"] is True, item
         assert not item.get("missing_command"), item
 
-        second = _harness_cli(home, link, "setup", "copilot", "--non-interactive")
+        second = _harness_cli(home, link, "setup", "copilot", "--non-interactive", creds=creds)
         assert second.returncode == 0, second.stdout + second.stderr
         assert _snapshot(home) == after_one
 
@@ -631,7 +630,6 @@ class TestJsoncComments:
     )
     def test_quote_in_a_comment_does_not_hide_the_registration(self, link_home, comment):
         home, link = link_home
-        _write_creds(home)
         result = _harness_cli(home, link, "setup", "devin", "--non-interactive")
         assert result.returncode == 0, result.stdout + result.stderr
         config = home / ".config" / "devin" / "config.json"
@@ -650,7 +648,6 @@ class TestJsoncComments:
 class TestCodexForeignNotify:
     def test_setup_fails_and_leaves_the_users_notify(self, link_home):
         home, link = link_home
-        _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         result = _harness_cli(home, link, "setup", "codex", "--non-interactive")
@@ -668,13 +665,13 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = creds_env()
         (home / ".codex" / "config.toml").write_text('notify = ["notify-send", "codex"]\n')
         result = _run(
             home,
             [str(link), "setup"],
             "codex,cursor\n",
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_NONINTERACTIVE="1",
         )
         assert result.returncode == 1, result.stdout + result.stderr
@@ -688,14 +685,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, _link = link_home
-        _write_creds(home)
+        creds = creds_env()
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         before = config.read_bytes()
         result = _run(
             home,
             [sys.executable, "-m", "tracing.codex.install", "install"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_NONINTERACTIVE="1",
         )
         assert result.returncode == 1, result.stdout + result.stderr
@@ -707,14 +704,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = creds_env()
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         before = config.read_bytes()
         result = _run(
             home,
             [str(link), "setup", "codex", "--non-interactive"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_DRY_RUN="true",
         )
         assert result.returncode != 0, result.stdout + result.stderr
@@ -727,14 +724,14 @@ class TestCodexForeignNotify:
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
-        _write_creds(home)
+        creds = creds_env()
         config = home / ".codex" / "config.toml"
         config.write_text(f"notify = {json.dumps([link.as_posix(), 'hook', 'codex', 'notify'])}\n" if ours else "")
         before = _snapshot(home)
         result = _run(
             home,
             [str(link), "setup", "codex", "--non-interactive"],
-            ARIZE_ENV_FILE=str(home / "creds.env"),
+            **creds,
             ARIZE_DRY_RUN="true",
         )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -744,7 +741,6 @@ class TestCodexForeignNotify:
     def test_flat_legacy_hook_entries_are_removed(self, link_home):
         """The old skill's ``[[hooks.<Event>]]`` entries with their own ``command``."""
         home, link = link_home
-        _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text(
             f'[[hooks.Stop]]\ncommand = ["{_old(home, "arize-hook-codex-stop")}"]\n'
@@ -763,7 +759,6 @@ class TestCodexForeignNotify:
 
     def test_old_command_appended_to_the_users_list_is_removed(self, link_home):
         home, link = link_home
-        _write_creds(home)
         config = home / ".codex" / "config.toml"
         config.write_text(f'notify = ["notify-send", "{_old(home, "arize-hook-codex-notify")}"]\n')
         result = _harness_cli(home, link, "setup", "codex", "--non-interactive")
