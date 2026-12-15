@@ -504,3 +504,41 @@ class TestCli:
         out = capsys.readouterr().out
         assert "super-secret-key" not in out
         assert "API key:  present" in out
+
+
+class TestTracingToggle:
+    """The settings/<harness>.json toggle in status output."""
+
+    @pytest.fixture
+    def settings_dir(self, status_paths, tmp_path, monkeypatch):
+        import core.constants as c
+
+        _write_config(status_paths, {"harnesses": {"cursor": {"target": "phoenix", "endpoint": "http://x"}}})
+        monkeypatch.setattr(c, "SETTINGS_DIR", tmp_path / "settings")
+        return tmp_path / "settings"
+
+    def _report(self):
+        import core.setup.status as status_mod
+
+        status = status_mod.collect_status()
+        return status["harnesses"][0]["tracing"], status_mod._format_human(status)
+
+    def test_missing_file_reports_default_on(self, settings_dir):
+        tracing, text = self._report()
+        assert tracing == {"state": "missing", "enabled": None, "path": str(settings_dir / "cursor.json")}
+        assert "tracing:  on (default; no setting in" in text
+
+    @pytest.mark.parametrize("value, word", [(True, "on"), (False, "off")])
+    def test_file_value_reported(self, settings_dir, value, word):
+        settings_dir.mkdir()
+        (settings_dir / "cursor.json").write_text(json.dumps({"trace_enabled": value}))
+        tracing, text = self._report()
+        assert (tracing["state"], tracing["enabled"]) == ("file", value)
+        assert f"tracing:  {word} ({settings_dir / 'cursor.json'})" in text
+
+    def test_unreadable_file_is_not_guessed(self, settings_dir):
+        settings_dir.mkdir()
+        (settings_dir / "cursor.json").write_text("{broken")
+        tracing, text = self._report()
+        assert (tracing["state"], tracing["enabled"]) == ("unreadable", None)
+        assert "tracing:  unreadable, treated as off" in text

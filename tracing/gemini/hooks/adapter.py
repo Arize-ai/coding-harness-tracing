@@ -93,8 +93,8 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def check_requirements() -> bool:
-    """Return True if env.trace_enabled is True. Create STATE_DIR if so."""
-    if not env.trace_enabled:
+    """Return True if env.trace_enabled(SERVICE_NAME) is True. Create STATE_DIR if so."""
+    if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     return True

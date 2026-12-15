@@ -34,8 +34,8 @@ redirect_stderr_to_log_file()
 
 
 def check_requirements() -> bool:
-    """Return True if env.trace_enabled is True. Create STATE_DIR if so."""
-    if not env.trace_enabled:
+    """Return True if env.trace_enabled(SERVICE_NAME) is True. Create STATE_DIR if so."""
+    if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     return True

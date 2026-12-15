@@ -30,6 +30,9 @@ LOG_DIR = BASE_DIR / "logs"
 BIN_DIR = BASE_DIR / "bin"
 VENV_DIR = BASE_DIR / "venv"
 
+# --- Per-harness settings (settings/<harness>.json) ---
+SETTINGS_DIR = BASE_DIR / "settings"
+
 # --- Per-harness state ---
 STATE_BASE_DIR = BASE_DIR / "state"
 

@@ -32,9 +32,13 @@ class _Env:
     Property reads are live (not cached) so tests can monkeypatch os.environ.
     """
 
-    @property
-    def trace_enabled(self) -> bool:
-        return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
+    def trace_enabled(self, harness: str) -> bool:
+        """ARIZE_TRACE_ENABLED env var > settings/<harness>.json ``trace_enabled`` > True."""
+        raw = os.environ.get("ARIZE_TRACE_ENABLED")
+        if raw is not None:
+            return raw.lower() == "true"
+        value, state = trace_setting(harness)
+        return state != "unreadable" and value is not False
 
     @property
     def project_name(self) -> str:
@@ -256,6 +260,35 @@ class _Env:
 
 
 env = _Env()
+
+
+def trace_settings_path(harness: str) -> Path:
+    from core import constants
+
+    return constants.SETTINGS_DIR / f"{harness}.json"
+
+
+def trace_setting(harness: str) -> tuple[Optional[bool], str]:
+    """Read ``trace_enabled`` from settings/<harness>.json.
+
+    Returns (value, state): (None, "missing") with no file or key, (None, "unreadable")
+    when the file or value is unusable, else (value, "file").
+    """
+    path = trace_settings_path(harness)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if not isinstance(data, dict):
+        return None, "unreadable"
+    if "trace_enabled" not in data:
+        return None, "missing"
+    value = data["trace_enabled"]
+    if not isinstance(value, bool):
+        return None, "unreadable"
+    return value, "file"
 
 
 def redact_content(allowed: bool, content: str) -> str:

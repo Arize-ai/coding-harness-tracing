@@ -25,7 +25,7 @@ import json5
 
 import core.config as _config
 import core.setup as _setup
-from core.common import harness_settings
+from core.common import harness_settings, trace_setting, trace_settings_path
 from core.config import load_config
 from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
@@ -228,6 +228,12 @@ def _registration_state(harness: str) -> tuple:
     return (True, str(found[0][0]), None)
 
 
+def _tracing_state(harness: str) -> dict:
+    """The settings-file toggle only; a harness's own env (e.g. Claude Code's settings.json) is not visible here."""
+    value, state = trace_setting(harness)
+    return {"state": state, "enabled": value, "path": str(trace_settings_path(harness))}
+
+
 def collect_status() -> dict:
     """Build the full status payload. Contains no secrets."""
     system_file = Path(_config.SYSTEM_CONFIG_FILE)
@@ -266,6 +272,7 @@ def collect_status() -> dict:
             "registration_path": path,
             "missing_command": missing,
             "unparsable_file": unparsable,
+            "tracing": _tracing_state(name),
         }
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
@@ -356,6 +363,14 @@ def _format_human(status: dict) -> str:
             lines.append(f"    space:    {item['space_id']}")
         lines.append(f"    API key:  {'present' if item['api_key_present'] else 'MISSING'}")
         lines.append(f"    hooks:    {reg}" + (f" ({item['registration_path']})" if item["registration_path"] else ""))
+        tracing = item.get("tracing")
+        if tracing:
+            if tracing["state"] == "file":
+                lines.append(f"    tracing:  {'on' if tracing['enabled'] else 'off'} ({tracing['path']})")
+            elif tracing["state"] == "missing":
+                lines.append(f"    tracing:  on (default; no setting in {tracing['path']})")
+            else:
+                lines.append(f"    tracing:  unreadable, treated as off ({tracing['path']})")
         if item.get("missing_command"):
             lines.append(f"    missing:  {item['missing_command']} does not exist")
         if item.get("unparsable_file"):

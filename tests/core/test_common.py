@@ -989,6 +989,56 @@ class TestLoggingFlagPrecedence:
         assert env.log_tool_content is True
 
 
+class TestTraceEnabled:
+    """ARIZE_TRACE_ENABLED env var > settings/<harness>.json > True."""
+
+    @pytest.fixture(autouse=True)
+    def _settings_dir(self, tmp_path, monkeypatch):
+        import core.constants as c
+
+        monkeypatch.delenv("ARIZE_TRACE_ENABLED", raising=False)
+        monkeypatch.setattr(c, "SETTINGS_DIR", tmp_path / "settings")
+        return tmp_path / "settings"
+
+    def _write(self, settings_dir, text, harness="cursor"):
+        settings_dir.mkdir(exist_ok=True)
+        (settings_dir / f"{harness}.json").write_text(text)
+
+    def test_default_true_without_file(self):
+        assert env.trace_enabled("cursor") is True
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_file_value(self, _settings_dir, value):
+        self._write(_settings_dir, json.dumps({"trace_enabled": value}))
+        assert env.trace_enabled("cursor") is value
+
+    def test_file_is_per_harness(self, _settings_dir):
+        self._write(_settings_dir, json.dumps({"trace_enabled": False}), harness="gemini")
+        assert env.trace_enabled("gemini") is False
+        assert env.trace_enabled("cursor") is True
+
+    def test_key_absent_is_default_true(self, _settings_dir):
+        self._write(_settings_dir, json.dumps({"other": 1}))
+        assert env.trace_enabled("cursor") is True
+
+    @pytest.mark.parametrize("text", ["{not json", "[]", json.dumps({"trace_enabled": "false"})])
+    def test_unreadable_file_is_off(self, _settings_dir, text):
+        self._write(_settings_dir, text)
+        assert env.trace_enabled("cursor") is False
+
+    @pytest.mark.parametrize("raw, expected", [("true", True), ("TRUE", True), ("false", False), ("0", False)])
+    def test_env_overrides_file(self, _settings_dir, monkeypatch, raw, expected):
+        self._write(_settings_dir, json.dumps({"trace_enabled": not expected}))
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
+        assert env.trace_enabled("cursor") is expected
+
+    def test_read_live(self, _settings_dir):
+        self._write(_settings_dir, json.dumps({"trace_enabled": True}))
+        assert env.trace_enabled("cursor") is True
+        self._write(_settings_dir, json.dumps({"trace_enabled": False}))
+        assert env.trace_enabled("cursor") is False
+
+
 # ── send_span tests ──────────────────────────────────────────────────────
 
 

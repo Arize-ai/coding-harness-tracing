@@ -652,7 +652,7 @@ def state_cleanup_generation(gen_id: str) -> None:
 
 def check_requirements() -> bool:
     """Check tracing enabled, ensure state directory exists."""
-    if not env.trace_enabled:
+    if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     return True

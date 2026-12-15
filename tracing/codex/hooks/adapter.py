@@ -50,4 +50,4 @@ def load_env_file(path: Path) -> None:
 
 def check_requirements() -> bool:
     """Return True if tracing is enabled. Hooks should early-return on False."""
-    return bool(env.trace_enabled)
+    return env.trace_enabled(SERVICE_NAME)
