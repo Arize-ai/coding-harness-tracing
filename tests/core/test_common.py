@@ -1037,6 +1037,41 @@ class TestTraceEnabled:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
         assert env.trace_enabled("cursor") is expected
 
+    @pytest.mark.parametrize("raw, expected", [(None, True), ("true", True), ("false", False)])
+    def test_missing_file_is_seeded_from_env(self, _settings_dir, monkeypatch, raw, expected):
+        if raw is not None:
+            monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
+        assert env.trace_enabled("cursor") is expected
+        assert json.loads((_settings_dir / "cursor.json").read_text()) == {"trace_enabled": expected}
+        assert [p.name for p in _settings_dir.iterdir()] == ["cursor.json"]
+
+    def test_seeded_file_wins_over_later_env(self, monkeypatch):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        assert env.trace_enabled("cursor") is True
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert env.trace_enabled("cursor") is True
+
+    def test_file_without_key_is_not_rewritten(self, _settings_dir):
+        self._write(_settings_dir, json.dumps({"other": 1}))
+        assert env.trace_enabled("cursor") is True
+        assert json.loads((_settings_dir / "cursor.json").read_text()) == {"other": 1}
+
+    def test_seed_never_replaces_existing_file(self, _settings_dir):
+        from core.common import seed_trace_setting
+
+        self._write(_settings_dir, json.dumps({"trace_enabled": False}))
+        assert seed_trace_setting("cursor", True) is False
+        assert json.loads((_settings_dir / "cursor.json").read_text()) == {"trace_enabled": False}
+
+    def test_unwritable_settings_dir_still_resolves(self, tmp_path, monkeypatch):
+        import core.constants as c
+
+        blocker = tmp_path / "blocker"
+        blocker.write_text("")
+        monkeypatch.setattr(c, "SETTINGS_DIR", blocker / "settings")
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert env.trace_enabled("cursor") is False
+
     def test_env_used_when_key_absent(self, _settings_dir, monkeypatch):
         self._write(_settings_dir, json.dumps({"other": 1}))
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")

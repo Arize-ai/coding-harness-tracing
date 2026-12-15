@@ -54,6 +54,8 @@ def isolate_config(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("core.config.CONFIG_FILE", tmp_path / "no-such-config.json")
     monkeypatch.setattr("core.config.SYSTEM_CONFIG_FILE", tmp_path / "no-such-system-config.json")
+    # Hooks create settings/<harness>.json on first read; keep that out of the real home.
+    monkeypatch.setattr("core.constants.SETTINGS_DIR", tmp_path / "settings")
     env.invalidate_caches()
     yield
     env.invalidate_caches()

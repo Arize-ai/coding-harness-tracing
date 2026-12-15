@@ -33,13 +33,19 @@ class _Env:
     """
 
     def trace_enabled(self, harness: str) -> bool:
-        """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off."""
+        """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off.
+
+        With no file, writes the env-derived value to it so the file is the source from then on.
+        """
         value, state = trace_setting(harness)
         if state == "file":
             return bool(value)
         if state == "unreadable":
             return False
-        return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
+        enabled = os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
+        if not trace_settings_path(harness).exists():
+            seed_trace_setting(harness, enabled)
+        return enabled
 
     @property
     def project_name(self) -> str:
@@ -290,6 +296,28 @@ def trace_setting(harness: str) -> tuple[Optional[bool], str]:
     if not isinstance(value, bool):
         return None, "unreadable"
     return value, "file"
+
+
+def seed_trace_setting(harness: str, enabled: bool) -> bool:
+    """Create settings/<harness>.json with ``trace_enabled``; never replaces an existing file.
+
+    Returns True if this call created it. Errors are swallowed so a hook never fails over it.
+    """
+    path = trace_settings_path(harness)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"trace_enabled": enabled}) + "\n", encoding="utf-8")
+        # link() fails if the file appeared meanwhile, and readers never see a partial file.
+        os.link(tmp, path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def redact_content(allowed: bool, content: str) -> str:
