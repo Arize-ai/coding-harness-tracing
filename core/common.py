@@ -33,12 +33,13 @@ class _Env:
     """
 
     def trace_enabled(self, harness: str) -> bool:
-        """ARIZE_TRACE_ENABLED env var > settings/<harness>.json ``trace_enabled`` > True."""
-        raw = os.environ.get("ARIZE_TRACE_ENABLED")
-        if raw is not None:
-            return raw.lower() == "true"
+        """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off."""
         value, state = trace_setting(harness)
-        return state != "unreadable" and value is not False
+        if state == "file":
+            return bool(value)
+        if state == "unreadable":
+            return False
+        return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
 
     @property
     def project_name(self) -> str:

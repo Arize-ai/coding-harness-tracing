@@ -990,7 +990,7 @@ class TestLoggingFlagPrecedence:
 
 
 class TestTraceEnabled:
-    """ARIZE_TRACE_ENABLED env var > settings/<harness>.json > True."""
+    """settings/<harness>.json > ARIZE_TRACE_ENABLED env var > True."""
 
     @pytest.fixture(autouse=True)
     def _settings_dir(self, tmp_path, monkeypatch):
@@ -1026,11 +1026,26 @@ class TestTraceEnabled:
         self._write(_settings_dir, text)
         assert env.trace_enabled("cursor") is False
 
+    @pytest.mark.parametrize("value", [True, False])
+    def test_file_overrides_env(self, _settings_dir, monkeypatch, value):
+        self._write(_settings_dir, json.dumps({"trace_enabled": value}))
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false" if value else "true")
+        assert env.trace_enabled("cursor") is value
+
     @pytest.mark.parametrize("raw, expected", [("true", True), ("TRUE", True), ("false", False), ("0", False)])
-    def test_env_overrides_file(self, _settings_dir, monkeypatch, raw, expected):
-        self._write(_settings_dir, json.dumps({"trace_enabled": not expected}))
+    def test_env_used_without_file(self, monkeypatch, raw, expected):
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
         assert env.trace_enabled("cursor") is expected
+
+    def test_env_used_when_key_absent(self, _settings_dir, monkeypatch):
+        self._write(_settings_dir, json.dumps({"other": 1}))
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert env.trace_enabled("cursor") is False
+
+    def test_unreadable_file_is_off_even_with_env_true(self, _settings_dir, monkeypatch):
+        self._write(_settings_dir, "{broken")
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        assert env.trace_enabled("cursor") is False
 
     def test_read_live(self, _settings_dir):
         self._write(_settings_dir, json.dumps({"trace_enabled": True}))
