@@ -335,7 +335,7 @@ Most settings live in `.arize/harness/config.json`, but a small set of env vars 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ARIZE_TRACE_ENABLED` | `true` | Toggle for Claude Code and Codex (set in their own config). For every other harness, `~/.arize/harness/settings/<harness>.json` (`{"trace_enabled": false}`) is the toggle and this variable is only used when that file does not set it; an unreadable file turns tracing off. |
+| `ARIZE_TRACE_ENABLED` | `true` | Claude Code and Codex read it only from `~/.claude/settings.json` (`env`) and `~/.codex/arize-env.sh`; the shell environment does not affect them. For every other harness, `~/.arize/harness/settings/<harness>.json` (`{"trace_enabled": false}`) is the toggle and this variable is only used when that file does not set it; an unreadable file turns tracing off. |
 | `ARIZE_VERBOSE` | `false` | Enables `[arize] ...` log lines in `~/.arize/harness/logs/<harness>.log`. Errors are always logged; verbose adds routine activity (hook fires, span emits, state transitions). |
 | `ARIZE_DRY_RUN` | `false` | Build spans but skip the backend send. Useful for confirming hook wiring without writing data. |
 | `ARIZE_USER_ID` | — | Attached to every span as `user.id`. Mirrors the `user_id` field in `config.json`; env wins if both are set. |

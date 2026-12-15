@@ -1059,18 +1059,51 @@ class TestTraceEnabled:
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
         assert env.trace_enabled("cursor") is True
 
+    @staticmethod
+    def _own_config(harness, raw):
+        from core import common
+
+        if harness == "claude-code":
+            text = json.dumps({"env": {"ARIZE_TRACE_ENABLED": raw}})
+            common._claude_settings_file().write_text(text)
+        else:
+            common._codex_env_file().write_text(f"export ARIZE_TRACE_ENABLED={raw}\n")
+
     @pytest.mark.parametrize("harness", ["claude-code", "codex"])
-    @pytest.mark.parametrize("raw, expected", [(None, True), ("true", True), ("false", False), ("", False)])
-    def test_claude_and_codex_use_env_only(self, _settings_dir, monkeypatch, harness, raw, expected):
-        self._write(_settings_dir, json.dumps({"trace_enabled": not expected}), harness=harness)
-        if raw is not None:
-            monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
+    @pytest.mark.parametrize("raw, expected", [("true", True), ("TRUE", True), ("false", False), ("", False)])
+    def test_claude_and_codex_read_their_own_config(self, monkeypatch, harness, raw, expected):
+        self._own_config(harness, raw)
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false" if expected else "true")
         assert env.trace_enabled(harness) is expected
 
     @pytest.mark.parametrize("harness", ["claude-code", "codex"])
-    def test_claude_and_codex_never_seed(self, _settings_dir, harness):
-        env.trace_enabled(harness)
+    def test_claude_and_codex_ignore_env_and_default_on(self, _settings_dir, monkeypatch, harness):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert env.trace_enabled(harness) is True
         assert not _settings_dir.exists()
+
+    def test_codex_last_assignment_wins_and_comments_ignored(self):
+        from core import common
+
+        common._codex_env_file().write_text(
+            "# ARIZE_TRACE_ENABLED=true\nexport ARIZE_TRACE_ENABLED=true\nARIZE_TRACE_ENABLED='false'\n"
+        )
+        assert env.trace_enabled("codex") is False
+
+    def test_claude_settings_without_key_is_on(self):
+        from core import common
+
+        common._claude_settings_file().write_text(json.dumps({"env": {"OTHER": "x"}}))
+        assert env.trace_enabled("claude-code") is True
+
+    @pytest.mark.parametrize(
+        "text", ["{broken", "[]", json.dumps({"env": []}), json.dumps({"env": {"ARIZE_TRACE_ENABLED": True}})]
+    )
+    def test_unreadable_claude_settings_is_off(self, text):
+        from core import common
+
+        common._claude_settings_file().write_text(text)
+        assert env.trace_enabled("claude-code") is False
 
     def test_file_without_key_is_not_rewritten(self, _settings_dir):
         self._write(_settings_dir, json.dumps({"other": 1}))

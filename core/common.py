@@ -35,17 +35,17 @@ class _Env:
     def trace_enabled(self, harness: str) -> bool:
         """settings/<harness>.json ``trace_enabled`` > ARIZE_TRACE_ENABLED env var > True; an unreadable file is off.
 
-        Claude Code and Codex use only the env var, which their own configs set. With no file and no
-        env var, writes ``true`` to the file so it is the source from then on.
+        Claude Code and Codex read ARIZE_TRACE_ENABLED from their own config file instead, with no env
+        fallback. With no file and no env var, writes ``true`` to settings/<harness>.json.
         """
-        raw = os.environ.get("ARIZE_TRACE_ENABLED")
-        if harness in ENV_ONLY_TRACE_HARNESSES:
-            return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
         value, state = trace_setting(harness)
         if state == "file":
             return bool(value)
         if state == "unreadable":
             return False
+        if harness in OWN_CONFIG_TRACE_HARNESSES:
+            return True
+        raw = os.environ.get("ARIZE_TRACE_ENABLED")
         if raw is not None:
             return raw.lower() == "true"
         if not trace_settings_path(harness).exists():
@@ -275,22 +275,77 @@ env = _Env()
 
 
 # Their installers write ARIZE_TRACE_ENABLED into the harness's own config, which stays the toggle.
-ENV_ONLY_TRACE_HARNESSES = frozenset({"claude-code", "codex"})
+OWN_CONFIG_TRACE_HARNESSES = frozenset({"claude-code", "codex"})
+
+
+def _claude_settings_file() -> Path:
+    from tracing.claude_code.constants import SETTINGS_FILE
+
+    return SETTINGS_FILE
+
+
+def _codex_env_file() -> Path:
+    from tracing.codex.constants import get_codex_home
+
+    return get_codex_home() / "arize-env.sh"
 
 
 def trace_settings_path(harness: str) -> Path:
+    """settings/<harness>.json, or the harness's own config for Claude Code and Codex."""
+    if harness == "claude-code":
+        return _claude_settings_file()
+    if harness == "codex":
+        return _codex_env_file()
     from core import constants
 
     return constants.SETTINGS_DIR / f"{harness}.json"
 
 
+def _own_config_toggle(harness: str, text: str) -> tuple[Optional[bool], str]:
+    """ARIZE_TRACE_ENABLED from ~/.claude/settings.json ``env`` or the last assignment in arize-env.sh."""
+    raw: object = None
+    if harness == "claude-code":
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None, "unreadable"
+        block = data.get("env")
+        if block is None:
+            return None, "missing"
+        if not isinstance(block, dict):
+            return None, "unreadable"
+        raw = block.get("ARIZE_TRACE_ENABLED")
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export ") :]
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "ARIZE_TRACE_ENABLED":
+                raw = value.strip().strip("\"'")
+    if raw is None:
+        return None, "missing"
+    if not isinstance(raw, str):
+        return None, "unreadable"
+    return raw.lower() == "true", "file"
+
+
 def trace_setting(harness: str) -> tuple[Optional[bool], str]:
-    """Read ``trace_enabled`` from settings/<harness>.json.
+    """Read the toggle from the file trace_settings_path() names.
 
     Returns (value, state): (None, "missing") with no file or key, (None, "unreadable")
     when the file or value is unusable, else (value, "file").
     """
-    path = trace_settings_path(harness)
+    try:
+        path = trace_settings_path(harness)
+    except (OSError, ValueError, RuntimeError):
+        return None, "unreadable"
+    if harness in OWN_CONFIG_TRACE_HARNESSES:
+        try:
+            return _own_config_toggle(harness, path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None, "missing"
+        except (OSError, ValueError):
+            return None, "unreadable"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:

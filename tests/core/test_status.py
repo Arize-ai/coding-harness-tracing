@@ -525,17 +525,26 @@ class TestTracingToggle:
 
     def test_missing_file_reports_env_fallback(self, settings_dir):
         tracing, text = self._report()
-        assert tracing == {"state": "missing", "enabled": None, "path": str(settings_dir / "cursor.json")}
+        assert tracing == {
+            "state": "missing",
+            "enabled": None,
+            "path": str(settings_dir / "cursor.json"),
+            "fallback": True,
+        }
         assert "(falls back to ARIZE_TRACE_ENABLED, else on)" in text
         assert not settings_dir.exists()
 
-    def test_claude_code_reports_env_only(self, status_paths, settings_dir):
+    def test_claude_code_reports_its_own_config(self, status_paths, settings_dir):
         import core.setup.status as status_mod
+        from core import common
 
         _write_config(status_paths, {"harnesses": {"claude-code": {"target": "phoenix", "endpoint": "http://x"}}})
+        path = common._claude_settings_file()
         status = status_mod.collect_status()
-        assert status["harnesses"][0]["tracing"]["state"] == "env_only"
-        assert "tracing:  set by ARIZE_TRACE_ENABLED in the harness's own config" in status_mod._format_human(status)
+        assert status["harnesses"][0]["tracing"]["fallback"] is False
+        assert f"tracing:  not set in {path} (default on)" in status_mod._format_human(status)
+        path.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        assert f"tracing:  off ({path})" in status_mod._format_human(status_mod.collect_status())
 
     @pytest.mark.parametrize("value, word", [(True, "on"), (False, "off")])
     def test_file_value_reported(self, settings_dir, value, word):

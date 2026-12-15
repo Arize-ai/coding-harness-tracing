@@ -76,5 +76,7 @@ class TestCheckRequirements:
         assert adapter.check_requirements() is True
 
     def test_disabled_returns_false(self, monkeypatch):
-        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        from core import common
+
+        common._codex_env_file().write_text("export ARIZE_TRACE_ENABLED=false\n")
         assert adapter.check_requirements() is False
