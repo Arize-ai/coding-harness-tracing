@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal, Optional, TextIO, TypedDict
 
+import core
 from core.otlp_proto import otlp_json_to_protobuf
 
 if TYPE_CHECKING:
@@ -1526,6 +1527,37 @@ def _attrs_to_otlp(attrs: dict) -> list:
     return [{"key": k, "value": _to_otlp_attr_value(v)} for k, v in attrs.items()]
 
 
+_METADATA_KEY = "coding-harness-tracing"
+
+
+def _with_package_metadata(attrs: dict, service_name: str) -> dict:
+    """Return attrs with ``metadata`` carrying this package's version and user ID. Never raises."""
+    try:
+        ours = {"version": core.version()}
+        user_id = env.get_user_id(service_name) or attrs.get("user.id")
+        if user_id:
+            ours["user_id"] = str(user_id)
+
+        existing = attrs.get("metadata")
+        if existing is None:
+            merged: dict = {}
+        elif isinstance(existing, dict):
+            merged = dict(existing)
+        else:
+            parsed = None
+            if isinstance(existing, str):
+                try:
+                    parsed = json.loads(existing)
+                except ValueError:
+                    pass
+            merged = dict(parsed) if isinstance(parsed, dict) else {"value": existing}
+        merged[_METADATA_KEY] = ours
+
+        return {**attrs, "metadata": json.dumps(merged, separators=(",", ":"), sort_keys=True, allow_nan=False)}
+    except Exception:
+        return attrs
+
+
 def build_span(
     name: str,
     kind: str,
@@ -1554,6 +1586,7 @@ def build_span(
     attrs = {} if attrs is None else dict(attrs)
     for k, v in env.custom_attributes(service_name).items():
         attrs.setdefault(k, v)
+    attrs = _with_package_metadata(attrs, service_name)
 
     start = int(start_ms) if start_ms else 0
     end = int(end_ms) if end_ms else start
