@@ -425,7 +425,10 @@ def set_harness_tracing(harness: str, enabled: bool) -> None:
         # the enabled default. Compare against that value to detect a change.
         previous = block.get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
         block["ARIZE_TRACE_ENABLED"] = "true" if enabled else "false"
-        if previous != enabled:
+        # An invalid cutoff makes every export fail, so replace it even when the
+        # switch does not change. Otherwise this command reports success and
+        # leaves tracing broken.
+        if previous != enabled or not _is_export_boundary(data.get("trace_export_after_ns", 0)):
             # When tracing resumes, a hook can read old activity from a transcript.
             # This cutoff blocks spans that started before tracing resumed.
             data["trace_export_after_ns"] = time.time_ns()
@@ -1020,6 +1023,10 @@ def _span_service_name(span_dict: dict) -> str:
     return ""
 
 
+def _is_export_boundary(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
 def _trace_export_settings(harness: str) -> tuple[bool, int]:
     """Read the switch and export boundary together, or raise on invalid settings."""
     from core.config import READ_MISSING, READ_OK, read_json_file
@@ -1031,7 +1038,7 @@ def _trace_export_settings(harness: str) -> tuple[bool, int]:
     if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
         raise ValueError(f"Cannot read tracing settings for {harness}: {path}")
     boundary = data.get("trace_export_after_ns", 0)
-    if type(boundary) is not int or boundary < 0:
+    if not _is_export_boundary(boundary):
         raise ValueError(f"Invalid trace export boundary for {harness}: {path}")
     enabled = data.get("env", {}).get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
     return enabled, boundary

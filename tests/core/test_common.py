@@ -1118,6 +1118,30 @@ class TestTraceEnabled:
             assert send_span(build_span("new turn", "LLM", "s", "t", "", 210, 220, {}, "cursor"))
             logged.assert_called_once_with("[dry-run] would send span: new turn")
 
+    @pytest.mark.parametrize("bad", ['"abc"', "-1", "true", "1.5"])
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_tracing_switch_replaces_invalid_cutoff(self, bad, enabled, _settings_dir, monkeypatch):
+        from core import common
+
+        self._write(
+            _settings_dir,
+            f'{{"env": {{"ARIZE_TRACE_ENABLED": "{str(enabled).lower()}"}}, "trace_export_after_ns": {bad}}}',
+        )
+        monkeypatch.setattr(common.time, "time_ns", lambda: 500)
+        common.set_harness_tracing("cursor", enabled)
+        assert common.trace_export_boundary("cursor") == 500
+        assert (
+            json.loads((_settings_dir / "cursor.json").read_text())["env"]["ARIZE_TRACE_ENABLED"]
+            == str(enabled).lower()
+        )
+
+    def test_tracing_switch_keeps_valid_cutoff_when_unchanged(self, _settings_dir):
+        from core import common
+
+        self._write(_settings_dir, '{"env": {"ARIZE_TRACE_ENABLED": "true"}, "trace_export_after_ns": 42}')
+        common.set_harness_tracing("cursor", True)
+        assert common.trace_export_boundary("cursor") == 42
+
     def test_tracing_switch_and_setup_preserve_both_updates(self, _settings_dir):
         from concurrent.futures import ThreadPoolExecutor
 

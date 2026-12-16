@@ -281,6 +281,7 @@ arize-harness setup --scope system --sync -y
 | `uninstall <harness>` or `--all`, with `--scope system` | user | Removes hooks and runtime files while preserving personal config. |
 
 `status` identifies the active config and reports per-user managed setup state.
+Each user can turn off tracing for the managed harnesses with `disable-tracing`; see [Toggling tracing](#toggling-tracing).
 For automatic GUI login setup with MDM, see the
 [macOS deployment guide](scripts/mdm/macos/README.md).
 
@@ -333,6 +334,8 @@ A mistyped harness or event exits 0, so it never blocks the harness, and is writ
 
 Use `arize-harness disable-tracing claude-code` to turn off tracing for Claude Code.
 Run `arize-harness enable-tracing claude-code` to resume tracing. Use `--all` in place of the harness name to change all tracing integrations installed for your user.
+
+**MDM and system-scope installs.** Users can turn off tracing that an administrator deployed. The switch is a per-user file, `~/.arize/harness/settings/<harness>.json`, so `disable-tracing` needs no root access and changes nothing in the administrator's system config. It applies to that user only. `setup --scope system --sync` and MDM re-runs keep an existing `ARIZE_TRACE_ENABLED` value, so a user's choice survives later syncs. Administrators can't turn tracing back on for a user who has disabled it. The command doesn't tell the administrator. `status` shows `tracing: off (file: …)` for that user.
 
 Each harness reads its tracing switch from its own settings file, `~/.arize/harness/settings/<harness>.json`, where `<harness>` is the name `arize-harness status` lists (`claude-code`, `codex`, `cursor`, …). Every file has the same format:
 

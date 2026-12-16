@@ -1094,6 +1094,23 @@ class TestHandleNotify:
             _handle_notify({"type": "agent-turn-complete", "thread-id": "missing-rollout", "turn-id": "t1"})
         send.assert_not_called()
 
+    def test_undated_turn_keeps_current_time_start_without_cutoff(self, _isolate_sessions_root):
+        start = _evt({"type": "task_started", "turn_id": "t1"})
+        start.pop("timestamp")
+        path = _write_rollout(_isolate_sessions_root, "undated", start)
+        turn = _extract_turn_from_rollout(path, "t1")
+        assert turn["turn_start_ms"] > 0
+
+    def test_undated_turn_stays_undated_with_cutoff(self, _isolate_sessions_root):
+        from core.common import set_harness_tracing
+
+        set_harness_tracing("codex", False)
+        set_harness_tracing("codex", True)
+        start = _evt({"type": "task_started", "turn_id": "t1"})
+        start.pop("timestamp")
+        path = _write_rollout(_isolate_sessions_root, "undated", start)
+        assert _extract_turn_from_rollout(path, "t1")["turn_start_ms"] == 0
+
     @pytest.mark.parametrize(("fraction", "exports"), [("100", False), ("300", True), (None, False)])
     def test_rollout_start_is_checked_against_cutoff(self, fraction, exports, _isolate_sessions_root, monkeypatch):
         from core import common

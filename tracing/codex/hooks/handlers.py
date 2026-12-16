@@ -112,6 +112,20 @@ def _task_timestamp_ms(seconds: object, event_ms: int) -> int:
     return event_ms
 
 
+def _fallback_turn_start_ms() -> int:
+    """Start time for a turn with no recorded start.
+
+    Without an export cutoff, use the current time. With one, a synthetic time
+    would make an undated turn look newer than the cutoff, so return zero and
+    let the exporter drop it. Unreadable settings are treated like a cutoff.
+    """
+    try:
+        has_cutoff = bool(trace_export_boundary(SERVICE_NAME))
+    except ValueError:
+        has_cutoff = True
+    return 0 if has_cutoff else get_timestamp_ms()
+
+
 def _user_message_item_text(item: dict) -> str:
     """Join the text parts of a paginated-mode UserMessage item's content list."""
     parts = []
@@ -388,8 +402,7 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
 
     return {
         "trace_count": trace_count,
-        # A synthetic start would make an undated turn appear eligible after a cutoff.
-        "turn_start_ms": turn_start_ms,
+        "turn_start_ms": turn_start_ms or _fallback_turn_start_ms(),
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,
