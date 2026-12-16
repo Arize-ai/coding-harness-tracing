@@ -25,6 +25,7 @@ from core.setup import (
     INSTALL_DIR,
     VENV_DIR,
     NotRegistered,
+    dry_run,
     err,
     info,
     is_harness_installed,
@@ -403,6 +404,56 @@ def cmd_status(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
     return status_main(["--json"] if args.json else [])
 
 
+def _tracing_harness(name: str) -> str:
+    key = install_table.resolve(name)
+    if key is None:
+        raise argparse.ArgumentTypeError(f"unknown harness '{name}'")
+    return key
+
+
+def cmd_tracing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Change tracing for integrations installed for the current user."""
+    from core.common import set_harness_tracing
+    from core.setup.status import _registration_state
+
+    try:
+        configured = _config.load_effective_config().get("harnesses", {})
+    except (OSError, ValueError):
+        err("Cannot read the active harness configuration.")
+        return 1
+    if not isinstance(configured, dict):
+        err("Invalid harness configuration.")
+        return 1
+    name = args.harness
+    candidates = sorted(HARNESSES) if args.all else [name]
+    targets = []
+    for key in candidates:
+        if not isinstance(configured.get(key), dict):
+            continue
+        # A configured harness can be awaiting setup. A hook still counts as
+        # installed if it points to an executable that has since gone missing.
+        registered, _, missing_command = _registration_state(key)
+        if registered or missing_command:
+            targets.append(key)
+    if not targets:
+        if name:
+            err(f"{name}: tracing integration is not installed.")
+            return 1
+        print("No tracing integrations installed.")
+        return 0
+
+    failed = False
+    for key in targets:
+        try:
+            set_harness_tracing(key, args.enabled)
+        except (OSError, ValueError):
+            err(f"{key}: could not update tracing settings.")
+            failed = True
+        else:
+            print(f"{key}: tracing {'enabled' if args.enabled else 'disabled'}.")
+    return int(failed)
+
+
 # ---------------------------------------------------------------------------
 # update
 # ---------------------------------------------------------------------------
@@ -475,6 +526,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status.set_defaults(func=cmd_status, parser=status)
 
+    for name, enabled in (("enable-tracing", True), ("disable-tracing", False)):
+        toggle = sub.add_parser(name, help=f"{'enable' if enabled else 'disable'} tracing for installed harnesses")
+        target = toggle.add_mutually_exclusive_group(required=True)
+        target.add_argument("harness", nargs="?", type=_tracing_harness, help="installed harness to change")
+        target.add_argument("--all", action="store_true", help="change every installed tracing integration")
+        toggle.set_defaults(func=cmd_tracing, parser=toggle, enabled=enabled)
+
     update = sub.add_parser("update", help="print the command that updates this install")
     update.set_defaults(func=cmd_update, parser=update)
     return parser
@@ -489,4 +547,18 @@ def run(argv: List[str]) -> int:
     if getattr(args, "func", None) is None:
         parser.print_help()
         return 0
+    if args.command in {"enable-tracing", "disable-tracing"} or (
+        args.command in {"setup", "uninstall"} and not dry_run()
+    ):
+        from core.common import FileLock
+
+        # Keep this lock outside the runtime so a full uninstall can remove it
+        # without another command acquiring a lock on a different inode.
+        lock = INSTALL_DIR.parent / "tracing-setup.lock"
+        try:
+            with FileLock(lock, break_on_timeout=False):
+                return args.func(args, args.parser)
+        except TimeoutError:
+            err("Another tracing setup command is in progress. Try again.")
+            return 1
     return args.func(args, args.parser)

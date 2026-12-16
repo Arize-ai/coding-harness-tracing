@@ -1085,6 +1085,15 @@ class TestHandleNotify:
         assert attrs["codex.notify_fallback"]["stringValue"] == "true"
         assert attrs["output.value"]["stringValue"] == "hello"
 
+    def test_tracing_switch_omits_notify_without_a_known_turn_start(self, _isolate_sessions_root):
+        from core.common import set_harness_tracing
+
+        set_harness_tracing("codex", False)
+        set_harness_tracing("codex", True)
+        with mock.patch("tracing.codex.hooks.handlers.send_span_to_backend") as send:
+            _handle_notify({"type": "agent-turn-complete", "thread-id": "missing-rollout", "turn-id": "t1"})
+        send.assert_not_called()
+
     def test_extracts_from_rollout_and_ships_multi_span(self, _isolate_sessions_root):
         _write_rollout(
             _isolate_sessions_root,

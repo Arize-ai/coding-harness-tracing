@@ -1092,6 +1092,41 @@ class TestTraceEnabled:
         self._write(_settings_dir, self._toggle("false"))
         assert env.trace_enabled("cursor") is False
 
+    def test_tracing_switch_drops_exports_from_before_resume(self, monkeypatch):
+        from core import common
+
+        monkeypatch.setenv("ARIZE_DRY_RUN", "true")
+        monkeypatch.setenv("ARIZE_VERBOSE", "true")
+        with mock.patch.object(common, "log") as logged:
+            monkeypatch.setattr(common.time, "time_ns", lambda: 100_000_000)
+            common.set_harness_tracing("cursor", False)
+            assert send_span(build_span("disabled", "LLM", "s", "t", "", 110, 120, {}, "cursor"))
+            logged.assert_not_called()
+
+            monkeypatch.setattr(common.time, "time_ns", lambda: 200_000_000)
+            common.set_harness_tracing("cursor", True)
+            assert send_span(build_span("crosses cutoff", "LLM", "s", "t", "", 190, 210, {}, "cursor"))
+            logged.assert_not_called()
+            assert send_span(build_span("new turn", "LLM", "s", "t", "", 210, 220, {}, "cursor"))
+            logged.assert_called_once_with("[dry-run] would send span: new turn")
+
+    def test_tracing_switch_and_setup_preserve_both_updates(self, _settings_dir):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from core import common
+
+        self._write(_settings_dir, json.dumps({"env": {"ARIZE_VERBOSE": "true"}, "extra": {"keep": 1}}))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            toggle = pool.submit(common.set_harness_tracing, "cursor", False)
+            setup = pool.submit(
+                common.update_harness_env, "cursor", {"ARIZE_USER_ID": "user"}, {"ARIZE_TRACE_ENABLED": "true"}
+            )
+            toggle.result()
+            setup.result()
+        result = json.loads((_settings_dir / "cursor.json").read_text())
+        assert result["extra"] == {"keep": 1}
+        assert result["env"] == {"ARIZE_VERBOSE": "true", "ARIZE_TRACE_ENABLED": "false", "ARIZE_USER_ID": "user"}
+
     @pytest.mark.parametrize("harness", ["claude-code", "codex"])
     def test_claude_and_codex_use_their_settings_file(self, _settings_dir, monkeypatch, harness):
         self._write(_settings_dir, self._toggle("false"), harness=harness)

@@ -331,13 +331,16 @@ A mistyped harness or event exits 0, so it never blocks the harness, and is writ
 
 ### Toggling tracing
 
+Use `arize-harness disable-tracing claude-code` to turn off tracing for Claude Code.
+Run `arize-harness enable-tracing claude-code` to resume tracing. Use `--all` in place of the harness name to change all tracing integrations installed for your user.
+
 Each harness reads its tracing switch from its own settings file, `~/.arize/harness/settings/<harness>.json`, where `<harness>` is the name `arize-harness status` lists (`claude-code`, `codex`, `cursor`, …). Every file has the same format:
 
 ```json
 {"env": {"ARIZE_TRACE_ENABLED": "false"}}
 ```
 
-The value is checked on every hook call, so a change applies to the next event without restarting the session. Spans already sent are not recalled.
+Hooks read the file on every call, so manual edits can take effect in running sessions. The CLI also marks a cutoff for exports after a tracing change so hooks can omit older spans when tracing resumes. Spans already in transmission can still arrive.
 
 Precedence, highest first:
 
@@ -367,7 +370,7 @@ tracing:  off (file: ~/.arize/harness/settings/codex.json)
 tracing:  off (file: ~/.codex/arize-env.sh)
 tracing:  on (env: ARIZE_TRACE_ENABLED)
 tracing:  on (default)
-tracing:  unreadable, treated as off (~/.arize/harness/settings/gemini.json)
+tracing:  unknown, could not read settings (~/.arize/harness/settings/gemini.json)
 ```
 
 ### Environment variables

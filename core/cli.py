@@ -33,7 +33,9 @@ _USAGE = (
 
 # First arguments handed to core.setup.commands. Anything else that isn't
 # ``hook`` gets the logged usage line and exit 0, like a bad hook command.
-_COMMANDS = frozenset({"setup", "uninstall", "status", "update", "--version", "-h", "--help"})
+_COMMANDS = frozenset(
+    {"setup", "uninstall", "status", "update", "enable-tracing", "disable-tracing", "--version", "-h", "--help"}
+)
 
 
 # Default log name for dispatch errors without a recognized harness.

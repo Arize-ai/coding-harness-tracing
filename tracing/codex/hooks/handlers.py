@@ -33,6 +33,7 @@ from core.common import (
     redact_content,
 )
 from core.common import send_span as send_span_to_backend
+from core.common import trace_export_boundary
 from core.constants import MODEL_FAMILY_SYSTEMS
 from tracing.codex.constants import get_codex_home
 from tracing.codex.hooks.adapter import SCOPE_NAME, SERVICE_NAME, check_requirements
@@ -594,6 +595,9 @@ def _build_and_send_spans(thread_id: str, turn_id: str, turn: dict) -> None:
 def _send_legacy_single_span(thread_id: str, turn_id: str, input_json: dict) -> None:
     """Fallback when no rollout file or turn is found - emit a single LLM span from
     the notify payload alone."""
+    if trace_export_boundary(SERVICE_NAME):
+        # Notifications without a rollout do not establish when the turn began.
+        return
     assistant_msg = (
         input_json.get("last-assistant-message")
         or input_json.get("last_assistant_message")
