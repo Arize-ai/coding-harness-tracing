@@ -687,6 +687,7 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     A saved entry keeps its backend, except that a non-interactive run replaces it from the environment,
     or with ``backend`` from ``preflight_backend_replacement``. With the system scope, writes nothing.
     """
+    _write_trace_setting(harness_name)
     if uses_system_config():
         return _system_user_id(harness_name)
     config = config if isinstance(config, dict) else {}
@@ -716,6 +717,18 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     else:
         write_config(target, credentials, harness_name, project_name, user_id=user_id)
     return user_id
+
+
+def _write_trace_setting(harness_name: str) -> None:
+    """Add ARIZE_TRACE_ENABLED to settings/<harness>.json if missing; Claude Code and Codex installers do their own."""
+    from core.common import LEGACY_ENV_HARNESSES, initial_trace_value, trace_settings_path, update_harness_env
+
+    if harness_name in LEGACY_ENV_HARNESSES:
+        return
+    if dry_run():
+        info(f"would write {trace_settings_path(harness_name)}")
+        return
+    update_harness_env(harness_name, defaults={"ARIZE_TRACE_ENABLED": initial_trace_value()})
 
 
 def _system_user_id(harness_name: str) -> str:

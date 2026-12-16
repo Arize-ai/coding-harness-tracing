@@ -296,6 +296,7 @@ def harness_env(harness: str, migrate: bool = True) -> "tuple[Optional[dict], Re
 
     if migrate:
         migrate_legacy_env(harness)
+        seed_trace_setting(harness)
     path = trace_settings_path(harness)
     data, state = read_json_file(path)
     if state == READ_MISSING:
@@ -474,12 +475,34 @@ def _drop_legacy_codex_env(path: Path, text: str) -> None:
         path.unlink()
 
 
+LEGACY_ENV_HARNESSES = frozenset({"claude-code", "codex"})
+
+
+def initial_trace_value() -> str:
+    """ARIZE_TRACE_ENABLED from the environment, else ``"true"``."""
+    return os.environ.get("ARIZE_TRACE_ENABLED", "true")
+
+
+def seed_trace_setting(harness: str) -> bool:
+    """Create a missing settings/<harness>.json with ARIZE_TRACE_ENABLED from initial_trace_value().
+
+    Claude Code and Codex get theirs from migrate_legacy_env() instead. Returns whether it created
+    the file; never raises.
+    """
+    if harness in LEGACY_ENV_HARNESSES:
+        return False
+    path = trace_settings_path(harness)
+    if path.exists():
+        return False
+    return _create_once(path, json.dumps({"env": {"ARIZE_TRACE_ENABLED": initial_trace_value()}}, indent=2) + "\n")
+
+
 def migrate_legacy_env(harness: str) -> bool:
     """Move Claude Code's or Codex's old Arize env vars into a new settings/<harness>.json.
 
     No-op when that file exists or there's nothing to move. Returns whether it migrated; never raises.
     """
-    if harness not in ("claude-code", "codex"):
+    if harness not in LEGACY_ENV_HARNESSES:
         return False
     path = trace_settings_path(harness)
     try:

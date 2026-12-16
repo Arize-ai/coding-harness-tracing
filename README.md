@@ -342,10 +342,12 @@ The value is checked on every hook call, so a change applies to the next event w
 Precedence, highest first:
 
 1. `ARIZE_TRACE_ENABLED` in `<harness>.json`
-2. The `ARIZE_TRACE_ENABLED` environment variable
+2. The `ARIZE_TRACE_ENABLED` environment variable (only while the file doesn't set it)
 3. On
 
 If the file exists but can't be read or parsed, or an `env` value isn't a string, tracing is off for that harness.
+
+For every harness except Claude Code and Codex, the first hook run, setup or install creates a missing `<harness>.json` with `ARIZE_TRACE_ENABLED` copied from the environment that process sees, or `"true"`. From then on the file is the source of truth: change it there to switch tracing. Setup and install never overwrite an existing value. Hooks only see the environment of the app that launched them, so a variable exported in a terminal doesn't reach an app opened from the Dock.
 
 **Claude Code and Codex.** The `env` block holds every Arize env var for their hooks, not just the toggle, and overrides the shell environment. For Claude Code it also overrides Arize env vars in any `.claude/settings*.json`, so set them in `claude-code.json`.
 
