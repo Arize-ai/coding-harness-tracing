@@ -81,6 +81,14 @@ def _by_kind(spans, kind):
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def isolate_state_dir(tmp_path, monkeypatch):
+    """Keep main()'s state and lock files out of the real ~/.arize."""
+    state_dir = tmp_path / "opencode-state"
+    monkeypatch.setattr("tracing.opencode.hooks.adapter.STATE_DIR", state_dir)
+    monkeypatch.setattr("tracing.opencode.hooks.handlers.STATE_DIR", state_dir)
+
+
 @pytest.fixture
 def state(tmp_path):
     """StateManager with pre-initialized session keys."""
