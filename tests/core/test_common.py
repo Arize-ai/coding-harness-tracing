@@ -174,6 +174,14 @@ class TestFileLock:
         with FileLock(lock_path, timeout=1.0):
             pass  # should not raise
 
+    def test_reacquiring_preserves_lock_file(self, tmp_path):
+        lock_path = tmp_path / "test.lock"
+        lock_path.write_text("existing")
+        before = lock_path.stat().st_mtime_ns
+        with FileLock(lock_path, break_on_timeout=False):
+            assert lock_path.read_text() == "existing"
+        assert lock_path.stat().st_mtime_ns == before
+
     def test_blocks_second_thread(self, tmp_path):
         """FileLock blocks second acquisition from another thread."""
         lock_path = tmp_path / "test.lock"

@@ -1198,7 +1198,7 @@ class FileLock:
             self._release_mkdir()
 
     def _acquire_fcntl(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -1215,7 +1215,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return
                 time.sleep(0.1)
@@ -1233,7 +1233,7 @@ class FileLock:
             self._fd = None
 
     def _acquire_msvcrt(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -1249,7 +1249,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                     return
                 time.sleep(0.1)

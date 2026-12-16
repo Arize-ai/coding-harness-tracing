@@ -7,10 +7,12 @@ on the ``hook`` path, so it may import ``core.setup`` (and with it ``json5``).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import os
 import sys
+import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional
@@ -552,9 +554,19 @@ def run(argv: List[str]) -> int:
     ):
         from core.common import FileLock
 
-        # Keep this lock outside the runtime so a full uninstall can remove it
-        # without another command acquiring a lock on a different inode.
-        lock = INSTALL_DIR.parent / "tracing-setup.lock"
+        # Keep the lock outside the user's installation: failed validation and
+        # system-wide setup must not create files in their home directory.
+        # A private per-user directory prevents other users replacing the lock.
+        identity = str(INSTALL_DIR.parent).encode("utf-8")
+        uid = str(os.getuid()) if hasattr(os, "getuid") else os.environ.get("USERNAME", "user")
+        lock_dir = Path(tempfile.gettempdir()) / f"arize-harness-locks-{uid}"
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if hasattr(os, "getuid") and (
+            lock_dir.is_symlink() or lock_dir.stat().st_uid != os.getuid() or lock_dir.stat().st_mode & 0o077
+        ):
+            err("Cannot use tracing setup lock directory.")
+            return 1
+        lock = lock_dir / (hashlib.sha256(identity).hexdigest() + ".lock")
         try:
             with FileLock(lock, break_on_timeout=False):
                 return args.func(args, args.parser)
