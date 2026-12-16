@@ -111,9 +111,11 @@ def _fake_venv(home: Path) -> None:
 
 
 def _snapshot(home: Path) -> Dict[str, str]:
-    """Every file under ``home``, with the HOME path itself normalized away so two homes compare equal."""
+    """Compare installed files, excluding the CLI's operation lock."""
     files = {}
     for path in sorted(home.rglob("*")):
+        if path == home / ".arize" / "tracing-setup.lock":
+            continue
         if path.is_file() and "__pycache__" not in path.parts:
             files[path.relative_to(home).as_posix()] = path.read_text(errors="replace").replace(str(home), "<HOME>")
     return files
@@ -329,7 +331,7 @@ class TestPromptBackend:
 
 
 @pytest.fixture
-def fake_installers(monkeypatch):
+def fake_installers(monkeypatch, tmp_path):
     """Replace every installer with a recorder; returns {key: [calls]}.
 
     claude-code takes with_skills, gemini takes nothing, kiro also takes
@@ -360,6 +362,7 @@ def fake_installers(monkeypatch):
         monkeypatch.setitem(sys.modules, module.__name__, module)
         installers[key] = install_table.Installer(module.__name__, None)
     monkeypatch.setattr(install_table, "INSTALLERS", installers)
+    monkeypatch.setattr(commands, "INSTALL_DIR", tmp_path / ".arize" / "harness")
     monkeypatch.setattr(commands, "migrate_yaml_config", lambda: False)
     monkeypatch.setattr(commands, "load_config", lambda: {})
     monkeypatch.setattr(commands, "preflight_backend_replacement", lambda key, quiet=False: None)

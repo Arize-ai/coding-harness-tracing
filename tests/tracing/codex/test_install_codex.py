@@ -556,6 +556,21 @@ class TestUninstall:
         config = json.loads(config_file.read_text())
         assert "codex" not in config.get("harnesses", {})
 
+    def test_uninstall_keeps_unrelated_tracing_settings(self, fake_home, mock_prompts):
+        from core.common import set_harness_tracing
+
+        codex_install.install()
+        path = trace_settings_path("codex")
+        data = json.loads(path.read_text())
+        data["env"]["ARIZE_VERBOSE"] = "true"
+        data["custom"] = {"keep": True}
+        path.write_text(json.dumps(data))
+        set_harness_tracing("codex", False)
+
+        codex_install.uninstall()
+
+        assert json.loads(path.read_text()) == {"env": {"ARIZE_VERBOSE": "true"}, "custom": {"keep": True}}
+
     def test_uninstall_removes_our_toml_entries_preserves_unrelated(self, fake_home, mock_prompts):
         codex_install.install()
 

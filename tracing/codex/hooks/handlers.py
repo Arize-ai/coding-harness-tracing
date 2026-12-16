@@ -105,6 +105,13 @@ def _iso_to_ms(ts: str) -> int:
         return 0
 
 
+def _task_timestamp_ms(seconds: object, event_ms: int) -> int:
+    """Use the event's finer timestamp when it agrees with the task's Unix second."""
+    if type(seconds) is int and seconds > 0 and event_ms // 1000 != seconds:
+        return seconds * 1000
+    return event_ms
+
+
 def _user_message_item_text(item: dict) -> str:
     """Join the text parts of a paginated-mode UserMessage item's content list."""
     parts = []
@@ -196,12 +203,7 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                     trace_count += 1
                     if payload.get("turn_id") == turn_id:
                         in_turn = True
-                        # started_at is unix seconds; convert to ms.
-                        started_at = payload.get("started_at")
-                        if isinstance(started_at, int):
-                            turn_start_ms = started_at * 1000
-                        elif ts_ms:
-                            turn_start_ms = ts_ms
+                        turn_start_ms = _task_timestamp_ms(payload.get("started_at"), ts_ms)
                     continue
 
                 if not in_turn:
@@ -212,10 +214,9 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                     msg = payload.get("last_agent_message")
                     if msg:
                         assistant_output = msg
-                    # completed_at is unix seconds; convert to ms.
                     completed_at = payload.get("completed_at")
-                    if isinstance(completed_at, int):
-                        turn_end_ms = completed_at * 1000
+                    if type(completed_at) is int:
+                        turn_end_ms = _task_timestamp_ms(completed_at, ts_ms)
                     d = payload.get("duration_ms")
                     if isinstance(d, int):
                         duration_ms = d
@@ -387,7 +388,8 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
 
     return {
         "trace_count": trace_count,
-        "turn_start_ms": turn_start_ms or get_timestamp_ms(),
+        # A synthetic start would make an undated turn appear eligible after a cutoff.
+        "turn_start_ms": turn_start_ms,
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,

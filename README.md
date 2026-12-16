@@ -341,6 +341,7 @@ Each harness reads its tracing switch from its own settings file, `~/.arize/harn
 ```
 
 Hooks read the file on every call, so manual edits can take effect in running sessions. The CLI also marks a cutoff for exports after a tracing change so hooks can omit older spans when tracing resumes. Spans already in transmission can still arrive.
+After a CLI tracing change, Codex needs a rollout record with a reliable start time to determine whether a turn falls after the cutoff.
 
 Precedence, highest first:
 

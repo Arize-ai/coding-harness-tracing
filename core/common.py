@@ -441,10 +441,29 @@ def _owner_only(path: Path) -> None:
 
 
 def remove_harness_env(harness: str) -> None:
-    """Delete settings/<harness>.json if present."""
+    """Clear managed tracing settings while preserving unrelated entries."""
+    from core.config import READ_OK, read_json_file
+
     path = trace_settings_path(harness)
     with _trace_settings_lock(path):
-        path.unlink(missing_ok=True)
+        data, state = read_json_file(path)
+        if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+            return
+
+        block = data.get("env", {})
+        managed_keys = ("ARIZE_TRACE_ENABLED", "ARIZE_USER_ID") if harness == "codex" else ("ARIZE_TRACE_ENABLED",)
+        if not any(key in block for key in managed_keys) and "trace_export_after_ns" not in data:
+            return
+
+        for key in managed_keys:
+            block.pop(key, None)
+        if not block:
+            data.pop("env", None)
+        data.pop("trace_export_after_ns", None)
+        if data:
+            _write_trace_settings(path, data)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def _create_once(path: Path, text: str) -> bool:
