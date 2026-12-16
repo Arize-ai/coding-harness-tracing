@@ -311,7 +311,7 @@ class TestStopSingleTurnFixture:
         assert attrs["llm.model_name"]["stringValue"] == "Gemini 3.5 Flash (Medium)"
 
     def test_no_token_count_attributes(self, stop_with_fixture):
-        """Antigravity withholds tokens — we must not invent them."""
+        """Legacy transcripts without token fields must not emit zero token attributes."""
         for payload in stop_with_fixture:
             for attr in _get_span(payload)["attributes"]:
                 assert not attr["key"].startswith("llm.token_count"), f"unexpected token attr emitted: {attr['key']}"
@@ -706,3 +706,100 @@ class TestMainDispatcher:
         with mock.patch.object(handlers_mod, "stop") as m:
             handlers_mod.main()
         m.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Per-step PLANNER_RESPONSE model and token counts
+# ---------------------------------------------------------------------------
+
+
+class TestLlmModelAndTokenCounts:
+    def _run_stop(self, tmp_path, records, captured_spans):
+        transcript = tmp_path / "transcript.jsonl"
+        _write_jsonl(transcript, records)
+        stdin_payload = {
+            "conversationId": "c-tokens",
+            "transcriptPath": str(transcript),
+            "workspacePaths": ["/home/user/proj"],
+        }
+        with mock.patch.object(sys, "stdin", new=io.StringIO(json.dumps(stdin_payload))):
+            stop()
+        return [
+            p
+            for p in captured_spans
+            if any(
+                a["key"] == "openinference.span.kind" and a["value"]["stringValue"] == "LLM"
+                for a in _get_span(p)["attributes"]
+            )
+        ]
+
+    def test_planner_model_and_tokens_emitted_with_fallback(
+        self, tmp_path, trace_enabled, mock_resolve, mock_ensure, mock_gc, captured_spans
+    ):
+        llm_spans = self._run_stop(
+            tmp_path,
+            [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-06-09T16:00:00Z",
+                    "content": (
+                        "<USER_REQUEST>hi</USER_REQUEST>\n"
+                        "<USER_SETTINGS_CHANGE>\n"
+                        "The user changed setting `Model Selection` from None to FallbackModel. Done.\n"
+                        "</USER_SETTINGS_CHANGE>"
+                    ),
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-06-09T16:00:01Z",
+                    "content": "step 1",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 200,
+                    "output_tokens": 50,
+                    "cache_read_tokens": 800,
+                },
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-06-09T16:00:02Z",
+                    "content": "step 2",
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                },
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-06-09T16:00:03Z",
+                    "content": "step 3",
+                },
+            ],
+            captured_spans,
+        )
+
+        assert len(llm_spans) == 3
+
+        # Step 1: per-step model overrides settings fallback; prompt includes cache_read.
+        assert _get_span(llm_spans[0])["name"] == "LLM: gemini-4-neon-high"
+        attrs0 = _get_span_attrs(llm_spans[0])
+        assert attrs0["llm.model_name"]["stringValue"] == "gemini-4-neon-high"
+        assert attrs0["llm.token_count.prompt"]["intValue"] == 1000
+        assert attrs0["llm.token_count.completion"]["intValue"] == 50
+        assert attrs0["llm.token_count.total"]["intValue"] == 1050
+        assert attrs0["llm.token_count.prompt_details.cache_read"]["intValue"] == 800
+
+        # Step 2: no per-step model -> falls back to USER_SETTINGS_CHANGE; cache_read omitted when 0.
+        assert _get_span(llm_spans[1])["name"] == "LLM: FallbackModel"
+        attrs1 = _get_span_attrs(llm_spans[1])
+        assert attrs1["llm.model_name"]["stringValue"] == "FallbackModel"
+        assert attrs1["llm.token_count.prompt"]["intValue"] == 100
+        assert attrs1["llm.token_count.completion"]["intValue"] == 25
+        assert attrs1["llm.token_count.total"]["intValue"] == 125
+        assert "llm.token_count.prompt_details.cache_read" not in attrs1
+
+        # Step 3: no token counts -> token attributes omitted.
+        attrs2 = _get_span_attrs(llm_spans[2])
+        assert "llm.token_count.prompt" not in attrs2
+        assert "llm.token_count.completion" not in attrs2
+        assert "llm.token_count.total" not in attrs2

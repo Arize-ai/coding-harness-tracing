@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from tracing.antigravity.hooks.transcript import parse_transcript
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -555,3 +557,83 @@ class TestParseTranscriptToolPairing:
         assert len(steps) == 1
         assert steps[0]["name"] == "tool_a"
         assert steps[0]["output"].endswith("a result")
+
+
+class TestParseTranscriptPlannerModelAndTokens:
+    def test_extracts_model_and_token_counts_from_planner_response(self, tmp_path):
+        f = tmp_path / "transcript.jsonl"
+        _write_jsonl(
+            f,
+            [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-06-09T16:00:00Z",
+                    "content": "<USER_REQUEST>hi</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-06-09T16:00:01Z",
+                    "content": "hello",
+                    "model": " gemini-4-neon-high ",
+                    "input_tokens": 2940,
+                    "output_tokens": 1136,
+                    "cache_read_tokens": 10182,
+                },
+            ],
+        )
+        turns = parse_transcript(f)
+        step = turns[0]["llm_steps"][0]
+        assert step["model"] == "gemini-4-neon-high"
+        assert step["input_tokens"] == 2940
+        assert step["output_tokens"] == 1136
+        assert step["cache_read_tokens"] == 10182
+
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_model", "expected_tokens"),
+        [
+            ({}, "", (0, 0, 0)),
+            (
+                {"model": None, "input_tokens": None, "output_tokens": None, "cache_read_tokens": None},
+                "",
+                (0, 0, 0),
+            ),
+            (
+                {"model": 123, "input_tokens": "bad", "output_tokens": True, "cache_read_tokens": ""},
+                "",
+                (0, 0, 0),
+            ),
+            (
+                {"model": "   ", "input_tokens": -1, "output_tokens": -5, "cache_read_tokens": -10},
+                "",
+                (0, 0, 0),
+            ),
+        ],
+    )
+    def test_missing_or_malformed_model_and_tokens_default_safely(
+        self, tmp_path, extra_fields, expected_model, expected_tokens
+    ):
+        f = tmp_path / "transcript.jsonl"
+        _write_jsonl(
+            f,
+            [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-06-09T16:00:00Z",
+                    "content": "<USER_REQUEST>hi</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-06-09T16:00:01Z",
+                    "content": "hello",
+                    **extra_fields,
+                },
+            ],
+        )
+        turns = parse_transcript(f)
+        step = turns[0]["llm_steps"][0]
+        assert step["model"] == expected_model
+        assert (step["input_tokens"], step["output_tokens"], step["cache_read_tokens"]) == expected_tokens
