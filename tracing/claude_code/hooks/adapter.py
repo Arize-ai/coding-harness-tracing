@@ -4,6 +4,7 @@
 Replaces claude-code-tracing/hooks/common.sh (107 lines). Owns Claude-specific
 session logic; individual hook events are handled by handlers.py.
 """
+import json
 import os
 import platform
 import subprocess
@@ -131,7 +132,7 @@ def ensure_session_initialized(state: StateManager, input_json: dict) -> None:
     - session_id: from input_json or generate_trace_id()
     - session_start_time: get_timestamp_ms() as string
     - project_name: framework-scoped env override or config.json, else basename of input_json["cwd"], or cwd
-    - trace_count: "0"
+    - trace_count: the number of prompts already in the session transcript ("0" for a new session)
     - tool_count: "0"
     - user_id: from env.get_user_id(SERVICE_NAME), then input_json["user_id"], then ""
     """
@@ -157,7 +158,11 @@ def ensure_session_initialized(state: StateManager, input_json: dict) -> None:
     state.set("session_id", session_id)
     state.set("session_start_time", str(get_timestamp_ms()))
     state.set("project_name", project_name)
-    state.set("trace_count", "0")
+    # A resumed session (claude --resume) keeps its session_id, but SessionEnd
+    # deleted its state file, so continue numbering after the turns already in
+    # the transcript instead of starting again at Turn 1.
+    prior_turns = _count_prior_prompts(resolve_transcript_path(input_json, session_id))
+    state.set("trace_count", str(prior_turns))
     state.set("tool_count", "0")
 
     # user_id priority: env var, then hook input
@@ -167,6 +172,39 @@ def ensure_session_initialized(state: StateManager, input_json: dict) -> None:
     state.set("user_id", user_id)
 
     log(f"Session initialized: {session_id}")
+
+
+def _count_prior_prompts(transcript: Optional[Path]) -> int:
+    """Count the user prompts already recorded in a session transcript.
+
+    A prompt and the tool results that follow it share one ``promptId`` on
+    main-thread ``type: "user"`` records, so the number of distinct ids is the
+    number of turns so far. Hooks run before Claude Code writes the new
+    prompt's record, so the prompt being submitted is not counted. Subagent
+    (sidechain) records are skipped. Returns 0 when there is no readable
+    transcript or no record carries a ``promptId``, which keeps the old
+    behavior of starting at 0.
+    """
+    if transcript is None:
+        return 0
+    prompt_ids: set[str] = set()
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"promptId"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "user" or record.get("isSidechain"):
+                    continue
+                prompt_id = record.get("promptId")
+                if isinstance(prompt_id, str) and prompt_id:
+                    prompt_ids.add(prompt_id)
+    except OSError:
+        return 0
+    return len(prompt_ids)
 
 
 def _is_pid_alive(pid: int) -> bool:
