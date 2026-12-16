@@ -329,13 +329,54 @@ Claude Code, Codex, Copilot, Gemini, and Antigravity take an event name. Cursor,
 
 A mistyped harness or event exits 0, so it never blocks the harness, and is written to the log described under `ARIZE_LOG_FILE` below.
 
+### Toggling tracing
+
+Each harness reads its tracing switch from its own settings file, `~/.arize/harness/settings/<harness>.json`, where `<harness>` is the name `arize-harness status` lists (`claude-code`, `codex`, `cursor`, …). Every file has the same format:
+
+```json
+{"env": {"ARIZE_TRACE_ENABLED": "false"}}
+```
+
+The value is checked on every hook call, so a change applies to the next event without restarting the session. Spans already sent are not recalled.
+
+Precedence, highest first:
+
+1. `ARIZE_TRACE_ENABLED` in `<harness>.json`
+2. The `ARIZE_TRACE_ENABLED` environment variable (only while the file doesn't set it)
+3. On
+
+If the file exists but can't be read or parsed, or an `env` value isn't a string, tracing is off for that harness.
+
+For every harness except Claude Code and Codex, the first hook run, setup or install creates a missing `<harness>.json` with `ARIZE_TRACE_ENABLED` copied from the environment that process sees, or `"true"`. From then on the file is the source of truth: change it there to switch tracing. Setup and install never overwrite an existing value. Hooks only see the environment of the app that launched them, so a variable exported in a terminal doesn't reach an app opened from the Dock.
+
+**Claude Code and Codex.** The `env` block holds every Arize env var for their hooks, not just the toggle, and overrides the shell environment. For Claude Code it also overrides Arize env vars in any `.claude/settings*.json`, so set them in `claude-code.json`.
+
+Earlier releases kept these values in `~/.claude/settings.json` (`env`) and `~/.codex/arize-env.sh`. They move to `claude-code.json` and `codex.json` like this:
+
+- Setup, or the first hook run after an upgrade, copies the Arize keys into the new file.
+- A hook run then removes `arize-env.sh`, keeping any lines it didn't move. Setup removes the copied keys from `settings.json`, since Claude Code may be writing that file during a session. The leftovers have no effect.
+- If the copy fails, nothing is removed and the old file is still read.
+- `arize-harness status` reads the old file until the new one exists, and never moves anything.
+
+Re-running setup or MDM sync keeps an existing `ARIZE_TRACE_ENABLED` value. It refuses to overwrite a settings file it can't read. For Codex, it sets `ARIZE_USER_ID` to the configured user ID, or removes it when none is set.
+
+`arize-harness status` shows each harness's value and where it came from:
+
+```text
+tracing:  off (file: ~/.arize/harness/settings/codex.json)
+tracing:  off (file: ~/.codex/arize-env.sh)
+tracing:  on (env: ARIZE_TRACE_ENABLED)
+tracing:  on (default)
+tracing:  unreadable, treated as off (~/.arize/harness/settings/gemini.json)
+```
+
 ### Environment variables
 
 Most settings live in `.arize/harness/config.json`, but a small set of env vars affect runtime behavior on every harness. The installers wire most of these for you; set them yourself when you want to override behavior for a single session or debug locally.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ARIZE_TRACE_ENABLED` | `true` | Master toggle. Set to `false` to disable hooks without uninstalling. |
+| `ARIZE_TRACE_ENABLED` | `true` | Fallback when a harness's settings file doesn't set it. See [Toggling tracing](#toggling-tracing). |
 | `ARIZE_VERBOSE` | `false` | Enables `[arize] ...` log lines in `~/.arize/harness/logs/<harness>.log`. Errors are always logged; verbose adds routine activity (hook fires, span emits, state transitions). |
 | `ARIZE_DRY_RUN` | `false` | Build spans but skip the backend send. Useful for confirming hook wiring without writing data. |
 | `ARIZE_USER_ID` | — | Attached to every span as `user.id`. Mirrors the `user_id` field in `config.json`; env wins if both are set. |
@@ -352,7 +393,7 @@ Most settings live in `.arize/harness/config.json`, but a small set of env vars 
 | `PHOENIX_ENDPOINT`, `PHOENIX_API_KEY` | Phoenix endpoint and (optional) API key. |
 | `PHOENIX_PROJECT`, `PHOENIX_PROJECT_NAME` | Project override on the **Phoenix backend** (mirrors `ARIZE_PROJECT_NAME` for Arize). `PHOENIX_PROJECT` wins if both are set; both override `harnesses.<name>.project_name`. |
 
-> Claude Code plugin reads env vars from `~/.claude/settings.json` under the `env` block
+> Claude Code and Codex hooks also read env vars from the `env` block of `~/.arize/harness/settings/<harness>.json`, which overrides the shell environment.
 
 ## Links
 

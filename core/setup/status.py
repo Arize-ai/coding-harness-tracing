@@ -25,7 +25,7 @@ import json5
 
 import core.config as _config
 import core.setup as _setup
-from core.common import harness_settings
+from core.common import harness_settings, resolve_trace
 from core.config import load_config
 from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
@@ -266,6 +266,7 @@ def collect_status() -> dict:
             "registration_path": path,
             "missing_command": missing,
             "unparsable_file": unparsable,
+            "tracing": resolve_trace(name, migrate=False),
         }
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
@@ -356,6 +357,18 @@ def _format_human(status: dict) -> str:
             lines.append(f"    space:    {item['space_id']}")
         lines.append(f"    API key:  {'present' if item['api_key_present'] else 'MISSING'}")
         lines.append(f"    hooks:    {reg}" + (f" ({item['registration_path']})" if item["registration_path"] else ""))
+        tracing = item.get("tracing")
+        if tracing:
+            state = "on" if tracing["enabled"] else "off"
+            source = tracing["source"]
+            if source == "file":
+                lines.append(f"    tracing:  {state} (file: {tracing['path']})")
+            elif source == "env":
+                lines.append(f"    tracing:  {state} (env: ARIZE_TRACE_ENABLED)")
+            elif source == "default":
+                lines.append(f"    tracing:  {state} (default)")
+            else:
+                lines.append(f"    tracing:  unreadable, treated as off ({tracing['path']})")
         if item.get("missing_command"):
             lines.append(f"    missing:  {item['missing_command']} does not exist")
         if item.get("unparsable_file"):

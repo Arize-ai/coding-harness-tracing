@@ -3,6 +3,7 @@
 
 import io
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -27,6 +28,7 @@ from core.common import (
     log,
     redirect_stderr_to_log_file,
     resolve_backend,
+    resolve_trace,
     restore_stderr_from_log_file,
     send_span,
 )
@@ -987,6 +989,286 @@ class TestLoggingFlagPrecedence:
         assert env.log_prompts is False
         assert env.log_tool_details is True
         assert env.log_tool_content is True
+
+
+class TestTraceEnabled:
+    """settings/<harness>.json env.ARIZE_TRACE_ENABLED > ARIZE_TRACE_ENABLED env var > True."""
+
+    @pytest.fixture(autouse=True)
+    def _settings_dir(self, tmp_path, monkeypatch):
+        import core.constants as c
+
+        monkeypatch.delenv("ARIZE_TRACE_ENABLED", raising=False)
+        monkeypatch.setattr(c, "SETTINGS_DIR", tmp_path / "settings")
+        return tmp_path / "settings"
+
+    def _write(self, settings_dir, text, harness="cursor"):
+        settings_dir.mkdir(exist_ok=True)
+        (settings_dir / f"{harness}.json").write_text(text)
+
+    @staticmethod
+    def _toggle(raw):
+        return json.dumps({"env": {"ARIZE_TRACE_ENABLED": raw}})
+
+    def test_missing_file_is_created_true(self, _settings_dir):
+        assert resolve_trace("cursor") == {
+            "enabled": True,
+            "source": "file",
+            "path": str(_settings_dir / "cursor.json"),
+        }
+        assert json.loads((_settings_dir / "cursor.json").read_text()) == {"env": {"ARIZE_TRACE_ENABLED": "true"}}
+
+    def test_read_only_lookup_creates_nothing(self, _settings_dir):
+        assert resolve_trace("cursor", migrate=False)["source"] == "default"
+        assert not _settings_dir.exists()
+
+    @pytest.mark.parametrize("raw, expected", [("true", True), ("TRUE", True), ("false", False), ("", False)])
+    def test_file_value(self, _settings_dir, raw, expected):
+        self._write(_settings_dir, self._toggle(raw))
+        assert resolve_trace("cursor")["enabled"] is expected
+        assert resolve_trace("cursor")["source"] == "file"
+
+    def test_file_is_per_harness(self, _settings_dir):
+        self._write(_settings_dir, self._toggle("false"), harness="gemini")
+        assert env.trace_enabled("gemini") is False
+        assert env.trace_enabled("cursor") is True
+
+    @pytest.mark.parametrize("text", [json.dumps({"other": 1}), json.dumps({"env": {"OTHER": "x"}})])
+    def test_key_absent_falls_back(self, _settings_dir, monkeypatch, text):
+        self._write(_settings_dir, text)
+        assert resolve_trace("cursor")["source"] == "default"
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert resolve_trace("cursor") == {
+            "enabled": False,
+            "source": "env",
+            "path": str(_settings_dir / "cursor.json"),
+        }
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "{not json",
+            "[]",
+            json.dumps({"env": []}),
+            json.dumps({"env": None}),
+            json.dumps({"env": {"ARIZE_TRACE_ENABLED": True}}),
+            json.dumps({"env": {"ARIZE_TRACE_ENABLED": None}}),
+        ],
+    )
+    def test_unreadable_file_is_off_even_with_env_true(self, _settings_dir, monkeypatch, text):
+        self._write(_settings_dir, text)
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        assert resolve_trace("cursor") == {
+            "enabled": False,
+            "source": "unreadable",
+            "path": str(_settings_dir / "cursor.json"),
+        }
+
+    @pytest.mark.parametrize("raw", ["true", "false"])
+    def test_file_overrides_env(self, _settings_dir, monkeypatch, raw):
+        self._write(_settings_dir, self._toggle(raw))
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false" if raw == "true" else "true")
+        assert env.trace_enabled("cursor") is (raw == "true")
+
+    @pytest.mark.parametrize("raw, expected", [("true", True), ("TRUE", True), ("false", False), ("0", False)])
+    def test_missing_file_is_created_from_env(self, _settings_dir, monkeypatch, raw, expected):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", raw)
+        assert env.trace_enabled("cursor") is expected
+        assert json.loads((_settings_dir / "cursor.json").read_text()) == {"env": {"ARIZE_TRACE_ENABLED": raw}}
+
+    def test_created_file_wins_over_later_env(self, monkeypatch):
+        assert env.trace_enabled("cursor") is True
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert env.trace_enabled("cursor") is True
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_claude_and_codex_create_nothing_without_legacy(self, _settings_dir, harness):
+        assert resolve_trace(harness)["source"] == "default"
+        assert not _settings_dir.exists()
+
+    def test_read_live(self, _settings_dir):
+        self._write(_settings_dir, self._toggle("true"))
+        assert env.trace_enabled("cursor") is True
+        self._write(_settings_dir, self._toggle("false"))
+        assert env.trace_enabled("cursor") is False
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_claude_and_codex_use_their_settings_file(self, _settings_dir, monkeypatch, harness):
+        self._write(_settings_dir, self._toggle("false"), harness=harness)
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        assert env.trace_enabled(harness) is False
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_claude_and_codex_fall_back_to_env(self, monkeypatch, harness):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        assert resolve_trace(harness)["source"] == "env"
+        assert env.trace_enabled(harness) is False
+
+
+class TestMigrateLegacyEnv:
+    """Claude Code's settings.json env block and Codex's arize-env.sh move into settings/<harness>.json."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        monkeypatch.delenv("ARIZE_TRACE_ENABLED", raising=False)
+
+    @staticmethod
+    def _settings(harness):
+        from core.common import trace_settings_path
+
+        return trace_settings_path(harness)
+
+    def test_claude_moves_arize_keys_only(self):
+        from core import common
+
+        legacy = common._claude_settings_file()
+        legacy.write_text(
+            json.dumps(
+                {
+                    "env": {"ARIZE_TRACE_ENABLED": "false", "ARIZE_USER_ID": "a", "PHOENIX_API_KEY": "k", "MINE": "1"},
+                    "hooks": {"Stop": []},
+                }
+            )
+        )
+        assert env.trace_enabled("claude-code") is False
+        assert json.loads(self._settings("claude-code").read_text()) == {
+            "env": {"ARIZE_TRACE_ENABLED": "false", "ARIZE_USER_ID": "a", "PHOENIX_API_KEY": "k"}
+        }
+        # Hooks leave settings.json alone; setup cleans it.
+        assert "ARIZE_USER_ID" in json.loads(legacy.read_text())["env"]
+        common.update_harness_env("claude-code", defaults={"ARIZE_TRACE_ENABLED": "true"})
+        assert json.loads(legacy.read_text()) == {"env": {"MINE": "1"}, "hooks": {"Stop": []}}
+
+    def test_claude_drops_emptied_env_block(self):
+        from core import common
+
+        legacy = common._claude_settings_file()
+        legacy.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true"}, "plugins": []}))
+        assert common.migrate_legacy_env("claude-code") is True
+        assert "env" in json.loads(legacy.read_text())
+        common.update_harness_env("claude-code")
+        assert json.loads(legacy.read_text()) == {"plugins": []}
+
+    def test_codex_moves_every_key_and_removes_file(self):
+        from core import common
+
+        legacy = common._codex_env_file()
+        legacy.write_text("# mine\nexport ARIZE_TRACE_ENABLED=false\nARIZE_USER_ID='bob'\nOTHER=\"x\"\n")
+        assert env.trace_enabled("codex") is False
+        assert json.loads(self._settings("codex").read_text()) == {
+            "env": {"ARIZE_TRACE_ENABLED": "false", "ARIZE_USER_ID": "bob", "OTHER": "x"}
+        }
+        assert not legacy.exists()
+
+    def test_codex_keeps_lines_it_did_not_move(self):
+        from core import common
+
+        legacy = common._codex_env_file()
+        legacy.write_text("export ARIZE_TRACE_ENABLED=true\nsource ~/.profile\n")
+        common.migrate_legacy_env("codex")
+        assert legacy.read_text() == "source ~/.profile\n"
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_nothing_to_move_creates_nothing(self, harness):
+        from core import common
+
+        assert common.migrate_legacy_env(harness) is False
+        assert not self._settings(harness).exists()
+
+    def test_existing_settings_file_wins_and_legacy_is_left(self):
+        from core import common
+
+        path = self._settings("codex")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true"}}))
+        legacy = common._codex_env_file()
+        legacy.write_text("export ARIZE_TRACE_ENABLED=false\n")
+        assert env.trace_enabled("codex") is True
+        assert legacy.exists()
+
+    def test_failed_codex_migration_keeps_reading_arize_env_sh(self, monkeypatch):
+        from core import common
+
+        legacy = common._codex_env_file()
+        legacy.write_text("export ARIZE_TRACE_ENABLED=false\nARIZE_USER_ID=bob\n")
+        monkeypatch.setattr(common, "_create_once", lambda path, text: False)
+        monkeypatch.delenv("ARIZE_USER_ID", raising=False)
+        assert env.trace_enabled("codex") is False
+        common.apply_harness_env("codex")
+        assert os.environ["ARIZE_USER_ID"] == "bob"
+        assert legacy.exists()
+        assert not self._settings("codex").exists()
+
+    def test_other_harnesses_never_migrate(self):
+        from core import common
+
+        common._codex_env_file().write_text("export ARIZE_TRACE_ENABLED=false\n")
+        assert common.migrate_legacy_env("cursor") is False
+
+    def test_apply_harness_env_overrides_process_env(self, monkeypatch):
+        from core import common
+
+        monkeypatch.setenv("ARIZE_USER_ID", "shell")
+        monkeypatch.delenv("ARIZE_VERBOSE", raising=False)
+        common._codex_env_file().write_text("ARIZE_USER_ID=file\nARIZE_VERBOSE=true\n")
+        common.apply_harness_env("codex")
+        assert os.environ["ARIZE_USER_ID"] == "file"
+        assert os.environ["ARIZE_VERBOSE"] == "true"
+
+
+class TestSetupWritesTraceSetting:
+    def test_adds_missing_value_from_env(self, monkeypatch):
+        from core import common
+        from core.setup import _write_trace_setting
+
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        _write_trace_setting("gemini")
+        assert json.loads(common.trace_settings_path("gemini").read_text()) == {"env": {"ARIZE_TRACE_ENABLED": "false"}}
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        _write_trace_setting("gemini")
+        assert json.loads(common.trace_settings_path("gemini").read_text()) == {"env": {"ARIZE_TRACE_ENABLED": "false"}}
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_skips_claude_and_codex(self, harness):
+        from core import common
+        from core.setup import _write_trace_setting
+
+        _write_trace_setting(harness)
+        assert not common.trace_settings_path(harness).exists()
+
+
+class TestUpdateHarnessEnv:
+    def test_defaults_never_replace_existing_value(self):
+        from core import common
+
+        common.update_harness_env("codex", defaults={"ARIZE_TRACE_ENABLED": "true"})
+        path = common.trace_settings_path("codex")
+        path.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}, "note": 1}))
+        common.update_harness_env("codex", values={"ARIZE_USER_ID": "a"}, defaults={"ARIZE_TRACE_ENABLED": "true"})
+        assert json.loads(path.read_text()) == {
+            "env": {"ARIZE_TRACE_ENABLED": "false", "ARIZE_USER_ID": "a"},
+            "note": 1,
+        }
+
+    def test_migrates_before_writing(self):
+        from core import common
+
+        common._codex_env_file().write_text("export ARIZE_TRACE_ENABLED=false\n")
+        common.update_harness_env("codex", defaults={"ARIZE_TRACE_ENABLED": "true"})
+        assert json.loads(common.trace_settings_path("codex").read_text()) == {"env": {"ARIZE_TRACE_ENABLED": "false"}}
+
+    @pytest.mark.parametrize(
+        "text", ["{broken", "[]", json.dumps({"env": []}), json.dumps({"env": {"ARIZE_VERBOSE": True}})]
+    )
+    def test_unreadable_file_raises_and_is_kept(self, text):
+        from core import common
+
+        path = common.trace_settings_path("codex")
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+        with pytest.raises(ValueError):
+            common.update_harness_env("codex", defaults={"ARIZE_TRACE_ENABLED": "true"})
+        assert path.read_text() == text
 
 
 # ── send_span tests ──────────────────────────────────────────────────────

@@ -35,7 +35,7 @@ Pass `--with-skills` to also copy the `manage-claude-code-tracing` skill into th
 
 ### Claude Code marketplace
 
-The marketplace flow registers the hooks but skips the interactive wizard, so backend credentials and content-logging preferences must be set directly in `~/.claude/settings.json` under `env`:
+The marketplace flow registers the hooks but skips the interactive wizard, so backend credentials and content-logging preferences must be set directly in `~/.arize/harness/settings/claude-code.json` under `env`:
 
 ```json
 {
@@ -50,7 +50,7 @@ The marketplace flow registers the hooks but skips the interactive wizard, so ba
 }
 ```
 
-For Phoenix, swap the Arize keys for `PHOENIX_ENDPOINT` (and optional `PHOENIX_API_KEY`). Each `ARIZE_LOG_*` flag accepts `"true"` or `"false"` — set to `"false"` to opt out per category. Env values take precedence over `~/.arize/harness/config.json`.
+For Phoenix, swap the Arize keys for `PHOENIX_ENDPOINT` (and optional `PHOENIX_API_KEY`). Each `ARIZE_LOG_*` flag accepts `"true"` or `"false"` — set to `"false"` to opt out per category. Env values take precedence over `~/.arize/harness/config.json`. Values an older install put in `~/.claude/settings.json` under `env` are copied there on the next hook run and removed from `settings.json` the next time setup runs.
 
 Install:
 

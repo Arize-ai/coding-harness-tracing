@@ -554,3 +554,49 @@ class TestMainMigrate:
             main()
         assert exc.value.code == 0
         assert not json_path.exists()
+
+
+class TestReadJsonFile:
+    def test_ok(self, tmp_path):
+        from core.config import read_json_file
+
+        path = tmp_path / "a.json"
+        path.write_text('{"a": 1}')
+        assert read_json_file(path) == ({"a": 1}, "ok")
+
+    def test_missing(self, tmp_path):
+        from core.config import read_json_file
+
+        assert read_json_file(tmp_path / "nope.json") == (None, "missing")
+
+    @pytest.mark.parametrize("text", ["{broken", "\xff"])
+    def test_unreadable(self, tmp_path, text):
+        from core.config import read_json_file
+
+        path = tmp_path / "a.json"
+        path.write_bytes(text.encode("latin-1"))
+        assert read_json_file(path) == (None, "unreadable")
+
+    def test_directory_is_unreadable(self, tmp_path):
+        from core.config import read_json_file
+
+        assert read_json_file(tmp_path) == (None, "unreadable")
+
+
+class TestJsonField:
+    @pytest.mark.parametrize(
+        "data, keys, expected",
+        [
+            ({"a": {"b": 2}}, ("a", "b"), (2, "ok")),
+            ({"a": {"b": None}}, ("a", "b"), (None, "ok")),
+            ({"a": {}}, ("a", "b"), (None, "missing")),
+            ({}, ("a", "b"), (None, "missing")),
+            ({"a": []}, ("a", "b"), (None, "unreadable")),
+            ([], ("a",), (None, "unreadable")),
+            ({"a": 1}, (), ({"a": 1}, "ok")),
+        ],
+    )
+    def test_walk(self, data, keys, expected):
+        from core.config import json_field
+
+        assert json_field(data, *keys) == expected

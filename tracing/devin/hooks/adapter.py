@@ -36,8 +36,8 @@ _EMITTED_FILE_NAME = "emitted_requests.txt"
 
 
 def check_requirements() -> bool:
-    """Return True if ``env.trace_enabled``. Create STATE_DIR if so."""
-    if not env.trace_enabled:
+    """Return True if ``env.trace_enabled(SERVICE_NAME)``. Create STATE_DIR if so."""
+    if not env.trace_enabled(SERVICE_NAME):
         return False
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)

@@ -11,12 +11,17 @@ import pytest
 
 import tracing.codex._toml as codex_toml
 import tracing.codex.install as codex_install
+from core.common import trace_settings_path
 from core.setup import NotRegistered
 from tracing.codex.constants import NOTIFY_BIN_NAME
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+def _harness_env():
+    return json.loads(trace_settings_path("codex").read_text())["env"]
 
 
 PHOENIX_BACKEND = ("phoenix", {"endpoint": "http://localhost:6006", "api_key": ""})
@@ -241,7 +246,7 @@ class TestInstall:
         codex_install.install()
 
         assert (custom_home / "config.toml").is_file()
-        assert (custom_home / "arize-env.sh").is_file()
+        assert trace_settings_path("codex").is_file()
         assert not (fake_home / ".codex").exists()
 
     @pytest.mark.parametrize("raw_home", ["~/.codex", "$HOME/.codex"], ids=["tilde", "env-var"])
@@ -255,7 +260,7 @@ class TestInstall:
         codex_install.install()
 
         assert (default_home / "config.toml").is_file()
-        assert (default_home / "arize-env.sh").is_file()
+        assert trace_settings_path("codex").is_file()
 
     def test_empty_codex_home_uses_default(self, fake_home, mock_prompts, monkeypatch):
         monkeypatch.setenv("CODEX_HOME", "")
@@ -263,7 +268,7 @@ class TestInstall:
         codex_install.install()
 
         assert (fake_home / ".codex" / "config.toml").is_file()
-        assert (fake_home / ".codex" / "arize-env.sh").is_file()
+        assert trace_settings_path("codex").is_file()
 
     def test_install_writes_notify_only_layout(self, fake_home, mock_prompts):
         """Fresh install writes one `notify = [...]` entry; no lifecycle hooks, no otel."""
@@ -295,10 +300,23 @@ class TestInstall:
     def test_install_writes_env_file(self, fake_home, mock_prompts):
         codex_install.install()
 
-        env_path = fake_home / ".codex" / "arize-env.sh"
-        assert env_path.is_file()
-        env_text = env_path.read_text()
-        assert "export ARIZE_TRACE_ENABLED=true" in env_text
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true"}
+        assert not (fake_home / ".codex" / "arize-env.sh").exists()
+
+    def test_reinstall_keeps_trace_disabled(self, fake_home, mock_prompts):
+        codex_install.install()
+        trace_settings_path("codex").write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        codex_install.install()
+        assert _harness_env()["ARIZE_TRACE_ENABLED"] == "false"
+
+    def test_install_migrates_arize_env_sh(self, fake_home, mock_prompts, monkeypatch):
+        legacy = fake_home / ".codex" / "arize-env.sh"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("export ARIZE_TRACE_ENABLED=false\nexport ARIZE_VERBOSE=true\n")
+        monkeypatch.setattr("core.common._codex_env_file", lambda: legacy)
+        codex_install.install()
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "false", "ARIZE_VERBOSE": "true"}
+        assert not legacy.exists()
 
     def test_install_existing_codex_entry_only_updates_project_name(self, fake_home, monkeypatch):
         config_file = fake_home / ".arize" / "harness" / "config.json"
@@ -436,8 +454,7 @@ class TestInstall:
 
         codex_install.install()
 
-        env_text = (fake_home / ".codex" / "arize-env.sh").read_text()
-        assert "export ARIZE_USER_ID=test-user" in env_text
+        assert _harness_env()["ARIZE_USER_ID"] == "test-user"
 
     def test_install_with_skills_copies_skills(self, fake_home, mock_prompts):
         with patch.object(codex_install, "install_skills") as m_install_skills:
@@ -555,7 +572,7 @@ class TestUninstall:
         assert "notify" not in remaining
         assert "hooks" not in remaining
 
-        assert not (fake_home / ".codex" / "arize-env.sh").is_file()
+        assert not trace_settings_path("codex").exists()
 
     def test_uninstall_preserves_foreign_notify(self, fake_home, mock_prompts):
         toml_path = fake_home / ".codex" / "config.toml"
@@ -563,7 +580,7 @@ class TestUninstall:
         toml_path.write_text('notify = ["/usr/local/bin/my-custom-hook", "--flag"]\n')
         with pytest.raises(NotRegistered, match="Codex runs one notify program"):
             codex_install.install()
-        assert (fake_home / ".codex" / "arize-env.sh").is_file()
+        assert trace_settings_path("codex").is_file()
         assert codex_toml._toml_load_strict(toml_path)["notify"] == ["/usr/local/bin/my-custom-hook", "--flag"]
 
         codex_install.uninstall()
@@ -640,7 +657,7 @@ class TestDryRun:
         codex_install.install()
 
         toml_path = fake_home / ".codex" / "config.toml"
-        env_path = fake_home / ".codex" / "arize-env.sh"
+        env_path = trace_settings_path("codex")
         assert toml_path.is_file()
         assert env_path.is_file()
 
@@ -1261,37 +1278,29 @@ class TestTomlEdgeCases:
 
 
 class TestWriteEnvFile:
-    """Tests for _write_env_file."""
+    """Tests for _write_env_file (settings/codex.json)."""
 
-    def test_env_file_permissions(self, tmp_path):
-        p = tmp_path / "env.sh"
-        codex_install._write_env_file(p)
-        mode = oct(p.stat().st_mode & 0o777)
-        assert mode == "0o600"
+    def test_permissions(self):
+        codex_install._write_env_file()
+        assert oct(trace_settings_path("codex").stat().st_mode & 0o777) == "0o600"
 
-    def test_env_file_without_user_id(self, tmp_path):
-        p = tmp_path / "env.sh"
-        codex_install._write_env_file(p)
-        text = p.read_text()
-        assert "ARIZE_USER_ID" not in text
-        assert "ARIZE_TRACE_ENABLED=true" in text
+    def test_without_user_id(self):
+        codex_install._write_env_file()
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true"}
 
-    def test_env_file_with_user_id(self, tmp_path):
-        p = tmp_path / "env.sh"
-        codex_install._write_env_file(p, user_id="alice")
-        text = p.read_text()
-        assert "export ARIZE_USER_ID=alice" in text
+    def test_with_user_id(self):
+        codex_install._write_env_file(user_id="alice")
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true", "ARIZE_USER_ID": "alice"}
 
-    def test_env_file_creates_parent_dirs(self, tmp_path):
-        p = tmp_path / "subdir" / "env.sh"
-        codex_install._write_env_file(p)
-        assert p.is_file()
+    def test_without_user_id_drops_old_one(self):
+        codex_install._write_env_file(user_id="alice")
+        codex_install._write_env_file()
+        assert _harness_env() == {"ARIZE_TRACE_ENABLED": "true"}
 
-    def test_env_file_dry_run(self, tmp_path, monkeypatch):
+    def test_dry_run(self, monkeypatch):
         monkeypatch.setenv("ARIZE_DRY_RUN", "true")
-        p = tmp_path / "env.sh"
-        codex_install._write_env_file(p)
-        assert not p.exists()
+        codex_install._write_env_file()
+        assert not trace_settings_path("codex").exists()
 
 
 # ---------------------------------------------------------------------------

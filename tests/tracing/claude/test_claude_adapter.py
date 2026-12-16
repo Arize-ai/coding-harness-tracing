@@ -262,7 +262,9 @@ class TestCheckRequirements:
 
     def test_disabled_returns_false(self, tmp_harness_dir, monkeypatch):
         """trace_enabled=False -> returns False, STATE_DIR not created."""
-        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        from core import common
+
+        common._claude_settings_file().write_text('{"env": {"ARIZE_TRACE_ENABLED": "false"}}')
         state_dir = tmp_harness_dir / "state" / "claude-code-nope"
         monkeypatch.setattr(adapter, "STATE_DIR", state_dir)
         assert adapter.check_requirements() is False
