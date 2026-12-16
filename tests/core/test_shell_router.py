@@ -1,592 +1,461 @@
-"""Tests for the rewritten install.sh shell router.
+"""Behaviour tests for install.sh, run against stub uv, arize-harness and old-venv binaries.
 
-Validates the thin shell router structure, dispatch logic, and smoke-test
-behaviors specified in the task: help, no-args, and bogus-command.
+Every run gets a throwaway HOME and a PATH of only the stub folder plus /usr/bin:/bin,
+so no real uv, arize-harness or user config is ever reached.
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
-import re
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
 
-INSTALL_SH = os.path.join(os.path.dirname(__file__), "..", "..", "install.sh")
-
-
-def _read_install_sh() -> str:
-    with open(INSTALL_SH) as f:
-        return f.read()
-
-
-def _run_install_sh(*args, home=None, wheel_dir=None, env_extra=None, timeout=90):
-    """Run install.sh with a predictable environment.
-
-    One helper because three call sites were building this by hand. stdin is
-    always /dev/null: a test that hangs on a prompt is worse than one that fails,
-    and the harness installers do prompt.
-    """
-    env = {**os.environ, "NO_COLOR": "1"}
-    env.pop("ARIZE_WHEEL_DIR", None)
-    if home is not None:
-        env["HOME"] = str(home)
-    if env_extra:
-        env.update(env_extra)
-    cmd = ["bash", INSTALL_SH, *args]
-    if wheel_dir is not None:
-        cmd += ["--wheel-dir", str(wheel_dir)]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
-
-
-# ---------------------------------------------------------------------------
-# Syntax & structure tests
-# ---------------------------------------------------------------------------
-
-
-class TestShellSyntax:
-    """Verify the script is syntactically valid bash."""
-
-    def test_bash_syntax_check(self):
-        """bash -n parses the file without errors."""
-        result = subprocess.run(
-            ["bash", "-n", INSTALL_SH],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert result.returncode == 0, f"Syntax error:\n{result.stderr}"
-
-    def test_starts_with_shebang(self):
-        text = _read_install_sh()
-        assert text.startswith("#!/bin/bash"), "Missing bash shebang"
-
-    def test_set_euo_pipefail(self):
-        text = _read_install_sh()
-        assert "set -euo pipefail" in text, "Missing strict mode"
-
-    def test_line_count_under_515(self):
-        """Router should stay under 515 lines, well under the old 1919.
-
-        The cap is a ratchet against bash creeping back in: logic here is not
-        unit-testable, not type-checked, and has to be mirrored in install.bat
-        for Windows. Anything that can live in `core/setup/` belongs there.
-
-        Raised from 400 when offline wheel install landed (--wheel-dir): flag
-        parsing and the pip invocation both run before the venv exists, so they
-        cannot move to Python. Raised from 460 for the hash-verified pip bootstrap,
-        which must run before project code is installed and work from the single
-        downloaded installer. Raised from 500 so offline certifi wheels can be
-        checked before replacing an existing venv. If you raise it again,
-        change this rationale too.
-        """
-        text = _read_install_sh()
-        lines = text.strip().splitlines()
-        assert len(lines) <= 515, f"install.sh has {len(lines)} lines — should be under 515"
-
-
-# ---------------------------------------------------------------------------
-# Function definition tests
-# ---------------------------------------------------------------------------
-
-
-class TestFunctionsDefined:
-    """Verify that all required shell functions exist."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    @pytest.mark.parametrize(
-        "func",
-        [
-            "info",
-            "warn",
-            "err",
-            "header",
-            "command_exists",
-            "find_python",
-            "venv_python",
-            "venv_pip",
-            "git_sync_harness_repo",
-            "install_repo_tarball",
-            "install_repo",
-            "setup_venv",
-            "harness_dir",
-            "usage",
-            "main",
-        ],
-    )
-    def test_function_defined(self, func):
-        # Match "funcname() {" or "funcname ()" patterns
-        pattern = rf"^{func}\s*\(\)"
-        assert re.search(pattern, self.text, re.MULTILINE), f"Function {func}() not defined in install.sh"
-
-    def test_no_old_setup_functions(self):
-        """Old monolith functions should be removed."""
-        for old_func in [
-            "setup_claude",
-            "setup_cursor",
-            "setup_codex",
-            "setup_copilot",
-            "setup_shared_runtime",
-            "do_uninstall",
-            "update_install",
-            "write_config",
-            "collect_backend_credentials",
-            "install_skills",
-            # Dead when removed: never called, and Python's getpass replaced the
-            # masked-input one. Guarded here so they cannot creep back.
-            "tty_input",
-            "tty_read_masked_line",
-        ]:
-            pattern = rf"^{old_func}\s*\(\)"
-            assert not re.search(
-                pattern, self.text, re.MULTILINE
-            ), f"Old function {old_func}() should be removed from the router"
-
-
-# ---------------------------------------------------------------------------
-# Harness name mapping tests
-# ---------------------------------------------------------------------------
-
-
-class TestHarnessMapping:
-    """Verify the harness_dir case statement maps correctly."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_claude_maps_to_tracing_claude_code(self):
-        # Both spellings: "claude" is the CLI name, "claude-code" the config key
-        # that list_installed_harnesses() hands back. See
-        # TestConfigKeysResolveInHarnessDir for why the alias exists.
-        assert 'claude|claude-code)  echo "tracing/claude_code"' in self.text
-
-    def test_codex_maps_to_tracing_codex(self):
-        assert 'codex)   echo "tracing/codex"' in self.text
-
-    def test_copilot_maps_to_tracing_copilot(self):
-        assert 'copilot) echo "tracing/copilot"' in self.text
-
-    def test_cursor_maps_to_tracing_cursor(self):
-        assert 'cursor)  echo "tracing/cursor"' in self.text
-
-    def test_opencode_maps_to_tracing_opencode(self):
-        assert "opencode)" in self.text and '"tracing/opencode"' in self.text
-
-    def test_omp_maps_to_tracing_omp(self):
-        assert "omp)" in self.text and '"tracing/omp"' in self.text
-
-
-# ---------------------------------------------------------------------------
-# Usage output tests
-# ---------------------------------------------------------------------------
-
-
-class TestUsageOutput:
-    """Verify the usage() function includes all required content."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_title(self):
-        assert "Arize Coding Harness Tracing Installer" in self.text
-
-    @pytest.mark.parametrize(
-        "cmd",
-        ["claude", "codex", "copilot", "cursor", "opencode", "omp", "update", "uninstall"],
-    )
-    def test_command_listed(self, cmd):
-        assert cmd in self.text
-
-    def test_with_skills_flag(self):
-        assert "--with-skills" in self.text
-
-    def test_branch_flag(self):
-        assert "--branch NAME" in self.text
-
-
-# ---------------------------------------------------------------------------
-# Smoke tests (subprocess execution)
-# ---------------------------------------------------------------------------
-
-
-class TestSmokeTests:
-    """Run the actual script with safe arguments."""
-
-    def test_help_exits_zero(self):
-        result = _run_install_sh("--help")
-        assert result.returncode == 0
-        assert "Arize Coding Harness Tracing Installer" in result.stdout
-
-    def test_help_flag_h(self):
-        result = _run_install_sh("-h")
-        assert result.returncode == 0
-        assert "Usage:" in result.stdout
-
-    def test_help_word(self):
-        result = _run_install_sh("help")
-        assert result.returncode == 0
-
-    def test_no_args_exits_nonzero(self):
-        result = _run_install_sh()
-        assert result.returncode != 0
-        assert "Usage:" in result.stdout
-
-    def test_bogus_command_exits_nonzero(self):
-        result = _run_install_sh("bogus")
-        assert result.returncode != 0
-        assert "Unknown command" in result.stderr
-
-    def test_uninstall_bogus_harness_exits_nonzero(self):
-        """uninstall <invalid> should fail."""
-        result = _run_install_sh("uninstall", "invalid-harness")
-        assert result.returncode != 0
-
-    def test_update_without_install_fails(self):
-        """update should fail if no venv exists at ~/.arize/harness/venv."""
-        # Use a fake HOME so we don't touch real install
-        result = _run_install_sh("update", env_extra={"HOME": "/tmp/arize-test-nonexistent"})
-        assert result.returncode != 0
-
-
-# ---------------------------------------------------------------------------
-# Dispatch logic tests
-# ---------------------------------------------------------------------------
-
-
-class TestDispatchLogic:
-    """Verify that the main() case statement dispatches correctly."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_dispatches_harness_commands(self):
-        """Every supported harness must appear in the main() case dispatch line."""
-        expected = [
-            "claude",
-            "codex",
-            "copilot",
-            "cursor",
-            "gemini",
-            "kiro",
-            "antigravity",
-            "opencode",
-            "omp",
-            "devin",
-        ]
-        # Find the dispatch alternation once (the case branch that calls
-        # install_harness), then assert every harness name is present in it.
-        match = re.search(
-            r"case\s+\"\$cmd\".*?\n\s*([a-z0-9_|]+)\)\s*\n\s*install_harness",
-            self.text,
-            re.DOTALL,
-        )
-        assert match, "main() case dispatch line calling install_harness not found"
-        dispatched = match.group(1).split("|")
-        for harness in expected:
-            assert harness in dispatched, f"main() case dispatch missing harness: {harness}"
-        """claude|codex|copilot|cursor|gemini|kiro|opencode|omp|devin should be dispatched."""
-
-    def test_install_harness_called(self):
-        """install_harness function should be called for harness commands."""
-        assert 'install_harness "$cmd"' in self.text
-
-    def test_install_harness_defined(self):
-        """install_harness must be defined if it's called."""
-        # This is a critical check: the function is called but must exist
-        calls = re.findall(r"install_harness\b", self.text)
-        definitions = re.findall(r"^install_harness\s*\(\)", self.text, re.MULTILINE)
-        if calls:
-            assert len(definitions) > 0, (
-                "install_harness is called but never defined — "
-                "this will cause claude/codex/copilot/cursor commands to fail"
-            )
-
-    def test_uninstall_dispatches_to_python(self):
-        """Uninstall with harness should dispatch to <dir>/install.py uninstall."""
-        # The actual line is: "$vp" "${INSTALL_DIR}/${dir}/install.py" uninstall
-        assert "install.py" in self.text and "uninstall" in self.text
-
-    def test_full_uninstall_dispatches_to_wipe(self):
-        """Uninstall without harness should call core.setup.wipe."""
-        assert "core.setup.wipe" in self.text
-
-    def test_full_uninstall_runs_per_harness_uninstall_before_wipe(self):
-        """Full uninstall must iterate installed harnesses and call each
-        harness's install.py uninstall before the shared-runtime wipe.
-
-        Regression guard: wipe.py intentionally does NOT touch
-        ~/.claude/settings.json, ~/.cursor/hooks.json, ~/.codex/config.toml,
-        or .github/hooks/*. Callers must run each harness uninstall first to
-        clean those external registrations. install.bat does this; install.sh
-        previously omitted it, leaving orphaned hook entries after full
-        uninstall.
-        """
-        # Extract the full-uninstall branch (the `else` clause after
-        # `if [[ -n "$subcmd" ]]`). It must list harnesses and invoke
-        # each harness install.py with uninstall BEFORE running wipe.
-        text = self.text
-        wipe_idx = text.find('"$vp" -m core.setup.wipe')
-        assert wipe_idx >= 0, "wipe call not found"
-
-        # The list_installed_harnesses invocation must appear before the
-        # wipe call, and an install.py uninstall dispatch must appear
-        # between them.
-        pre_wipe = text[:wipe_idx]
-        assert "list_installed_harnesses" in pre_wipe, "Full uninstall does not iterate installed harnesses before wipe"
-        # run_harness_py dispatches to install.py — as a file in repo mode, as a
-        # module in wheel mode. Either way it must run before the wipe.
-        assert (
-            'run_harness_py "$key" "$vp" uninstall' in pre_wipe
-        ), "Full uninstall does not invoke per-harness uninstall before wipe"
-
-    def test_update_calls_pip_install(self):
-        assert "pip" in self.text and "install" in self.text
-
-    def test_update_lists_installed_harnesses(self):
-        assert "list_installed_harnesses" in self.text
-
-
-# ---------------------------------------------------------------------------
-# Flag parsing tests
-# ---------------------------------------------------------------------------
-
-
-class TestFlagParsing:
-    """Verify flag parsing in main()."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_with_skills_flag_parsed(self):
-        assert "--with-skills)" in self.text
-        assert "with_skills=true" in self.text
-
-    def test_branch_flag_parsed(self):
-        assert "--branch)" in self.text
-        assert "INSTALL_BRANCH=" in self.text
-
-    def test_env_var_default_branch(self):
-        assert "ARIZE_INSTALL_BRANCH" in self.text
-
-    def test_non_interactive_flag_parsed(self):
-        assert "--non-interactive|-y)" in self.text
-        assert "export ARIZE_NONINTERACTIVE=1" in self.text
-
-    def test_json_flag_parsed(self):
-        assert "--json)" in self.text
-        assert 'status_args="--json"' in self.text
-
-
-class TestUpdateNonInteractiveGate:
-    """`update` re-registers harnesses, which prompts for each project name.
-
-    With no terminal that used to die with an EOFError. The fallback must be
-    gated on there being no terminal, so an interactive update keeps its prompts.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_update_falls_back_when_no_terminal(self):
-        assert '[[ -n "$_tty_in" ]] || export ARIZE_NONINTERACTIVE=1' in self.text
-
-    def test_gate_lives_in_the_update_arm(self):
-        """Guard against the export drifting somewhere it would always apply."""
-        update_arm = self.text.split("        update)", 1)[1].split("        -h|--help|help)", 1)[0]
-        assert '[[ -n "$_tty_in" ]] || export ARIZE_NONINTERACTIVE=1' in update_arm
-
-    def test_gate_reuses_the_scripts_own_tty_detection(self):
-        """_tty_in is how the rest of the script already decides if it can prompt."""
-        assert '_tty_in="/dev/tty"' in self.text
-        assert self.text.index('_tty_in="/dev/tty"') < self.text.index('[[ -n "$_tty_in" ]] || export')
-
-
-# ---------------------------------------------------------------------------
-# Constants tests
-# ---------------------------------------------------------------------------
-
-
-class TestConstants:
-    """Verify the script declares expected constants."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_repo_url(self):
-        assert "https://github.com/Arize-ai/coding-harness-tracing.git" in self.text
-
-    def test_install_dir(self):
-        assert "${HOME}/.arize/harness" in self.text
-
-    def test_venv_dir(self):
-        assert "${INSTALL_DIR}/venv" in self.text
-
-    def test_tarball_url(self):
-        assert "archive/refs/heads/" in self.text
-
-
-class TestWheelDirParsing:
-    """`--wheel-dir` installs from local wheels, fetching nothing."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self):
-        self.text = _read_install_sh()
-
-    def test_flag_and_env_var_both_wired(self):
-        assert "--wheel-dir)" in self.text
-        assert "ARIZE_WHEEL_DIR" in self.text
-
-    def test_pip_uses_no_index(self):
-        """--no-index is what makes a missing wheel loud instead of a PyPI fetch."""
-        assert '--no-index --find-links "$WHEEL_DIR" coding-harness-tracing' in self.text
-
-    def test_documented_in_usage(self):
-        assert "--wheel-dir DIR" in self.text
-
-    def test_harness_py_falls_back_to_module(self):
-        """A wheel install has no source tree, so install.py runs as a module."""
-        assert 'run_with_tty "$vp" -m "${dir//\\//.}.install"' in self.text
-
-
-class TestWheelDirBehaviour:
-    """Run the script for real, with a throwaway HOME and no network."""
-
-    def test_missing_directory_is_fatal(self, tmp_path):
-        result = _run_install_sh("claude", home=tmp_path, wheel_dir=tmp_path / "nope")
-        assert result.returncode != 0
-        assert "needs a directory" in result.stderr
-
-    def test_directory_without_a_wheel_is_fatal(self, tmp_path):
-        """Fail before touching anything, rather than silently falling back."""
-        empty = tmp_path / "wheels"
-        empty.mkdir()
-        result = _run_install_sh("claude", home=tmp_path, wheel_dir=empty)
-        assert result.returncode != 0
-        assert "No coding_harness_tracing-*.whl" in result.stderr
-        assert not (tmp_path / ".arize").exists()
-
-    def test_never_downloads_the_repo(self, tmp_path):
-        """The whole point: no tarball, no clone, no source tree.
-
-        A deliberately corrupt wheel makes pip fail, which is fine — what
-        matters is that nothing was fetched on the way there.
-        """
-        wheels = tmp_path / "wheels"
-        wheels.mkdir()
-        (wheels / "coding_harness_tracing-0.1.0-py3-none-any.whl").write_bytes(b"not a wheel")
-
-        result = _run_install_sh("claude", home=tmp_path, wheel_dir=wheels)
-
-        assert result.returncode != 0
-        combined = result.stdout + result.stderr
-        assert "Downloading coding-harness-tracing tarball" not in combined
-        assert "Extracted to" not in combined
-        assert not (tmp_path / ".arize" / "harness" / "pyproject.toml").exists()
-        assert not (tmp_path / ".arize" / "harness" / ".git").exists()
-
-    def test_places_install_sh_for_later_commands(self, tmp_path):
-        """`status`, `update` and `uninstall` are all documented as running from
-        ~/.arize/harness/install.sh, which repo mode gets via the extract.
-        Without this copy the install works and then cannot be verified."""
-        wheels = tmp_path / "wheels"
-        wheels.mkdir()
-        (wheels / "coding_harness_tracing-0.1.0-py3-none-any.whl").write_bytes(b"not a wheel")
-
-        _run_install_sh("claude", home=tmp_path, wheel_dir=wheels)
-
-        placed = tmp_path / ".arize" / "harness" / "install.sh"
-        assert placed.is_file()
-        assert os.access(placed, os.X_OK)
-
-    def test_update_refuses_without_a_source_tree(self, tmp_path):
-        """Rather than quietly converting an offline install to a network one."""
-        harness = tmp_path / ".arize" / "harness"
-        (harness / "venv" / "bin").mkdir(parents=True)
-        # A venv python that exists so update gets past its own guard.
-        (harness / "venv" / "bin" / "python").symlink_to(sys.executable)
-        (harness / "venv" / "bin" / "pip").symlink_to(sys.executable)
-
-        result = _run_install_sh("update", home=tmp_path)
-
-        assert result.returncode != 0
-        assert "no source tree to update" in result.stderr
-
-
-class TestConfigKeysResolveInHarnessDir:
-    """Every key that can appear in config.json must resolve in harness_dir().
-
-    `update` and full `uninstall` discover harnesses through
-    list_installed_harnesses(), which yields *config keys* (each harness's
-    HARNESS_NAME), then look each one up with harness_dir(), which knew only CLI
-    names. Claude Code writes "claude-code" while its CLI name is "claude", so
-    both loops skipped it with "Unknown harness: claude-code (skipping)".
-
-    The consequence was not cosmetic: a full uninstall wiped the venv and left 16
-    hook entries live in ~/.claude/settings.json pointing at the deleted path, so
-    Claude Code then tried to exec missing binaries on every hook event. wipe.py
-    deliberately does not touch settings.json — the per-harness uninstall is the
-    only thing that cleans it, and it was the step being skipped.
-
-    Discovered from the constants rather than hardcoded, so a new harness whose
-    HARNESS_NAME differs from its CLI name fails here instead of in the field.
-    """
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="install.sh needs bash")
+
+REPO = Path(__file__).resolve().parents[2]
+INSTALL_SH = REPO / "install.sh"
+HARNESSES = ["claude", "codex", "copilot", "cursor", "gemini", "kiro", "antigravity", "opencode", "omp", "devin"]
+
+# Logs its argv, then acts out what the real binary would do to HOME.
+STUB_UV = r"""#!/bin/bash
+echo "uv $*" >> "$STUB_LOG"
+tools="$HOME/.local/share/uv/tools"; bin="$HOME/.local/bin"
+case "$1 ${2:-}" in
+    "--version ") echo "uv 0.13.5" ;;
+    "tool dir") [[ "${3:-}" == --bin ]] && echo "$bin" || echo "$tools" ;;
+    "tool install")
+        [[ -z "${STUB_UV_FAIL:-}" ]] || exit 1
+        env="$tools/coding-harness-tracing"
+        mkdir -p "$env/bin" "$bin"
+        touch "$env/uv-receipt.toml"
+        cp "$STUB_DIR/arize-harness" "$env/bin/arize-harness"
+        cp "$STUB_DIR/tool-python" "$env/bin/python"
+        ln -sf "$env/bin/arize-harness" "$bin/arize-harness"
+        ;;
+    "tool uninstall") rm -rf "$tools/coding-harness-tracing" "$bin/arize-harness" ;;
+esac
+"""
+
+STUB_ARIZE_HARNESS = r"""#!/bin/bash
+echo "arize-harness[$0] $*" >> "$STUB_LOG"
+case "$1" in
+    setup) [[ " ${STUB_SETUP_FAIL:-} " != *" $2 "* ]] ;;
+    uninstall) [[ "${2:-}" != --all ]] || rm -rf "$HOME/.arize/harness" ;;
+    update) echo "pipx upgrade coding-harness-tracing" >&2; exit 1 ;;
+esac
+"""
+
+# Answers list_installed_harnesses() with $STUB_CONFIGURED.
+STUB_TOOL_PYTHON = r"""#!/bin/bash
+echo "tool-python $*" >> "$STUB_LOG"
+[[ -z "${STUB_LIST_FAIL:-}" ]] || exit 1
+printf '%s\n' ${STUB_CONFIGURED:-}
+"""
+
+STUB_VENV_PYTHON = r"""#!/bin/bash
+echo "venv-python $*" >> "$STUB_LOG"
+case "$1 $2" in
+    "-c "*) printf '%s\n' ${STUB_CONFIGURED:-} ;;
+    "-m core.setup.wipe") rm -rf "$HOME/.arize/harness" ;;
+esac
+"""
+
+OLD_TREE = ["pyproject.toml", ".git/HEAD", "core/__init__.py", "tracing/claude_code/skills/x/SKILL.md"]
+KEPT = ["config.json", "state/s.json", "logs/claude-code.log", "manifest.json", "claude_plugin/hooks/hooks.json"]
+
+
+class Sandbox:
+    def __init__(self, tmp_path: Path, with_uv: bool = True):
+        self.root = tmp_path
+        self.home = tmp_path / "home"
+        self.stubs = tmp_path / "stubs"
+        self.bin = tmp_path / "bin"
+        self.log = tmp_path / "calls.log"
+        for d in (self.home, self.stubs, self.bin):
+            d.mkdir()
+        self.log.touch()
+        self.write(self.stubs / "arize-harness", STUB_ARIZE_HARNESS)
+        self.write(self.stubs / "tool-python", STUB_TOOL_PYTHON)
+        if with_uv:
+            self.write(self.bin / "uv", STUB_UV)
+        (self.bin / "python3").symlink_to(sys.executable)
 
     @staticmethod
-    def _config_keys() -> list:
-        import importlib
+    def write(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
 
-        repo_root = Path(INSTALL_SH).resolve().parent
-        keys = []
-        for constants in sorted((repo_root / "tracing").glob("*/constants.py")):
-            module = importlib.import_module(f"tracing.{constants.parent.name}.constants")
-            name = getattr(module, "HARNESS_NAME", None)
-            if name:
-                keys.append(name)
-        return keys
+    @property
+    def install_dir(self) -> Path:
+        return self.home / ".arize" / "harness"
 
-    def test_constants_were_discovered(self):
-        """Guard the guard: an empty list would make every test below vacuous."""
-        keys = self._config_keys()
-        assert len(keys) >= 8, f"expected every harness's HARNESS_NAME, found {keys}"
-        assert "claude-code" in keys, "the regression case itself must be covered"
+    @property
+    def tool_link(self) -> Path:
+        return self.home / ".local" / "bin" / "arize-harness"
 
-    def test_every_config_key_resolves(self, tmp_path):
-        """Probe through `uninstall`, which is where the lookup actually happens.
+    def run(self, *args: str, path_extra: str = "", **env: str) -> subprocess.CompletedProcess:
+        base = {
+            "HOME": str(self.home),
+            "PATH": f"{self.bin}:{path_extra + ':' if path_extra else ''}/usr/bin:/bin",
+            "NO_COLOR": "1",
+            "STUB_LOG": str(self.log),
+            "STUB_DIR": str(self.stubs),
+            "TMPDIR": str(self.root),
+        }
+        # start_new_session drops the controlling terminal, so /dev/tty can't be opened.
+        return subprocess.run(
+            ["bash", str(INSTALL_SH), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**base, **env},
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
 
-        With an empty HOME the command still fails — there is no venv — but it
-        fails *after* harness_dir(), so "Unknown harness" cleanly distinguishes a
-        name that did not resolve from one that did.
-        """
-        for key in self._config_keys():
-            result = _run_install_sh("uninstall", key, home=tmp_path, timeout=30)
-            assert "Unknown harness" not in result.stderr, f"config key {key!r} does not resolve in harness_dir()"
+    def calls(self) -> list:
+        return self.log.read_text().splitlines()
 
-    def test_cli_names_still_resolve(self):
-        """The alias must not cost us the original spelling."""
-        text = _read_install_sh()
-        for cli_name in ("claude", "codex", "copilot", "cursor", "gemini", "kiro", "opencode", "omp"):
-            assert re.search(rf"^\s+{cli_name}[)|]", text, re.MULTILINE), f"{cli_name} missing from harness_dir()"
+    def install_uv_tool(self) -> None:
+        assert self.run("claude", "-y").returncode == 0
+        self.log.write_text("")
 
-    def test_install_dispatch_does_not_gain_an_alias(self):
-        """`install.sh claude-code` should stay an unknown *command*.
+    def make_old_install(self) -> None:
+        self.write(self.install_dir / "venv" / "bin" / "python", STUB_VENV_PYTHON)
+        for rel in OLD_TREE + KEPT:
+            p = self.install_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x")
 
-        The alias is for resolving discovered config keys. Making it a second way
-        to install the same harness would imply there are two harnesses.
+    def make_pipx_install(self) -> None:
+        venv = self.home / ".local" / "share" / "pipx" / "venvs" / "coding-harness-tracing"
+        self.write(venv / "bin" / "arize-harness", STUB_ARIZE_HARNESS)
+        (venv / "pipx_metadata.json").write_text("{}")
 
-        Asserts the property rather than the exact harness list, which adding a
-        harness would otherwise break — as Devin did.
-        """
-        dispatch = re.search(r"^        (claude\|[a-z|]+)\)$", _read_install_sh(), re.MULTILINE)
-        assert dispatch, "could not find the harness dispatch line"
-        assert "claude-code" not in dispatch.group(1).split("|")
+
+@pytest.fixture
+def box(tmp_path):
+    return Sandbox(tmp_path)
+
+
+def _uv_installs(box: Sandbox) -> list:
+    return [c for c in box.calls() if c.startswith("uv tool install")]
+
+
+def _setups(box: Sandbox) -> list:
+    return [c.split("] ", 1)[1] for c in box.calls() if c.startswith("arize-harness[") and "] setup" in c]
+
+
+# ---------------------------------------------------------------------------
+# Commands and usage
+# ---------------------------------------------------------------------------
+
+
+class TestUsage:
+    def test_help_lists_every_harness(self, box):
+        result = box.run("--help")
+        assert result.returncode == 0
+        for harness in HARNESSES:
+            assert f"  {harness} " in result.stdout
+
+    @pytest.mark.parametrize("args", [(), ("bogus",), ("uninstall", "bogus")])
+    def test_bad_command_exits_1(self, box, args):
+        assert box.run(*args).returncode == 1
+
+    def test_branch_with_version_is_a_usage_error(self, box):
+        assert box.run("claude", "--branch", "dev", "--version", "0.1.0").returncode == 2
+        assert box.calls() == []
+
+    def test_branch_env_with_version_flag_is_a_usage_error(self, box):
+        assert box.run("claude", "--version", "0.1.0", ARIZE_INSTALL_BRANCH="dev").returncode == 2
+
+    def test_branch_with_wheel_dir_is_a_usage_error(self, box, tmp_path):
+        assert box.run("claude", "--branch", "dev", "--wheel-dir", str(tmp_path)).returncode == 2
+
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+
+
+class TestInstall:
+    def test_installs_the_uv_tool_then_runs_setup_by_its_link(self, box):
+        result = box.run("claude", "--with-skills", "-y")
+        assert result.returncode == 0, result.stderr
+        assert _uv_installs(box) == ["uv tool install --upgrade coding-harness-tracing"]
+        assert f"arize-harness[{box.tool_link}] setup claude --with-skills --non-interactive" in box.calls()
+
+    @pytest.mark.parametrize(
+        "args, env, spec",
+        [
+            (("--version", "0.2.0"), {}, "coding-harness-tracing==0.2.0"),
+            ((), {"ARIZE_INSTALL_VERSION": "0.3.0"}, "coding-harness-tracing==0.3.0"),
+            (("--branch", "dev"), {}, "git+https://github.com/Arize-ai/coding-harness-tracing.git@dev"),
+        ],
+    )
+    def test_version_and_branch_choose_the_requirement(self, box, args, env, spec):
+        assert box.run("codex", *args, **env).returncode == 0
+        assert _uv_installs(box) == [f"uv tool install --upgrade {spec}"]
+
+    def test_passes_other_flags_to_setup(self, box):
+        assert box.run("codex", "--backend", "phoenix").returncode == 0
+        assert _setups(box) == ["setup codex --backend phoenix --non-interactive"]
+
+    def test_without_a_terminal_setup_runs_non_interactive(self, box):
+        assert box.run("codex").returncode == 0
+        assert _setups(box) == ["setup codex --non-interactive"]
+
+    def test_says_how_to_add_the_bin_dir_to_path(self, box):
+        result = box.run("codex")
+        assert "is not on your PATH" in result.stdout + result.stderr
+
+    def test_no_path_note_when_the_bin_dir_is_on_path(self, box):
+        result = box.run("codex", path_extra=str(box.tool_link.parent))
+        assert "is not on your PATH" not in result.stdout + result.stderr
+
+    def test_failed_uv_install_exits_1_without_setup(self, box):
+        assert box.run("codex", STUB_UV_FAIL="1").returncode == 1
+        assert _setups(box) == []
+
+    def test_existing_uv_tool_install_is_upgraded(self, box):
+        box.install_uv_tool()
+        assert box.run("cursor").returncode == 0
+        assert _uv_installs(box) == ["uv tool install --upgrade coding-harness-tracing"]
+
+    def test_pipx_install_is_refused_and_left_alone(self, box):
+        box.make_pipx_install()
+        result = box.run("claude")
+        assert result.returncode == 1
+        assert "pipx" in result.stderr
+        assert _uv_installs(box) == [] and _setups(box) == []
+
+    def test_other_arize_harness_on_path_is_refused(self, box, tmp_path):
+        other = tmp_path / "elsewhere"
+        box.write(other / "arize-harness", STUB_ARIZE_HARNESS)
+        result = box.run("claude", path_extra=str(other))
+        assert result.returncode == 1
+        assert str(other / "arize-harness") in result.stderr
+        assert _uv_installs(box) == []
+
+    def test_system_wide_uv_tool_install_is_refused(self, box, tmp_path):
+        env = tmp_path / "opt" / "tools" / "coding-harness-tracing"
+        box.write(env / "bin" / "arize-harness", STUB_ARIZE_HARNESS)
+        (env / "uv-receipt.toml").write_text("")
+        link = tmp_path / "usr-local-bin"
+        link.mkdir()
+        (link / "arize-harness").symlink_to(env / "bin" / "arize-harness")
+        env.chmod(0o555)
+        try:
+            result = box.run("claude", path_extra=str(link))
+        finally:
+            env.chmod(0o755)
+        assert result.returncode == 1
+        assert "system-wide" in result.stderr
+        assert _uv_installs(box) == []
+
+    def test_copies_itself_for_later_commands(self, box):
+        assert box.run("claude").returncode == 0
+        assert (box.install_dir / "install.sh").read_bytes() == INSTALL_SH.read_bytes()
+
+
+class TestPinnedUv:
+    @staticmethod
+    def _tarball(path: Path) -> Path:
+        data = b"#!/bin/sh\necho uv 0.13.5\n"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            member = tarfile.TarInfo("uv-x/uv")
+            member.size, member.mode = len(data), 0o755
+            tar.addfile(member, io.BytesIO(data))
+        path.write_bytes(buf.getvalue())
+        return path
+
+    def test_checksum_mismatch_installs_nothing(self, tmp_path):
+        box = Sandbox(tmp_path, with_uv=False)
+        archive = self._tarball(tmp_path / "uv.tar.gz")
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() not in INSTALL_SH.read_text()
+        result = box.run("claude", ARIZE_UV_SOURCE=str(archive))
+        assert result.returncode == 1
+        assert "failed its checksum" in result.stderr
+        assert not (box.home / ".local").exists()
+        assert not (box.home / ".arize").exists()
+
+
+class TestWheelDir:
+    @pytest.fixture
+    def wheels(self, tmp_path):
+        d = tmp_path / "wheels"
+        d.mkdir()
+        (d / "coding_harness_tracing-0.1.0-py3-none-any.whl").write_text("")
+        return d
+
+    def test_installs_offline_from_the_dir_with_a_local_python(self, box, wheels):
+        assert box.run("claude", "--wheel-dir", str(wheels)).returncode == 0
+        (call,) = _uv_installs(box)
+        assert f"--offline --no-index --find-links {wheels} --python {box.bin / 'python3'}" in call
+
+    def test_env_var_works_like_the_flag(self, box, wheels):
+        assert box.run("claude", ARIZE_WHEEL_DIR=str(wheels)).returncode == 0
+        assert "--offline" in _uv_installs(box)[0]
+
+    def test_no_uv_exits_1_naming_uv_and_downloads_nothing(self, tmp_path, wheels):
+        box = Sandbox(tmp_path, with_uv=False)
+        result = box.run("claude", "--wheel-dir", str(wheels))
+        assert result.returncode == 1
+        assert "needs uv" in result.stderr
+        assert not (box.home / ".local").exists()
+
+    @pytest.mark.parametrize("make", ["missing", "empty"])
+    def test_bad_dir_exits_1(self, box, tmp_path, make):
+        d = tmp_path / "w"
+        if make == "empty":
+            d.mkdir()
+        assert box.run("claude", "--wheel-dir", str(d)).returncode == 1
+        assert box.calls() == []
+
+
+# ---------------------------------------------------------------------------
+# Migration from an old venv install
+# ---------------------------------------------------------------------------
+
+
+class TestMigration:
+    def test_moves_every_configured_harness_then_removes_the_old_install(self, box):
+        box.make_old_install()
+        result = box.run("claude", STUB_CONFIGURED="claude-code codex")
+        assert result.returncode == 0, result.stderr
+        assert _setups(box) == ["setup claude --non-interactive", "setup codex --non-interactive"]
+        assert not (box.install_dir / "venv").exists()
+        for rel in OLD_TREE:
+            assert not (box.install_dir / rel).exists(), rel
+        for rel in KEPT:
+            assert (box.install_dir / rel).exists(), rel
+        assert "Skill links" in result.stdout + result.stderr
+
+    @pytest.mark.parametrize("failing", ["claude", "codex"])
+    def test_failed_setup_leaves_the_old_install_intact(self, box, failing):
+        box.make_old_install()
+        result = box.run("claude", STUB_CONFIGURED="claude-code codex", STUB_SETUP_FAIL=failing)
+        assert result.returncode == 1
+        for rel in OLD_TREE + KEPT + ["venv/bin/python"]:
+            assert (box.install_dir / rel).exists(), rel
+
+    def test_copilot_keeps_the_venv_its_repo_hooks_run(self, box):
+        """Copilot's hooks are per repo, so setup in the current folder can't move them."""
+        box.make_old_install()
+        result = box.run("claude", STUB_CONFIGURED="claude-code copilot")
+        assert result.returncode == 0, result.stderr
+        assert _setups(box) == ["setup claude --non-interactive"]
+        assert (box.install_dir / "venv" / "bin" / "python").exists()
+        assert "setup copilot" in result.stdout + result.stderr
+
+    def test_unreadable_harness_list_keeps_the_old_install(self, box):
+        box.make_old_install()
+        assert box.run("claude", STUB_LIST_FAIL="1").returncode == 1
+        assert (box.install_dir / "venv" / "bin" / "python").exists()
+
+    def test_update_migrates_too(self, box):
+        box.make_old_install()
+        assert box.run("update", STUB_CONFIGURED="claude-code").returncode == 0
+        assert _setups(box) == ["setup claude-code --non-interactive"]
+        assert not (box.install_dir / "venv").exists()
+
+
+# ---------------------------------------------------------------------------
+# status / uninstall / update
+# ---------------------------------------------------------------------------
+
+
+class TestStatus:
+    def test_forwards_to_the_uv_tool(self, box):
+        box.install_uv_tool()
+        assert box.run("status", "--json").returncode == 0
+        assert box.calls()[-1] == f"arize-harness[{box.tool_link}] status --json"
+
+    def test_forwards_to_an_unmigrated_old_venv(self, box):
+        box.make_old_install()
+        assert box.run("status").returncode == 0
+        assert "venv-python -m core.setup.status" in box.calls()
+
+    def test_forwards_to_pipx(self, box):
+        box.make_pipx_install()
+        assert box.run("status").returncode == 0
+        assert box.calls()[-1].endswith("] status")
+
+    def test_nothing_installed_exits_1(self, box):
+        result = box.run("status")
+        assert result.returncode == 1
+        assert "Nothing installed" in result.stderr
+
+
+class TestUninstall:
+    def test_one_harness_forwards(self, box):
+        box.install_uv_tool()
+        assert box.run("uninstall", "codex").returncode == 0
+        assert box.calls()[-1] == f"arize-harness[{box.tool_link}] uninstall codex"
+
+    def test_full_wipe_removes_everything_and_the_uv_tool(self, box):
+        box.install_uv_tool()
+        assert box.run("uninstall").returncode == 0
+        assert f"arize-harness[{box.tool_link}] uninstall --all" in box.calls()
+        assert box.calls()[-1] == "uv tool uninstall coding-harness-tracing"
+        assert not box.tool_link.exists()
+        assert not box.install_dir.exists()
+
+    def test_old_install_full_wipe_uninstalls_each_harness_first(self, box):
+        box.make_old_install()
+        assert box.run("uninstall", STUB_CONFIGURED="claude-code codex").returncode == 0
+        venv_calls = [c for c in box.calls() if c.startswith("venv-python -m")]
+        assert venv_calls == [
+            "venv-python -m tracing.claude_code.install uninstall",
+            "venv-python -m tracing.codex.install uninstall",
+            "venv-python -m core.setup.wipe",
+        ]
+        assert not box.install_dir.exists()
+
+    @pytest.mark.parametrize("args", [("uninstall",), ("uninstall", "claude")])
+    def test_nothing_installed_exits_1(self, box, args):
+        result = box.run(*args)
+        assert result.returncode == 1
+        assert "Nothing installed" in result.stderr
+
+
+class TestUpdate:
+    def test_upgrades_then_sets_up_every_configured_harness(self, box):
+        box.install_uv_tool()
+        assert box.run("update", STUB_CONFIGURED="claude-code cursor copilot").returncode == 0
+        assert "uv tool upgrade coding-harness-tracing" in box.calls()
+        assert _uv_installs(box) == []
+        assert _setups(box) == ["setup claude-code --non-interactive", "setup cursor --non-interactive"]
+
+    def test_update_to_a_version_reinstalls(self, box):
+        box.install_uv_tool()
+        assert box.run("update", "--version", "0.2.0").returncode == 0
+        assert _uv_installs(box) == ["uv tool install --upgrade coding-harness-tracing==0.2.0"]
+
+    def test_update_from_a_wheel_dir(self, box, tmp_path):
+        box.install_uv_tool()
+        wheels = tmp_path / "wheels"
+        wheels.mkdir()
+        (wheels / "coding_harness_tracing-0.2.0-py3-none-any.whl").write_text("")
+        assert box.run("update", "--wheel-dir", str(wheels)).returncode == 0
+        assert "--offline" in _uv_installs(box)[0]
+
+    def test_pipx_install_exits_1_with_its_upgrade_step(self, box):
+        box.make_pipx_install()
+        result = box.run("update")
+        assert result.returncode == 1
+        assert "pipx upgrade coding-harness-tracing" in result.stderr
+        assert _uv_installs(box) == []
+
+    def test_nothing_installed_exits_1(self, box):
+        result = box.run("update")
+        assert result.returncode == 1
+        assert "Nothing installed" in result.stderr

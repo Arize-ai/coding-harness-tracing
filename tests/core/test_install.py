@@ -132,12 +132,6 @@ def test_install_sh_help_output_names_every_harness():
 # ---------------------------------------------------------------------------
 
 
-def test_install_sh_references_install_py():
-    """The router MUST reference install.py — it dispatches to per-harness scripts."""
-    text = INSTALL_SH.read_text()
-    assert "install.py" in text
-
-
 def test_install_bat_references_install_py():
     """The router MUST reference install.py — it dispatches to per-harness scripts."""
     text = INSTALL_BAT.read_text()
@@ -171,22 +165,9 @@ def test_install_bat_harness_dir_mapping():
 # ---------------------------------------------------------------------------
 
 
-def test_install_sh_existing_repo_syncs_requested_branch():
-    """Existing harness git dir must fetch/checkout INSTALL_BRANCH."""
-    text = INSTALL_SH.read_text()
-    assert "Syncing with origin/" in text
-    assert "checkout -B" in text and "FETCH_HEAD" in text
-
-
 # ---------------------------------------------------------------------------
 # Venv / pip
 # ---------------------------------------------------------------------------
-
-
-def test_install_sh_uses_pip_install_package():
-    """install.sh must install the package via pip."""
-    text = INSTALL_SH.read_text()
-    assert 'pip" install' in text or "pip install" in text
 
 
 def test_install_sh_no_jq_dependency():

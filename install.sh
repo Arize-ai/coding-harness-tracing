@@ -1,33 +1,40 @@
 #!/bin/bash
-# Arize Coding Harness Tracing — Thin shell router
+# Arize Coding Harness Tracing installer.
 #
-# Handles Python discovery, repo clone/tarball, venv creation, and pip install.
-# All harness-specific logic lives in tracing/<harness>/install.py.
+# Installs the coding-harness-tracing package as a uv tool, then runs
+# `arize-harness setup`. Moves an old venv install over to the uv tool install.
 #
 # Usage:
-#   curl -sSL .../install.sh | bash -s -- claude [--with-skills] [--branch NAME]
-#   ./install.sh uninstall [<harness>]
-#   ./install.sh update
+#   curl -sSL .../install.sh | bash -s -- claude [--with-skills] [--version X] [-y]
+#   install.sh status [--json] | update | uninstall [<harness>]
 
 set -euo pipefail
 
-REPO_URL="https://github.com/Arize-ai/coding-harness-tracing.git"
-INSTALL_BRANCH="${ARIZE_INSTALL_BRANCH:-main}"
-TARBALL_URL="https://github.com/Arize-ai/coding-harness-tracing/archive/refs/heads/${INSTALL_BRANCH}.tar.gz"
+PACKAGE="coding-harness-tracing"
+REPO_GIT_URL="https://github.com/Arize-ai/coding-harness-tracing.git"
 INSTALL_DIR="${HOME}/.arize/harness"
 VENV_DIR="${INSTALL_DIR}/venv"
-PIP_VERSION="26.2.2"
-PIP_WHEEL="pip-${PIP_VERSION}-py3-none-any.whl"
-PIP_SHA256="fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
-PIP_WHEEL_URL="https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/${PIP_WHEEL}#sha256=${PIP_SHA256}"
-CERTIFI_VERSION="2026.10.23"
-CERTIFI_WHEEL="certifi-${CERTIFI_VERSION}-py3-none-any.whl"
-CERTIFI_SHA256="e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1"
-CERTIFI_WHEEL_URL="https://files.pythonhosted.org/packages/32/d1/a3652fe2c19134d0d15922177821d863cbd7e842d53a21bbe7e8e3a1b5ac/${CERTIFI_WHEEL}#sha256=${CERTIFI_SHA256}"
-# When set, install from local wheels in this directory instead of fetching the
-# repo. Lets a caller that already ships the wheels install with no network at
-# all — and with no remote code execution for a permission layer to object to.
+INSTALL_VERSION="${ARIZE_INSTALL_VERSION:-}"
+INSTALL_BRANCH="${ARIZE_INSTALL_BRANCH:-}"
+# When set, install from local wheels in this directory, with no network.
 WHEEL_DIR="${ARIZE_WHEEL_DIR:-}"
+# Set only by tests: a local uv-<target>.tar.gz in place of the release download.
+UV_SOURCE="${ARIZE_UV_SOURCE:-}"
+
+UV_VERSION="0.13.5"
+# Where a uv this script installs goes, the same place uv's own installer uses.
+UV_INSTALL_BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
+
+# Top-level names of the repo checkout old installs extracted into INSTALL_DIR.
+OLD_TREE_NAMES=(
+    .agents .claude .claude-plugin .cursor .cursor-plugin .git .githooks .github .gitignore
+    .goreleaser.yml .pre-commit-config.yaml CLA.md CODE_OF_CONDUCT.md CONTRIBUTING.md
+    DEVELOPMENT.md LICENSE README.md benchmark build claude-code-tracing claude_code_tracing cmd
+    codecov.yml codex-tracing codex_tracing copilot_tracing core cursor-tracing cursor_tracing docs
+    install-ax-trace.ps1 install-ax-trace.sh install.bat install.sh marketplace.json plugins
+    pyproject.toml scripts signatures skills-lock.json tests tracing uv.lock vscode-extension
+    venv venv.previous
+)
 
 # -- Terminal helpers --------------------------------------------------------
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -39,34 +46,36 @@ warn()   { echo -e "${YELLOW}[arize]${NC} $*"; }
 err()    { echo -e "${RED}[arize]${NC} $*" >&2; }
 header() { echo -e "\n${BOLD}${BLUE}$*${NC}\n"; }
 command_exists() { command -v "$1" &>/dev/null; }
+usage_error() { err "$*"; exit 2; }
+
+WORK=""
+trap '[[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
 
 # TTY input for curl|bash scenarios
 _tty_in=""
 if [[ -t 0 ]]; then _tty_in="/dev/stdin"
 elif (exec 3< /dev/tty) 2>/dev/null; then exec 3<&-; _tty_in="/dev/tty"; fi
 
-# Run a command with stdin wired to the user's TTY when possible.
-# Under `curl | bash`, our own stdin is the pipe — not a terminal — so any
-# subprocess that calls input() (e.g. tracing/<harness>/install.py) would hit
-# EOFError on the very first prompt. Redirecting from _tty_in lets Python read
-# from the actual terminal. No-op in non-interactive environments without a TTY.
+# Under `curl | bash` stdin is the script, so setup reads the terminal, or nothing.
 run_with_tty() {
     if [[ -n "$_tty_in" ]]; then
         "$@" < "$_tty_in"
     else
-        "$@"
+        "$@" < /dev/null
     fi
 }
 
-# -- Python discovery --------------------------------------------------------
+# Downloads never use a CA bundle named by the environment
+# (an old install's sitecustomize.py pointed these at the pre-distrust bundle).
+without_ca_overrides() { env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE -u CURL_CA_BUNDLE -u PIP_CERT -u GIT_SSL_CAINFO "$@"; }
+
+# -- Python discovery (--wheel-dir only: uv can't download a Python offline) --
 find_python() {
     local candidates=(python3 python /usr/bin/python3 /usr/local/bin/python3 "$HOME/.local/bin/python3")
     [[ -d "$HOME/.pyenv/shims" ]] && candidates+=("$HOME/.pyenv/shims/python3")
     [[ -x "/opt/homebrew/bin/python3" ]] && candidates+=("/opt/homebrew/bin/python3")
-    local conda_base
-    conda_base=$(conda info --base 2>/dev/null) && [[ -n "$conda_base" ]] && candidates+=("${conda_base}/bin/python3")
+    local p resolved
     for p in "${candidates[@]}"; do
-        local resolved
         if [[ "$p" == /* ]]; then resolved="$p"
         else resolved=$(command -v "$p" 2>/dev/null || true); fi
         [[ -z "$resolved" || ! -f "$resolved" ]] && continue
@@ -75,223 +84,140 @@ find_python() {
     return 1
 }
 
-# -- Venv helpers ------------------------------------------------------------
-venv_python() {
-    [[ -x "${VENV_DIR}/bin/python" ]] && { echo "${VENV_DIR}/bin/python"; return; }
-    [[ -x "${VENV_DIR}/Scripts/python.exe" ]] && { echo "${VENV_DIR}/Scripts/python.exe"; return; }
+# -- uv ------------------------------------------------------------------------
+UV=""
+
+# Sets UV to a uv already on this machine.
+find_uv() {
+    local c
+    c=$(command -v uv 2>/dev/null) && [[ -x "$c" ]] && { UV="$c"; return 0; }
+    [[ -x "${UV_INSTALL_BIN}/uv" ]] && { UV="${UV_INSTALL_BIN}/uv"; return 0; }
     return 1
 }
-venv_pip() {
-    [[ -x "${VENV_DIR}/bin/pip" ]] && { echo "${VENV_DIR}/bin/pip"; return; }
-    [[ -x "${VENV_DIR}/Scripts/pip.exe" ]] && { echo "${VENV_DIR}/Scripts/pip.exe"; return; }
-    return 1
+
+# Prints "<target> <sha256>" for this platform's uv release archive.
+uv_release() {
+    local os arch libc=gnu
+    os=$(uname -s); arch=$(uname -m)
+    case "$os/$arch" in
+        Darwin/arm64)  echo "aarch64-apple-darwin 743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9cd73" ;;
+        Darwin/x86_64) echo "x86_64-apple-darwin b0f52b0e3945b4107d89024ea38e625683011fbfc05a0d98f9fa2d6dcee28c66" ;;
+        Linux/*)
+            compgen -G "/lib/ld-musl-*" >/dev/null && libc=musl
+            case "$arch/$libc" in
+                x86_64/gnu)          echo "x86_64-unknown-linux-gnu f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f" ;;
+                aarch64/gnu|arm64/gnu) echo "aarch64-unknown-linux-gnu 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403" ;;
+                x86_64/musl)         echo "x86_64-unknown-linux-musl 57ef9d9ccb01fb1bd998df995b0dd221b52f7d7841fbea93f2d4463bf61fb7a9" ;;
+                aarch64/musl|arm64/musl) echo "aarch64-unknown-linux-musl 7906c79adb21c81abd559841ba76bb1d9af9d791acac7a041b2972e03ae16538" ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
 }
 
-# Hash-check a wheel in WHEEL_DIR before anything is installed from it.
-verify_wheel() {
-    local vp="$1" name="$2" expected="$3" wheel="${WHEEL_DIR}/$2"
-    [[ -f "$wheel" ]] || { err "Missing ${name} in ${WHEEL_DIR}"; return 1; }
-    "$vp" - "$wheel" "$expected" <<'PYEOF' || { err "${name} failed SHA-256 verification"; return 1; }
-import hashlib
-import pathlib
-import sys
-
-wheel = pathlib.Path(sys.argv[1])
-expected = sys.argv[2]
-sys.exit(hashlib.sha256(wheel.read_bytes()).hexdigest() != expected)
-PYEOF
+sha256_of() {
+    if command_exists sha256sum; then sha256sum "$1" | awk '{print $1}'
+    elif command_exists shasum; then shasum -a 256 "$1" | awk '{print $1}'
+    else return 1; fi
 }
-verify_pip_wheel()     { verify_wheel "$1" "$PIP_WHEEL" "$PIP_SHA256"; }
-verify_certifi_wheel() { verify_wheel "$1" "$CERTIFI_WHEEL" "$CERTIFI_SHA256"; }
 
-# Every download trusts the OS store, never a bundle named by the environment
-# (an old install's sitecustomize.py pointed these at the pre-distrust bundle).
-# Wraps pip, curl, wget and git alike.
-without_ca_overrides() { env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE -u CURL_CA_BUNDLE -u PIP_CERT -u GIT_SSL_CAINFO "$@"; }
+download() {
+    if command_exists curl; then without_ca_overrides curl -fsSL --retry 3 -o "$2" "$1"
+    elif command_exists wget; then without_ca_overrides wget -qO "$2" "$1"
+    else err "Neither curl nor wget found; cannot download uv"; return 1; fi
+}
 
-# PIP_CONFIG_FILE=/dev/null drops global and venv config, which --isolated keeps.
-bootstrap_pip() {
-    local vp
-    vp=$(venv_python) || { err "Venv Python not found"; return 1; }
-    info "Securing pip ${PIP_VERSION}..."
-    local source="$PIP_WHEEL_URL"
-    if [[ -n "$WHEEL_DIR" ]]; then
-        verify_pip_wheel "$vp" || return 1
-        source="${WHEEL_DIR}/${PIP_WHEEL}"
+# Downloads the pinned uv, checks it, and only then installs it to UV_INSTALL_BIN.
+install_pinned_uv() {
+    local release target sha archive staged
+    release=$(uv_release) || { err "No uv build for $(uname -s) $(uname -m). Install uv yourself: https://docs.astral.sh/uv/"; exit 1; }
+    target=${release% *}; sha=${release#* }
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/arize-uv.XXXXXX")
+    archive="$WORK/uv.tar.gz"
+    if [[ -n "$UV_SOURCE" ]]; then
+        cp "$UV_SOURCE" "$archive" || { err "Cannot read $UV_SOURCE"; exit 1; }
+    else
+        info "Downloading uv ${UV_VERSION}..."
+        download "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${target}.tar.gz" "$archive" \
+            || { err "Could not download uv ${UV_VERSION}"; exit 1; }
     fi
-    without_ca_overrides PIP_CONFIG_FILE=/dev/null "$vp" -m pip install --isolated --quiet --disable-pip-version-check --no-deps --upgrade "$source" || {
-        err "Failed to install verified pip ${PIP_VERSION}"
-        return 1
-    }
+    local actual; actual=$(sha256_of "$archive") || { err "Neither sha256sum nor shasum found; cannot check uv"; exit 1; }
+    [[ "$actual" == "$sha" ]] || { err "uv ${UV_VERSION} failed its checksum; nothing was installed"; exit 1; }
+    mkdir "$WORK/uv" && tar -xzf "$archive" -C "$WORK/uv" || { err "Could not unpack uv"; exit 1; }
+    staged=$(find "$WORK/uv" -type f -name uv | head -n 1) || true
+    [[ -n "$staged" ]] && "$staged" --version >/dev/null 2>&1 || { err "The downloaded uv does not run"; exit 1; }
+    mkdir -p "$UV_INSTALL_BIN"
+    cp "$staged" "${UV_INSTALL_BIN}/uv.new" && chmod 0755 "${UV_INSTALL_BIN}/uv.new" \
+        && mv -f "${UV_INSTALL_BIN}/uv.new" "${UV_INSTALL_BIN}/uv" || { err "Could not install uv to ${UV_INSTALL_BIN}"; exit 1; }
+    UV="${UV_INSTALL_BIN}/uv"
+    info "Installed uv ${UV_VERSION} at ${UV}"
 }
 
-# -- Repository download ----------------------------------------------------
-git_sync_harness_repo() {
-    local branch="$1"
-    [[ -d "${INSTALL_DIR}/.git" ]] || return 1
-    info "Syncing with origin/${branch}..."
-    without_ca_overrides git -C "$INSTALL_DIR" fetch --depth 1 origin "$branch" 2>/dev/null \
-        && git -C "$INSTALL_DIR" checkout -B "$branch" FETCH_HEAD 2>/dev/null && return 0
-    without_ca_overrides git -C "$INSTALL_DIR" fetch origin "$branch" 2>/dev/null \
-        && git -C "$INSTALL_DIR" checkout -B "$branch" FETCH_HEAD 2>/dev/null && return 0
-    warn "git fetch/checkout failed — trying pull --ff-only"
-    without_ca_overrides git -C "$INSTALL_DIR" pull --ff-only origin "$branch" 2>/dev/null && return 0
-    without_ca_overrides git -C "$INSTALL_DIR" pull --ff-only 2>/dev/null && return 0
-    return 1
+ensure_uv() {
+    find_uv && return 0
+    install_pinned_uv
 }
 
-install_repo_tarball() {
-    local tarball_url="${1:-$TARBALL_URL}"
-    info "Downloading coding-harness-tracing tarball..."
-    local tmp_tar; tmp_tar="$(mktemp)"
-    if command_exists curl; then without_ca_overrides curl -sSfL "$tarball_url" -o "$tmp_tar"
-    elif command_exists wget; then without_ca_overrides wget -qO "$tmp_tar" "$tarball_url"
-    else rm -f "$tmp_tar"; err "Neither curl nor wget found — cannot download"; exit 1; fi
-    mkdir -p "$INSTALL_DIR"
-    tar xzf "$tmp_tar" --strip-components=1 -C "$INSTALL_DIR"
-    rm -f "$tmp_tar"
-    info "Extracted to ${INSTALL_DIR}"
+# -- Install types -------------------------------------------------------------
+
+# uv's tool folders; uv's defaults when there is no uv to ask.
+tool_dir() {
+    [[ -n "$UV" ]] && "$UV" tool dir 2>/dev/null && return 0
+    echo "${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}"
+}
+tool_bin_dir() {
+    [[ -n "$UV" ]] && "$UV" tool dir --bin 2>/dev/null && return 0
+    echo "${UV_TOOL_BIN_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
 }
 
-install_repo() {
-    # Wheel mode fetches nothing. The wheel carries every module the harness
-    # needs, so there is no source tree to place — but install.sh itself has to
-    # land in INSTALL_DIR, because `status`, `update` and `uninstall` are all
-    # documented as running from there and repo mode gets it via the extract.
-    if [[ -n "$WHEEL_DIR" ]]; then
-        mkdir -p "$INSTALL_DIR"
-        # -ef, not cmp: cmp comes from diffutils, which minimal images lack.
-        if [[ -f "${BASH_SOURCE[0]}" && ! "${BASH_SOURCE[0]}" -ef "${INSTALL_DIR}/install.sh" ]]; then
-            cp "${BASH_SOURCE[0]}" "${INSTALL_DIR}/install.sh" && chmod +x "${INSTALL_DIR}/install.sh"
+# The uv tool install's command link; hooks are registered with this path.
+tool_harness() { echo "$(tool_bin_dir)/arize-harness"; }
+
+uv_tool_installed() { [[ -f "$(tool_dir)/${PACKAGE}/uv-receipt.toml" ]]; }
+
+venv_python() { [[ -x "${VENV_DIR}/bin/python" ]] && echo "${VENV_DIR}/bin/python"; }
+
+old_install_present() { [[ -d "$VENV_DIR" || -f "${INSTALL_DIR}/pyproject.toml" || -d "${INSTALL_DIR}/.git" ]]; }
+
+resolve_path() {
+    local p="$1" link n=0
+    while [[ -L "$p" && $n -lt 20 ]]; do
+        link=$(readlink "$p")
+        case "$link" in /*) p="$link" ;; *) p="$(dirname "$p")/$link" ;; esac
+        n=$((n + 1))
+    done
+    echo "$p"
+}
+
+# Sets OTHER_PATH and OTHER_KIND for an arize-harness that is neither this
+# script's uv tool install nor the old venv.
+OTHER_PATH=""; OTHER_KIND=""
+find_other_install() {
+    OTHER_PATH=""; OTHER_KIND=""
+    local venv p real prefix
+    for venv in "${PIPX_HOME:-$HOME/.local/share/pipx}/venvs/${PACKAGE}" "$HOME/.local/pipx/venvs/${PACKAGE}"; do
+        if [[ -f "$venv/pipx_metadata.json" ]]; then
+            OTHER_PATH="$venv/bin/arize-harness"; OTHER_KIND="a pipx install"; return 0
         fi
-        return 0
-    fi
-    git_sync_harness_repo "$INSTALL_BRANCH" && return 0
-    install_repo_tarball
-}
-
-# Invoke a harness's install.py. Repo mode runs the file from the source tree;
-# wheel mode has no source tree, so it runs the same code as a module. Both
-# resolve `core.*` from site-packages either way — the package is pip-installed,
-# never on sys.path by accident — so these are equivalent, not a fallback.
-run_harness_py() {
-    local key="$1" vp="$2"; shift 2
-    local dir; dir=$(harness_dir "$key") || return 1
-    if [[ -f "${INSTALL_DIR}/${dir}/install.py" ]]; then
-        run_with_tty "$vp" "${INSTALL_DIR}/${dir}/install.py" "$@"
-    else
-        run_with_tty "$vp" -m "${dir//\//.}.install" "$@"
-    fi
-}
-
-# -- Venv setup --------------------------------------------------------------
-
-# Fix SSL certificate verification on macOS.
-#
-# Python.org installers ship their own OpenSSL that doesn't trust the macOS
-# system keychain, so urllib (used by every arize-hook-*) fails with
-# "CERTIFICATE_VERIFY_FAILED" against https://otlp.arize.com.
-#
-# Fix: install the pinned certifi into the venv and write a sitecustomize.py that sets
-# SSL_CERT_FILE before any hook code runs. Every step is fatal: a venv whose
-# hooks cannot verify TLS is not an install worth keeping.
-_fix_macos_ssl_certs() {
-    local pip="$1"
-    local vp
-    vp=$(venv_python) || { err "Venv Python not found"; return 1; }
-
-    local source="$CERTIFI_WHEEL_URL"
-    if [[ -n "$WHEEL_DIR" ]]; then
-        verify_certifi_wheel "$vp" || return 1
-        source="${WHEEL_DIR}/${CERTIFI_WHEEL}"
-    fi
-    if ! without_ca_overrides "$pip" install --quiet --no-deps --upgrade "$source"; then
-        err "Could not install ${CERTIFI_WHEEL}"
-        [[ -n "$WHEEL_DIR" ]] && err "Bundle it in ${WHEEL_DIR}."
-        return 1
-    fi
-
-    local site_dir sc
-    "$vp" -c "import certifi; certifi.where()" 2>/dev/null || { err "certifi did not install into the venv"; return 1; }
-    site_dir=$("$vp" -c "import site; print(site.getsitepackages()[0])" 2>/dev/null) || { err "Venv site-packages not found"; return 1; }
-    sc="${site_dir}/sitecustomize.py"
-
-    cat > "$sc" <<'PYEOF'
-# Arize Coding Harness Tracing: point Python's SSL stack at certifi's CA bundle on macOS.
-# This runs automatically at interpreter startup, before any hook code.
-import os as _os
-try:
-    import certifi as _certifi
-    _bundle = _certifi.where()
-    _os.environ.setdefault("SSL_CERT_FILE", _bundle)
-    _os.environ.setdefault("REQUESTS_CA_BUNDLE", _bundle)
-except ImportError:
-    pass
-PYEOF
-    info "SSL certificates configured via certifi"
-}
-
-# Install the package into the venv. Extra args go to pip (`-U` for update).
-# Shared so install and update cannot drift: they were the same wheel/repo branch
-# twice, differing only by -U, and a flag added to one would have missed the other.
-pip_install_harness() {
-    local pip="$1"; shift
-    if [[ -n "$WHEEL_DIR" ]]; then
-        # --no-index so a missing wheel fails loudly instead of quietly reaching
-        # PyPI, which would defeat the point of installing offline.
-        without_ca_overrides "$pip" install --quiet "$@" --no-index --find-links "$WHEEL_DIR" coding-harness-tracing \
-            || { err "Failed to install coding-harness-tracing from ${WHEEL_DIR}"; return 1; }
-    else
-        without_ca_overrides "$pip" install --quiet "$@" "$INSTALL_DIR" 2>/dev/null \
-            || { err "Failed to install coding-harness-tracing package"; return 1; }
-    fi
-}
-
-# Build a fresh venv at VENV_DIR. Extra args go to pip (`-U` for update).
-build_venv() {
-    local python_cmd="$1"; shift
-    info "Creating venv..."
-    "$python_cmd" -m venv "$VENV_DIR" 2>/dev/null || {
-        err "Failed to create venv with $python_cmd"
-        err "You may need to install the venv module: apt install python3-venv (Debian/Ubuntu)"
-        return 1
-    }
-    bootstrap_pip || return 1
-    local pip; pip=$(venv_pip) || { err "pip not found in venv"; return 1; }
-    if [[ "$(uname)" == "Darwin" ]]; then _fix_macos_ssl_certs "$pip" || return 1; fi
-    info "Installing coding-harness-tracing into venv..."
-    pip_install_harness "$pip" "$@" || return 1
-    local vp; vp=$(venv_python) || return 1
-    "$vp" -c "import core" 2>/dev/null || { err "Installed package does not import"; return 1; }
-}
-
-# The previous venv is set aside, never deleted, until the new one is built and
-# imports. A failed download or wheelhouse puts it straight back, so hooks keep
-# their runtime. Always rebuilt: a venv is never upgraded in place, so nothing
-# from an older install (pip, certifi, sitecustomize.py) can survive.
-setup_venv() {
-    local previous="${VENV_DIR}.previous"
-    rm -rf "$previous"
-    [[ -e "$VENV_DIR" ]] && mv "$VENV_DIR" "$previous"
-    if build_venv "$@"; then
-        rm -rf "$previous"
-        info "Venv ready at ${VENV_DIR}"
-        return 0
-    fi
-    rm -rf "$VENV_DIR"
-    [[ -e "$previous" ]] && { mv "$previous" "$VENV_DIR"; err "Previous venv restored unchanged."; }
-    return 1
+    done
+    p=$(command -v arize-harness 2>/dev/null) || return 1
+    real=$(resolve_path "$p")
+    [[ "$p" == "$(tool_harness)" || "$real" == "$(resolve_path "$(tool_harness)")" ]] && return 1
+    case "$real" in "$VENV_DIR"/*) return 1 ;; esac
+    prefix=$(cd "$(dirname "$real")/.." 2>/dev/null && pwd) || prefix=""
+    OTHER_PATH="$p"
+    if [[ -n "$prefix" && -f "$prefix/uv-receipt.toml" && ! -w "$prefix" ]]; then OTHER_KIND="a system-wide uv tool install"
+    elif [[ -n "$prefix" && -f "$prefix/uv-receipt.toml" ]]; then OTHER_KIND="a uv tool install in another tool folder"
+    elif [[ -n "$prefix" && -f "$prefix/pipx_metadata.json" ]]; then OTHER_KIND="a pipx install"
+    elif [[ "$(head -c 2 "$real" 2>/dev/null)" != "#!" ]]; then OTHER_KIND="a binary install"
+    else OTHER_KIND="an install made some other way"; fi
 }
 
 # -- Harness name mapping ----------------------------------------------------
 #
-# Accepts both the CLI name and the config key. They are the same for every
-# harness except Claude Code, which writes HARNESS_NAME "claude-code" while its
-# CLI name is "claude". `update` and full `uninstall` discover harnesses via
-# list_installed_harnesses(), which yields *config keys*, so without the alias
-# both skipped Claude Code entirely — a full uninstall wiped the venv and left
-# its hooks in ~/.claude/settings.json pointing at the deleted path.
-# install.bat has accepted both spellings all along.
+# Accepts the CLI name and the config key; they differ only for Claude Code.
+# The directory is the old venv's module path, used for its uninstall.
 harness_dir() {
     case "$1" in
         claude|claude-code)  echo "tracing/claude_code" ;;
@@ -308,25 +234,225 @@ harness_dir() {
     esac
 }
 
-install_harness() {
-    local cmd="$1" skills="$2"
-    harness_dir "$cmd" >/dev/null || { err "Unknown harness: ${cmd}"; usage; exit 1; }
-    header "Installing ${cmd} tracing"
-    local python_cmd; python_cmd=$(find_python) || { err "No Python 3.11+ found"; exit 1; }
-    info "Found Python: ${python_cmd} ($("$python_cmd" --version 2>&1))"
-    install_repo
-    setup_venv "$python_cmd"
-    local vp; vp=$(venv_python) || { err "Venv python not found after setup"; exit 1; }
-    # A backend replacement that would fail must fail before the migration writes.
-    "$vp" -m core.setup preflight "$cmd" || exit 1
-    info "Migrating legacy config.yaml to config.json (if present)..."
-    "$vp" -m core.config migrate || true
-    if [[ "$skills" == true ]]; then
-        run_harness_py "$cmd" "$vp" install --with-skills
+config_key() { [[ "$1" == claude ]] && echo claude-code || echo "$1"; }
+
+# -- Install -------------------------------------------------------------------
+
+SETUP_ARGS=()
+
+# Installs or upgrades the uv tool, from PyPI, a git branch, or WHEEL_DIR.
+uv_tool_install() {
+    local spec="$PACKAGE" args=(tool install --upgrade)
+    if [[ -n "$INSTALL_BRANCH" ]]; then spec="git+${REPO_GIT_URL}@${INSTALL_BRANCH}"
+    elif [[ -n "$INSTALL_VERSION" ]]; then spec="${PACKAGE}==${INSTALL_VERSION}"; fi
+    if [[ -n "$WHEEL_DIR" ]]; then
+        args+=(--offline --no-index --find-links "$WHEEL_DIR" --python "$WHEEL_PYTHON")
+        info "Installing ${spec} from ${WHEEL_DIR}..."
+        UV_PYTHON_DOWNLOADS=never without_ca_overrides "$UV" "${args[@]}" "$spec" \
+            || { err "Failed to install ${PACKAGE} from ${WHEEL_DIR}"; exit 1; }
     else
-        run_harness_py "$cmd" "$vp" install
+        info "Installing ${spec}..."
+        without_ca_overrides "$UV" "${args[@]}" "$spec" || { err "Failed to install ${spec}"; exit 1; }
     fi
-    info "Setup complete!"
+    AH=$(tool_harness)
+    [[ -x "$AH" ]] || { err "uv installed ${PACKAGE} but ${AH} is missing"; exit 1; }
+    local bin; bin=$(dirname "$AH")
+    case ":$PATH:" in
+        *":$bin:"*) ;;
+        *) warn "${bin} is not on your PATH; add it with: export PATH=\"${bin}:\$PATH\" (or run \`${UV} tool update-shell\`)" ;;
+    esac
+}
+
+# Checks every input that could stop the install, before anything changes.
+WHEEL_PYTHON=""
+preflight_install() {
+    if [[ -n "$WHEEL_DIR" ]]; then
+        find_uv || { err "--wheel-dir installs with no network, so it needs uv on this machine: https://docs.astral.sh/uv/. Nothing was changed."; exit 1; }
+        WHEEL_PYTHON=$(find_python) || { err "--wheel-dir needs Python 3.11+ on this machine. Nothing was changed."; exit 1; }
+    else
+        find_uv || true
+    fi
+    uv_tool_installed && return 0
+    if find_other_install; then
+        err "arize-harness is already installed at ${OTHER_PATH} (${OTHER_KIND}). install.sh manages only its own uv tool install. Nothing was changed."
+        exit 1
+    fi
+}
+
+setup_flags() {
+    [[ "${ARIZE_NONINTERACTIVE:-}" == 1 ]] && echo --non-interactive
+    return 0
+}
+
+# Prints the config keys of the configured harnesses; fails if they can't be read.
+configured_harnesses() {
+    "$(tool_dir)/${PACKAGE}/bin/python" -I -c \
+        'from core.setup import list_installed_harnesses as L; print("\n".join(L()))'
+}
+
+# Re-runs setup for each harness in $1 except $2; prints the ones that failed.
+# Copilot is skipped: its hooks live in each repo, not the current folder.
+reregister() {
+    local keys="$1" skip="$2"; shift 2
+    local key failed=""
+    for key in $keys; do
+        [[ "$key" == "$skip" || "$key" == copilot ]] && continue
+        info "Re-registering ${key}..." >&2
+        ARIZE_KEEP_SAVED_BACKEND=1 run_with_tty "$AH" setup "$key" "$@" >&2 || failed="${failed} ${key}"
+    done
+    echo "$failed"
+}
+
+# Removes the old venv and source tree; config, state, logs, manifest and plugin folder stay.
+remove_old_install() {
+    local name
+    if compgen -G "${INSTALL_DIR}/tracing/*/skills" >/dev/null; then
+        warn "Skill links older installs made into ${INSTALL_DIR}/tracing will stop working; re-run setup with --with-skills where you used them."
+    fi
+    for name in "${OLD_TREE_NAMES[@]}"; do
+        rm -rf "${INSTALL_DIR:?}/${name}"
+    done
+    rm -rf "${INSTALL_DIR}"/*.egg-info
+    info "Removed the old venv install from ${INSTALL_DIR}"
+}
+
+# Moves an old install over once setup has run from the uv tool: every other
+# configured harness is re-registered first, so none is left on the old venv.
+migrate_old_install() {
+    old_install_present || return 0
+    local keys failed
+    keys=$(configured_harnesses) || { err "Kept the old install in ${INSTALL_DIR}: could not list its harnesses."; exit 1; }
+    failed=$(reregister "$keys" "$1" --non-interactive)
+    if [[ -n "$failed" ]]; then
+        err "Kept the old install in ${INSTALL_DIR}: re-registering${failed} failed. Fix that, then run install.sh update."
+        exit 1
+    fi
+    if [[ " $(echo $keys) " == *" copilot "* && -d "$VENV_DIR" ]]; then
+        warn "Kept the old venv: Copilot hooks in each repo still run it. Run \`${AH} setup copilot\` in each of those repos, delete ${VENV_DIR}, then run install.sh update."
+        return 0
+    fi
+    remove_old_install
+}
+
+# Keeps a copy at INSTALL_DIR/install.sh for status, update and uninstall.
+place_self() {
+    local self="${BASH_SOURCE[0]:-}"
+    [[ -n "$self" && -f "$self" ]] || return 0
+    mkdir -p "$INSTALL_DIR"
+    [[ "$self" -ef "${INSTALL_DIR}/install.sh" ]] && return 0
+    cp "$self" "${INSTALL_DIR}/install.sh" && chmod +x "${INSTALL_DIR}/install.sh"
+}
+
+install_harness() {
+    local cmd="$1"
+    [[ -z "${2:-}" ]] || usage_error "Unexpected argument: $2"
+    harness_dir "$cmd" >/dev/null || { err "Unknown harness: ${cmd}"; usage; exit 1; }
+    # Without a terminal, setup uses saved values and the environment instead of prompting.
+    [[ -n "$_tty_in" ]] || export ARIZE_NONINTERACTIVE=1
+    header "Installing ${cmd} tracing"
+    preflight_install
+    ensure_uv
+    uv_tool_install
+    local flags; flags=$(setup_flags)
+    run_with_tty "$AH" setup "$cmd" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} $flags \
+        || { err "arize-harness setup ${cmd} failed"; exit 1; }
+    migrate_old_install "$(config_key "$cmd")"
+    place_self
+}
+
+# -- status / uninstall / update ----------------------------------------------
+
+cmd_status() {
+    find_uv || true
+    local vp
+    if uv_tool_installed; then "$(tool_harness)" status ${JSON}
+    elif vp=$(venv_python); then "$vp" -m core.setup.status ${JSON}
+    elif find_other_install; then "$OTHER_PATH" status ${JSON}
+    else err "Nothing installed"; exit 1; fi
+}
+
+# The old venv's own uninstall: each harness's installer, then a full wipe.
+old_venv_uninstall() {
+    local vp="$1" only="${2:-}" key dir
+    if [[ -n "$only" ]]; then
+        dir=$(harness_dir "$only")
+        run_with_tty "$vp" -m "${dir//\//.}.install" uninstall
+        return
+    fi
+    while IFS= read -r key; do
+        [[ -z "$key" ]] && continue
+        dir=$(harness_dir "$key") || { warn "Unknown harness: ${key} (skipping)"; continue; }
+        info "Uninstalling ${key} tracing..."
+        run_with_tty "$vp" -m "${dir//\//.}.install" uninstall || warn "${key} uninstall failed (continuing)"
+    done <<< "$("$vp" -c 'from core.setup import list_installed_harnesses as L; print("\n".join(L()))' 2>/dev/null || true)"
+    "$vp" -m core.setup.wipe
+}
+
+cmd_uninstall() {
+    local harness="$1" vp
+    if [[ -n "$harness" ]]; then
+        harness_dir "$harness" >/dev/null || { err "Unknown harness: ${harness}"; usage; exit 1; }
+    fi
+    find_uv || true
+    if uv_tool_installed; then
+        if [[ -n "$harness" ]]; then "$(tool_harness)" uninstall "$harness"; return; fi
+        "$(tool_harness)" uninstall --all
+        if [[ -n "$UV" ]]; then "$UV" tool uninstall "$PACKAGE"
+        else warn "uv not found; remove the ${PACKAGE} uv tool with \`uv tool uninstall ${PACKAGE}\`"; fi
+        # Left by a migration that stopped before removing it.
+        [[ ! -d "$VENV_DIR" ]] || rm -rf "$INSTALL_DIR"
+        info "Uninstall complete."
+    elif vp=$(venv_python); then
+        [[ -n "$harness" ]] || header "Full uninstall"
+        old_venv_uninstall "$vp" "$harness"
+    elif [[ -z "$harness" ]] && old_install_present; then
+        warn "Venv not found; removing ${INSTALL_DIR}"
+        rm -rf "$INSTALL_DIR"
+        info "Uninstall complete."
+    elif find_other_install; then
+        if [[ -n "$harness" ]]; then "$OTHER_PATH" uninstall "$harness"; return; fi
+        "$OTHER_PATH" uninstall --all
+        info "${OTHER_PATH} is ${OTHER_KIND}; remove the package itself the way it was installed."
+    else
+        err "Nothing installed"; exit 1
+    fi
+}
+
+cmd_update() {
+    header "Updating ${PACKAGE}"
+    find_uv || true
+    if ! uv_tool_installed && ! old_install_present; then
+        if find_other_install; then
+            err "${OTHER_PATH} is ${OTHER_KIND}, which install.sh doesn't manage. Nothing was changed."
+            "$OTHER_PATH" update || true
+        else
+            err "Nothing installed. Run install.sh <harness> first."
+        fi
+        exit 1
+    fi
+    preflight_install
+    # Without a terminal, re-registering uses stored values instead of prompting.
+    [[ -n "$_tty_in" ]] || export ARIZE_NONINTERACTIVE=1
+    ensure_uv
+    if uv_tool_installed && [[ -z "$WHEEL_DIR$INSTALL_VERSION$INSTALL_BRANCH" ]]; then
+        # Keeps the requirement the tool was installed with, such as a pinned version.
+        info "Upgrading ${PACKAGE}..."
+        without_ca_overrides "$UV" tool upgrade "$PACKAGE" || { err "Failed to upgrade ${PACKAGE}"; exit 1; }
+        AH=$(tool_harness)
+        [[ -x "$AH" ]] || { err "uv upgraded ${PACKAGE} but ${AH} is missing"; exit 1; }
+    else
+        uv_tool_install
+    fi
+    if old_install_present; then
+        migrate_old_install ""
+    else
+        local keys failed flags; flags=$(setup_flags)
+        keys=$(configured_harnesses) || { err "Could not list the configured harnesses"; exit 1; }
+        failed=$(reregister "$keys" "" $flags)
+        [[ -z "$failed" ]] || warn "Re-registering${failed} failed"
+    fi
+    place_self
+    info "Update complete."
 }
 
 usage() {
@@ -348,22 +474,27 @@ Commands:
   omp         Install and configure tracing for Oh My Pi (omp)
   devin       Install and configure tracing for Devin CLI
   status      Report configured harnesses and whether their hooks are wired up
-  update      Update the installed coding-harness-tracing and re-register all harnesses
+  update      Upgrade coding-harness-tracing and re-register all harnesses
   uninstall <harness>   Tear down one harness
-  uninstall             Full wipe: venv + repo + shared config
+  uninstall             Full wipe: every harness, ~/.arize/harness and the uv tool
+
+Each install command installs coding-harness-tracing with `uv tool install`
+(installing uv first if it is missing), then runs `arize-harness setup`. An old
+install in ~/.arize/harness/venv is moved over once setup succeeds.
 
 Flags:
+  --version X           Install coding-harness-tracing==X (ARIZE_INSTALL_VERSION)
+  --branch NAME         Install from a git branch (ARIZE_INSTALL_BRANCH)
+  --wheel-dir DIR       Install from local wheels in DIR with no network
+                        (ARIZE_WHEEL_DIR). Needs uv and Python 3.11+ already
+                        on the machine.
   --with-skills         Symlink harness skills into .agents/skills/
-  --branch NAME         Install from a specific git branch (default: main)
-  --wheel-dir DIR       Install from local wheels in DIR instead of downloading
-                        the repo. No network and no remote code execution; also
-                        settable as ARIZE_WHEEL_DIR. macOS also needs a
-                        certifi wheel alongside it.
   --json                With `status`: emit machine-readable JSON. Exit code is
                         0 all wired up, 1 nothing configured, 2 hooks missing.
   --non-interactive, -y Ask nothing; use defaults, saved values, and settings
                         from the environment. Missing required values are an
-                        error.
+                        error. Also used when there is no terminal to ask on.
+  Other flags, such as --backend arize|phoenix, are passed to arize-harness setup.
 
 Non-interactive install:
   Values come from the environment.
@@ -383,112 +514,51 @@ EOF
 }
 
 # -- Main dispatch -----------------------------------------------------------
+JSON=""
 main() {
     local cmd="${1:-}"; shift || true
-    local subcmd="" with_skills=false status_args=""
-    local args=("$@") i=0
-    while [[ $i -lt ${#args[@]} ]]; do
-        case "${args[$i]}" in
-            --with-skills) with_skills=true ;;
+    local subcmd=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
             --non-interactive|-y) export ARIZE_NONINTERACTIVE=1 ;;
-            --json) status_args="--json" ;;
-            --branch)
-                i=$((i + 1))
-                INSTALL_BRANCH="${args[$i]:-main}"
-                TARBALL_URL="https://github.com/Arize-ai/coding-harness-tracing/archive/refs/heads/${INSTALL_BRANCH}.tar.gz"
+            --json) JSON="--json" ;;
+            --with-skills) SETUP_ARGS+=(--with-skills) ;;
+            --version|--branch|--wheel-dir|--backend)
+                [[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a value"
+                case "$1" in
+                    --version) INSTALL_VERSION="$2" ;;
+                    --branch) INSTALL_BRANCH="$2" ;;
+                    --wheel-dir) WHEEL_DIR="$2" ;;
+                    --backend) SETUP_ARGS+=(--backend "$2") ;;
+                esac
+                shift
                 ;;
-            --wheel-dir)
-                i=$((i + 1))
-                WHEEL_DIR="${args[$i]:-}"
-                [[ -d "$WHEEL_DIR" ]] || { err "--wheel-dir needs a directory; got '${WHEEL_DIR}'"; exit 1; }
-                WHEEL_DIR="$(cd "$WHEEL_DIR" && pwd)"
-                compgen -G "${WHEEL_DIR}/coding_harness_tracing-*.whl" >/dev/null \
-                    || { err "No coding_harness_tracing-*.whl in ${WHEEL_DIR}"; exit 1; }
-                ;;
-            *) [[ -z "$subcmd" ]] && subcmd="${args[$i]}" ;;
+            -*) SETUP_ARGS+=("$1") ;;
+            *) [[ -z "$subcmd" ]] && subcmd="$1" || usage_error "Unexpected argument: $1" ;;
         esac
-        i=$((i + 1))
+        shift
     done
+
+    [[ -n "$INSTALL_BRANCH" && -n "$INSTALL_VERSION" ]] && usage_error "--branch and --version can't be used together"
+    [[ -n "$INSTALL_BRANCH" && -n "$WHEEL_DIR" ]] && usage_error "--branch and --wheel-dir can't be used together"
+    if [[ -n "$WHEEL_DIR" ]]; then
+        [[ -d "$WHEEL_DIR" ]] || { err "--wheel-dir needs a directory; got '${WHEEL_DIR}'"; exit 1; }
+        WHEEL_DIR="$(cd "$WHEEL_DIR" && pwd)"
+        compgen -G "${WHEEL_DIR}/coding_harness_tracing-*.whl" >/dev/null \
+            || { err "No coding_harness_tracing-*.whl in ${WHEEL_DIR}"; exit 1; }
+    fi
 
     case "$cmd" in
         claude|codex|copilot|cursor|gemini|kiro|antigravity|opencode|omp|devin)
-            install_harness "$cmd" "$with_skills"
+            install_harness "$cmd" "$subcmd"
             ;;
-        uninstall)
-            if [[ -n "$subcmd" ]]; then
-                harness_dir "$subcmd" >/dev/null || { err "Unknown harness: ${subcmd}"; usage; exit 1; }
-                local vp; vp=$(venv_python) || { err "Venv not found — nothing to uninstall"; exit 1; }
-                header "Uninstalling ${subcmd} tracing"
-                run_harness_py "$subcmd" "$vp" uninstall
-            else
-                local vp; vp=$(venv_python) || {
-                    warn "Venv not found — removing install directory"; rm -rf "$INSTALL_DIR"
-                    info "Uninstall complete."; return 0; }
-                header "Full uninstall"
-                # Run each installed harness's uninstall first so external
-                # registrations (settings.json hooks, config.toml notify,
-                # cursor hooks.json, .github/hooks/*) are cleaned before the
-                # shared runtime is wiped. wipe.py deliberately does not
-                # touch those files.
-                local harnesses
-                harnesses=$("$vp" -c 'from core.setup import list_installed_harnesses as L; print("\n".join(L()))' 2>/dev/null) || true
-                if [[ -n "$harnesses" ]]; then
-                    while IFS= read -r key; do
-                        harness_dir "$key" >/dev/null || { warn "Unknown harness: ${key} (skipping)"; continue; }
-                        info "Uninstalling ${key} tracing..."
-                        run_harness_py "$key" "$vp" uninstall || warn "${key} uninstall failed (continuing)"
-                    done <<< "$harnesses"
-                fi
-                "$vp" -m core.setup.wipe
-            fi
-            ;;
-        status)
-            local vp; vp=$(venv_python) || { err "Venv not found — nothing installed"; exit 1; }
-            "$vp" -m core.setup.status $status_args
-            ;;
-        update)
-            header "Updating coding-harness-tracing"
-            local python_cmd
-            python_cmd=$(find_python) || { err "No Python 3.11+ found"; exit 1; }
-            # Re-registering runs each harness's installer, which prompts for the
-            # project name. With no terminal to answer on that used to die with an
-            # EOFError, so fall back to stored values there — and only there, so an
-            # interactive update keeps every prompt it has today.
-            [[ -n "$_tty_in" ]] || export ARIZE_NONINTERACTIVE=1
-            # Re-registering keeps each saved backend; only setup replaces it.
-            export ARIZE_KEEP_SAVED_BACKEND=1
-            # A wheel install has no repo to pull and no newer wheel to hand us.
-            # Silently converting it to a network install would change how it was
-            # installed behind the user's back, so refuse and say who can update.
-            if [[ -z "$WHEEL_DIR" && ! -d "${INSTALL_DIR}/.git" && ! -f "${INSTALL_DIR}/pyproject.toml" ]]; then
-                err "This looks like an offline install with no source tree to update."
-                err "Re-run the installer that created it (for npx evals, update that), or"
-                err "pass --wheel-dir <dir> with a newer wheel."
-                exit 1
-            fi
-            if [[ -n "$WHEEL_DIR" ]]; then
-                info "Updating from local wheels in ${WHEEL_DIR}..."
-            elif [[ -d "${INSTALL_DIR}/.git" ]]; then
-                info "Pulling latest changes..."
-                without_ca_overrides git -C "$INSTALL_DIR" pull --ff-only 2>/dev/null || {
-                    warn "git pull failed — falling back to tarball re-extract"; install_repo_tarball; }
-            else install_repo_tarball; fi
-            setup_venv "$python_cmd" -U || exit 1
-            local vp; vp=$(venv_python) || { err "venv python not found"; exit 1; }
-            info "Migrating legacy config.yaml to config.json (if present)..."
-            "$vp" -m core.config migrate || true
-            local harnesses
-            harnesses=$("$vp" -c 'from core.setup import list_installed_harnesses as L; print("\n".join(L()))' 2>/dev/null) || true
-            if [[ -n "$harnesses" ]]; then
-                while IFS= read -r key; do
-                    harness_dir "$key" >/dev/null || { warn "Unknown harness: ${key} (skipping)"; continue; }
-                    # Keep going, as the uninstall loop does: one harness whose
-                    # registration fails should not abandon the rest half-updated.
-                    info "Re-registering ${key}..."
-                    run_harness_py "$key" "$vp" install || warn "${key} re-registration failed (continuing)"
-                done <<< "$harnesses"
-            else info "No installed harnesses found to re-register"; fi
-            info "Update complete."
+        status|update|uninstall)
+            [[ ${#SETUP_ARGS[@]} -eq 0 ]] || usage_error "Unknown flag for ${cmd}: ${SETUP_ARGS[0]}"
+            case "$cmd" in
+                status) [[ -z "$subcmd" ]] || usage_error "Unexpected argument: ${subcmd}"; cmd_status ;;
+                update) [[ -z "$subcmd" ]] || usage_error "Unexpected argument: ${subcmd}"; cmd_update ;;
+                uninstall) cmd_uninstall "$subcmd" ;;
+            esac
             ;;
         -h|--help|help) usage ;;
         "") usage; exit 1 ;;
