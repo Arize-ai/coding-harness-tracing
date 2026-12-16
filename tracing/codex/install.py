@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-from core.common import remove_harness_env, trace_settings_path, update_harness_env
+from core.common import trace_settings_path, update_harness_env
 from core.config import get_value
 from core.setup import (
     CONFIG_FILE,
@@ -293,8 +293,6 @@ def uninstall() -> None:
     # 3. Remove our env vars, and arize-env.sh from older installs if ours.
     if dry_run():
         info(f"would remove {trace_settings_path(HARNESS_NAME)}")
-    else:
-        remove_harness_env(HARNESS_NAME)
     if codex_env_file.is_file():
         if _is_our_env_file(codex_env_file):
             if dry_run():

@@ -1118,10 +1118,16 @@ def merge_harness_entry(
 
 
 def remove_harness_entry(name: str) -> None:
-    """Read config.json, remove harnesses.<name> if present, write back.
+    """Remove user tracing settings and remove harnesses.<name> from personal config.
 
-    No-op if the file doesn't exist or the key isn't present, or with the system scope.
+    Managed configuration stays in place.
     """
+    if not dry_run():
+        from core.common import remove_harness_env
+
+        # The tracing switch lives outside config.json. Clear the user's
+        # previous choice so a later installation starts with a fresh default.
+        remove_harness_env(name)
     if uses_system_config():
         return
     config_path = str(CONFIG_FILE)

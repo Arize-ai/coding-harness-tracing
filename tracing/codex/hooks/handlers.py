@@ -33,6 +33,7 @@ from core.common import (
     redact_content,
 )
 from core.common import send_span as send_span_to_backend
+from core.common import trace_export_boundary
 from core.constants import MODEL_FAMILY_SYSTEMS
 from tracing.codex.constants import get_codex_home
 from tracing.codex.hooks.adapter import SCOPE_NAME, SERVICE_NAME, check_requirements
@@ -102,6 +103,27 @@ def _iso_to_ms(ts: str) -> int:
         return int(dt.timestamp() * 1000)
     except (ValueError, TypeError):
         return 0
+
+
+def _task_timestamp_ms(seconds: object, event_ms: int) -> int:
+    """Use the event's finer timestamp when it agrees with the task's Unix second."""
+    if type(seconds) is int and seconds > 0 and event_ms // 1000 != seconds:
+        return seconds * 1000
+    return event_ms
+
+
+def _fallback_turn_start_ms() -> int:
+    """Start time for a turn with no recorded start.
+
+    Without an export cutoff, use the current time. With one, a synthetic time
+    would make an undated turn look newer than the cutoff, so return zero and
+    let the exporter drop it. Unreadable settings are treated like a cutoff.
+    """
+    try:
+        has_cutoff = bool(trace_export_boundary(SERVICE_NAME))
+    except ValueError:
+        has_cutoff = True
+    return 0 if has_cutoff else get_timestamp_ms()
 
 
 def _user_message_item_text(item: dict) -> str:
@@ -195,12 +217,7 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                     trace_count += 1
                     if payload.get("turn_id") == turn_id:
                         in_turn = True
-                        # started_at is unix seconds; convert to ms.
-                        started_at = payload.get("started_at")
-                        if isinstance(started_at, int):
-                            turn_start_ms = started_at * 1000
-                        elif ts_ms:
-                            turn_start_ms = ts_ms
+                        turn_start_ms = _task_timestamp_ms(payload.get("started_at"), ts_ms)
                     continue
 
                 if not in_turn:
@@ -211,10 +228,9 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                     msg = payload.get("last_agent_message")
                     if msg:
                         assistant_output = msg
-                    # completed_at is unix seconds; convert to ms.
                     completed_at = payload.get("completed_at")
-                    if isinstance(completed_at, int):
-                        turn_end_ms = completed_at * 1000
+                    if type(completed_at) is int:
+                        turn_end_ms = _task_timestamp_ms(completed_at, ts_ms)
                     d = payload.get("duration_ms")
                     if isinstance(d, int):
                         duration_ms = d
@@ -386,7 +402,7 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
 
     return {
         "trace_count": trace_count,
-        "turn_start_ms": turn_start_ms or get_timestamp_ms(),
+        "turn_start_ms": turn_start_ms or _fallback_turn_start_ms(),
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,
@@ -594,6 +610,9 @@ def _build_and_send_spans(thread_id: str, turn_id: str, turn: dict) -> None:
 def _send_legacy_single_span(thread_id: str, turn_id: str, input_json: dict) -> None:
     """Fallback when no rollout file or turn is found - emit a single LLM span from
     the notify payload alone."""
+    if trace_export_boundary(SERVICE_NAME):
+        # Notifications without a rollout do not establish when the turn began.
+        return
     assistant_msg = (
         input_json.get("last-assistant-message")
         or input_json.get("last_assistant_message")

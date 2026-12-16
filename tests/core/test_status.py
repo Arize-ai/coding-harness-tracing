@@ -562,9 +562,9 @@ class TestTracingToggle:
         assert (tracing["source"], tracing["enabled"]) == ("file", raw == "true")
         assert f"tracing:  {word} (file: {settings_dir / 'cursor.json'})" in text
 
-    def test_unreadable_file_is_off(self, settings_dir):
+    def test_unreadable_file_is_unknown(self, settings_dir):
         settings_dir.mkdir()
         (settings_dir / "cursor.json").write_text("{broken")
         tracing, text = self._report()
-        assert (tracing["source"], tracing["enabled"]) == ("unreadable", False)
-        assert "tracing:  unreadable, treated as off" in text
+        assert (tracing["source"], tracing["enabled"]) == ("unreadable", None)
+        assert "tracing:  unknown, could not read settings" in text

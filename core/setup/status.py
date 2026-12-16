@@ -256,6 +256,7 @@ def collect_status() -> dict:
                 (f for p in _registration_paths(name) if p.exists() and (f := _unparsable_file(p))),
                 None,
             )
+        tracing = resolve_trace(name, migrate=False)
         item = {
             "name": name,
             "project_name": entry.get("project_name") or name,
@@ -266,7 +267,7 @@ def collect_status() -> dict:
             "registration_path": path,
             "missing_command": missing,
             "unparsable_file": unparsable,
-            "tracing": resolve_trace(name, migrate=False),
+            "tracing": {**tracing, "enabled": None} if tracing["source"] == "unreadable" else tracing,
         }
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
@@ -368,7 +369,7 @@ def _format_human(status: dict) -> str:
             elif source == "default":
                 lines.append(f"    tracing:  {state} (default)")
             else:
-                lines.append(f"    tracing:  unreadable, treated as off ({tracing['path']})")
+                lines.append(f"    tracing:  unknown, could not read settings ({tracing['path']})")
         if item.get("missing_command"):
             lines.append(f"    missing:  {item['missing_command']} does not exist")
         if item.get("unparsable_file"):

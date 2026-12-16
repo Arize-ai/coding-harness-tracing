@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Optional
 
-from core.common import remove_harness_env, trace_settings_path, update_harness_env
+from core.common import trace_settings_path, update_harness_env
 from core.config import write_text_if_changed
 from core.setup import (
     configure_harness_backend,
@@ -71,8 +71,6 @@ def uninstall() -> None:
     _unregister_claude_hooks()
     if dry_run():
         info(f"would remove {trace_settings_path(HARNESS_NAME)}")
-    else:
-        remove_harness_env(HARNESS_NAME)
     remove_harness_entry(HARNESS_NAME)
     remove_harness_files(HARNESS_NAME)
     info("Claude Code tracing uninstalled")

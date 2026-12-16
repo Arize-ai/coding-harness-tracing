@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -37,7 +38,10 @@ class _Env:
 
     def trace_enabled(self, harness: str) -> bool:
         """See resolve_trace()."""
-        return resolve_trace(harness)["enabled"]
+        setting = resolve_trace(harness)
+        if setting["source"] == "unreadable":
+            error(f"Cannot read tracing settings for {harness}: {setting['path']}")
+        return setting["enabled"]
 
     @property
     def project_name(self) -> str:
@@ -358,29 +362,77 @@ def update_harness_env(
 
     Raises ValueError when the existing file can't be read, so a user's setting is never clobbered.
     """
-    from core.config import READ_MISSING, READ_OK, read_json_file, write_text_if_changed
-
-    migrate_legacy_env(harness)
-    if harness == "claude-code":
-        moved, settings = _legacy_claude_env()
-        if moved and trace_settings_path(harness).exists():
-            _drop_legacy_claude_env(settings, moved)
     path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data = _load_trace_settings_for_update(harness, path)
+        if harness == "claude-code":
+            moved, settings = _legacy_claude_env()
+            if moved and path.exists():
+                _drop_legacy_claude_env(settings, moved)
+        block = data.setdefault("env", {})
+        block.update(values or {})
+        for key in remove:
+            block.pop(key, None)
+        for key, value in (defaults or {}).items():
+            block.setdefault(key, value)
+        _write_trace_settings(path, data)
+    return path
+
+
+def _trace_settings_lock(path: Path) -> "FileLock":
+    return FileLock(path.with_suffix(".lock"), break_on_timeout=False)
+
+
+def _load_trace_settings_for_update(harness: str, path: Path) -> dict:
+    from core.config import READ_MISSING, READ_OK, read_json_file
+
+    # Carry over older Claude Code and Codex settings before the write makes
+    # this file authoritative.
+    migrate_legacy_env(harness)
     data, state = read_json_file(path)
     if state == READ_MISSING:
-        data = {}
-    elif state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+        legacy, _ = _legacy_env(harness)
+        return {"env": legacy}
+    if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
         raise ValueError(f"Cannot read {path}")
-    block = data.setdefault("env", {})
-    block.update(values or {})
-    for key in remove:
-        block.pop(key, None)
-    for key, value in (defaults or {}).items():
-        block.setdefault(key, value)
+    return data
+
+
+def _write_trace_settings(path: Path, data: dict) -> None:
+    from core.config import holds_text
+
+    text = json.dumps(data, indent=2) + "\n"
+    if holds_text(path, text, encoding="utf-8"):
+        _owner_only(path)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_if_changed(path, json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    _owner_only(path)
-    return path
+    fd, temp_path = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temp_path, path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+
+def set_harness_tracing(harness: str, enabled: bool) -> None:
+    """Commit the configured value and the span export cutoff in one file replacement."""
+    path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data = _load_trace_settings_for_update(harness, path)
+        block = data.setdefault("env", {})
+        # A missing key still has an effective value from the environment or
+        # the enabled default. Compare against that value to detect a change.
+        previous = block.get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
+        block["ARIZE_TRACE_ENABLED"] = "true" if enabled else "false"
+        # An invalid cutoff makes every export fail, so replace it even when the
+        # switch does not change. Otherwise this command reports success and
+        # leaves tracing broken.
+        if previous != enabled or not _is_export_boundary(data.get("trace_export_after_ns", 0)):
+            # When tracing resumes, a hook can read old activity from a transcript.
+            # This cutoff blocks spans that started before tracing resumed.
+            data["trace_export_after_ns"] = time.time_ns()
+        _write_trace_settings(path, data)
 
 
 def _owner_only(path: Path) -> None:
@@ -392,11 +444,29 @@ def _owner_only(path: Path) -> None:
 
 
 def remove_harness_env(harness: str) -> None:
-    """Delete settings/<harness>.json if present."""
-    try:
-        trace_settings_path(harness).unlink()
-    except FileNotFoundError:
-        pass
+    """Clear managed tracing settings while preserving unrelated entries."""
+    from core.config import READ_OK, read_json_file
+
+    path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data, state = read_json_file(path)
+        if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+            return
+
+        block = data.get("env", {})
+        managed_keys = ("ARIZE_TRACE_ENABLED", "ARIZE_USER_ID") if harness == "codex" else ("ARIZE_TRACE_ENABLED",)
+        if not any(key in block for key in managed_keys) and "trace_export_after_ns" not in data:
+            return
+
+        for key in managed_keys:
+            block.pop(key, None)
+        if not block:
+            data.pop("env", None)
+        data.pop("trace_export_after_ns", None)
+        if data:
+            _write_trace_settings(path, data)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def _create_once(path: Path, text: str) -> bool:
@@ -777,16 +847,7 @@ def resolve_backend(span_dict: dict) -> dict:
     """
     _none = {"target": "none", "project_name": ""}
 
-    # Extract service.name from span resource attributes
-    service_name = ""
-    for rs in span_dict.get("resourceSpans", []):
-        for attr in rs.get("resource", {}).get("attributes", []):
-            if attr.get("key") == "service.name":
-                service_name = attr.get("value", {}).get("stringValue", "")
-                break
-        if service_name:
-            break
-
+    service_name = _span_service_name(span_dict)
     if not service_name:
         error("No service.name attribute found on span — cannot resolve harness config.")
         return _none
@@ -952,6 +1013,71 @@ def _extract_span_name(span_dict: dict) -> str:
         return "unknown"
 
 
+def _span_service_name(span_dict: dict) -> str:
+    for resource in span_dict.get("resourceSpans", []):
+        for attr in resource.get("resource", {}).get("attributes", []):
+            if attr.get("key") == "service.name":
+                name = attr.get("value", {}).get("stringValue", "")
+                if name:
+                    return name
+    return ""
+
+
+def _is_export_boundary(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _trace_export_settings(harness: str) -> tuple[bool, int]:
+    """Read the switch and export boundary together, or raise on invalid settings."""
+    from core.config import READ_MISSING, READ_OK, read_json_file
+
+    path = trace_settings_path(harness)
+    data, state = read_json_file(path)
+    if state == READ_MISSING:
+        return True, 0
+    if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+        raise ValueError(f"Cannot read tracing settings for {harness}: {path}")
+    boundary = data.get("trace_export_after_ns", 0)
+    if not _is_export_boundary(boundary):
+        raise ValueError(f"Invalid trace export boundary for {harness}: {path}")
+    enabled = data.get("env", {}).get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
+    return enabled, boundary
+
+
+def trace_export_boundary(harness: str) -> int:
+    """Return the earliest eligible span start in Unix nanoseconds, or zero when unset."""
+    return _trace_export_settings(harness)[1]
+
+
+def _trace_export_allowed(span_dict: dict) -> bool:
+    from core.constants import HARNESSES
+
+    name = _span_service_name(span_dict)
+    if name not in HARNESSES:
+        return True
+    try:
+        enabled, boundary = _trace_export_settings(name)
+    except ValueError as e:
+        error(str(e))
+        return False
+    if not enabled:
+        return False
+    if not boundary:
+        return True
+
+    # Check each span once and stop at the first ineligible one. Reject the
+    # entire payload so no child span is sent without its parent.
+    try:
+        return all(
+            int(span["startTimeUnixNano"]) >= boundary
+            for resource in span_dict["resourceSpans"]
+            for scope in resource["scopeSpans"]
+            for span in scope["spans"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def send_span(span_dict: dict) -> bool:
     """Send a span payload directly to the configured backend.
 
@@ -964,6 +1090,8 @@ def send_span(span_dict: dict) -> bool:
     Never raises. Returns True on success, False on failure.
     """
     try:
+        if not _trace_export_allowed(span_dict):
+            return True  # A deliberate discard should not be retried.
         if env.dry_run:
             log(f"[dry-run] would send span: {_extract_span_name(span_dict)}")
             return True
@@ -1077,7 +1205,7 @@ class FileLock:
             self._release_mkdir()
 
     def _acquire_fcntl(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -1094,7 +1222,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return
                 time.sleep(0.1)
@@ -1112,7 +1240,7 @@ class FileLock:
             self._fd = None
 
     def _acquire_msvcrt(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -1128,7 +1256,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                     return
                 time.sleep(0.1)

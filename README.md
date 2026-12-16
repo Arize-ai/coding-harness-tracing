@@ -281,6 +281,7 @@ arize-harness setup --scope system --sync -y
 | `uninstall <harness>` or `--all`, with `--scope system` | user | Removes hooks and runtime files while preserving personal config. |
 
 `status` identifies the active config and reports per-user managed setup state.
+Each user can turn off tracing for the managed harnesses with `disable-tracing`; see [Toggling tracing](#toggling-tracing).
 For automatic GUI login setup with MDM, see the
 [macOS deployment guide](scripts/mdm/macos/README.md).
 
@@ -331,13 +332,19 @@ A mistyped harness or event exits 0, so it never blocks the harness, and is writ
 
 ### Toggling tracing
 
+Use `arize-harness disable-tracing claude-code` to turn off tracing for Claude Code.
+Run `arize-harness enable-tracing claude-code` to resume tracing. Use `--all` in place of the harness name to change all tracing integrations installed for your user.
+
+**MDM and system-scope installs.** Users can turn off tracing that an administrator deployed. The switch is a per-user file, `~/.arize/harness/settings/<harness>.json`, so `disable-tracing` needs no root access and changes nothing in the administrator's system config. It applies to that user only. `setup --scope system --sync` and MDM re-runs keep an existing `ARIZE_TRACE_ENABLED` value, so a user's choice survives later syncs. Administrators can't turn tracing back on for a user who has disabled it. The command doesn't tell the administrator. `status` shows `tracing: off (file: …)` for that user.
+
 Each harness reads its tracing switch from its own settings file, `~/.arize/harness/settings/<harness>.json`, where `<harness>` is the name `arize-harness status` lists (`claude-code`, `codex`, `cursor`, …). Every file has the same format:
 
 ```json
 {"env": {"ARIZE_TRACE_ENABLED": "false"}}
 ```
 
-The value is checked on every hook call, so a change applies to the next event without restarting the session. Spans already sent are not recalled.
+Hooks read the file on every call, so manual edits can take effect in running sessions. The CLI also marks a cutoff for exports after a tracing change so hooks can omit older spans when tracing resumes. Spans already in transmission can still arrive.
+After a CLI tracing change, Codex needs a rollout record with a reliable start time to determine whether a turn falls after the cutoff.
 
 Precedence, highest first:
 
@@ -367,7 +374,7 @@ tracing:  off (file: ~/.arize/harness/settings/codex.json)
 tracing:  off (file: ~/.codex/arize-env.sh)
 tracing:  on (env: ARIZE_TRACE_ENABLED)
 tracing:  on (default)
-tracing:  unreadable, treated as off (~/.arize/harness/settings/gemini.json)
+tracing:  unknown, could not read settings (~/.arize/harness/settings/gemini.json)
 ```
 
 ### Environment variables
