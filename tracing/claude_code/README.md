@@ -45,7 +45,8 @@ The marketplace flow registers the hooks but skips the interactive wizard, so ba
     "ARIZE_SPACE_ID": "<your-arize-space-id>",
     "ARIZE_LOG_PROMPTS": "true",
     "ARIZE_LOG_TOOL_DETAILS": "true",
-    "ARIZE_LOG_TOOL_CONTENT": "true"
+    "ARIZE_LOG_TOOL_CONTENT": "true",
+    "ARIZE_LOG_SKILL_DETAILS": "true"
   }
 }
 ```
@@ -155,6 +156,7 @@ The capture flags apply to every span in the high-fidelity tree:
 | `ARIZE_LOG_PROMPTS` | Turn and model inputs/outputs, plus subagent prompts |
 | `ARIZE_LOG_TOOL_DETAILS` | Commands, file paths, queries, and URLs extracted from tool inputs |
 | `ARIZE_LOG_TOOL_CONTENT` | Tool arguments/results/errors and subagent output |
+| `ARIZE_LOG_SKILL_DETAILS` | `Skill` tool arguments, results, descriptions and errors (default off). Tool flags don't apply to `Skill` spans; `skill.name` is always sent. `/name` slash commands emit no `Skill` span and stay under `ARIZE_LOG_PROMPTS`. |
 
 When a category is disabled, its values are replaced with redaction markers throughout the serialized OTLP payload, including error status messages. Defaults are unchanged by the high-fidelity renderer.
 

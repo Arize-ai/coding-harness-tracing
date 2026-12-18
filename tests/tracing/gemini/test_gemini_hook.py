@@ -1650,3 +1650,94 @@ class TestMainDispatcher:
         with mock.patch.object(handlers_mod, "session_start") as ss_mock:
             main()
         ss_mock.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Skill details redaction
+# ---------------------------------------------------------------------------
+
+_SKILL = "zq-skill-name-7731"
+_SKILL_BODY = "ZQ_SKILL_BODY_MARKER"
+_SKILL_DESC = "ZQ_SKILL_DESC_MARKER"
+_SHELL_CMD = "echo ZQ_SHELL_CMD_MARKER"
+_SKILL_MATRIX = [(s, c, d) for s in (True, False) for c in (True, False) for d in (True, False)]
+
+
+def _skill_input():
+    return {
+        "tool_name": "activate_skill",
+        "tool_call_id": "tc-skill",
+        "tool_input": {"name": _SKILL},
+        "tool_response": {"llmContent": f'<activated_skill name="{_SKILL}"><instructions>{_SKILL_BODY}</instructions>'},
+    }
+
+
+def _shell_input():
+    return {
+        "tool_name": "run_shell_command",
+        "tool_call_id": "tc-shell",
+        "tool_input": {"command": _SHELL_CMD},
+        "tool_response": {"llmContent": "shell-out"},
+    }
+
+
+def _strings(payload):
+    return {k: v["stringValue"] for k, v in _get_span_attrs(payload).items() if "stringValue" in v}
+
+
+class TestSkillDetails:
+    @pytest.fixture(autouse=True)
+    def _trace(self, state, monkeypatch):
+        state.set("current_trace_id", "a" * 32)
+        state.set("current_trace_span_id", "b" * 16)
+        monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS", raising=False)
+
+    def _flags(self, monkeypatch, skill_on, content, details):
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", str(skill_on).lower())
+        monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", str(content).lower())
+        monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", str(details).lower())
+
+    @pytest.mark.parametrize("skill_on, content, details", _SKILL_MATRIX)
+    def test_matrix(self, mock_resolve, state, captured_spans, monkeypatch, skill_on, content, details):
+        self._flags(monkeypatch, skill_on, content, details)
+        _handle_after_tool(_skill_input())
+        _handle_after_tool(_shell_input())
+        assert len(captured_spans) == 2
+        skill, shell = (_strings(p) for p in captured_spans)
+
+        assert skill["skill.name"] == _SKILL
+        assert skill["tool.name"] == "activate_skill"
+        assert (_SKILL in skill["input.value"]) is skill_on
+        assert (_SKILL_BODY in skill["output.value"]) is skill_on
+        assert (_SKILL in skill["tool.description"]) is skill_on
+        if not skill_on:
+            assert skill["output.value"].startswith("<redacted (")
+
+        assert "skill.name" not in shell
+        assert (_SHELL_CMD in shell["input.value"]) is content
+        assert (shell["output.value"] == "shell-out") is content
+        assert (shell["tool.command"] == _SHELL_CMD) is details
+
+    def test_unset_flag_redacts_skill(self, mock_resolve, state, captured_spans, monkeypatch):
+        monkeypatch.setattr("core.config.load_effective_config", lambda config_path=None: {"logging": {}})
+        from core.common import env
+
+        env.__dict__.pop("_logging_config", None)
+        monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", "true")
+        monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", "true")
+        try:
+            _handle_after_tool(_skill_input())
+        finally:
+            env.__dict__.pop("_logging_config", None)
+        skill = _strings(captured_spans[0])
+        assert skill["skill.name"] == _SKILL
+        assert _SKILL_BODY not in skill["output.value"]
+
+    def test_other_harness_skill_tool_name_not_matched(self, mock_resolve, state, captured_spans, monkeypatch):
+        self._flags(monkeypatch, False, True, True)
+        inp = _skill_input()
+        inp["tool_name"] = "Skill"
+        _handle_after_tool(inp)
+        attrs = _strings(captured_spans[0])
+        assert "skill.name" not in attrs
+        assert _SKILL_BODY in attrs["output.value"]

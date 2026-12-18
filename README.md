@@ -166,11 +166,14 @@ Values come from the environment.
 | `ARIZE_LOG_PROMPTS` | `false` | Set `true` to capture prompt text. |
 | `ARIZE_LOG_TOOL_DETAILS` | `false` | Set `true` to capture tool commands, file paths and URLs. |
 | `ARIZE_LOG_TOOL_CONTENT` | `false` | Set `true` to capture tool output. |
+| `ARIZE_LOG_SKILL_DETAILS` | `false` | Set `true` to capture skill arguments, output (including a loaded SKILL.md body), descriptions and error messages. The skill name is always sent as `skill.name`. |
 | `ARIZE_WHEEL_DIR` | — | Install from local wheels in this directory instead of downloading the repo. Same as `--wheel-dir`; no network and no remote code execution. Supported by `install.sh` and `install.bat` alike. |
 | `ARIZE_KIRO_AGENT` | `arize-traced` | Kiro only — which agent to install hooks into. |
 | `ARIZE_KIRO_SET_DEFAULT` | `false` | Kiro only — also make that agent Kiro's default. |
 
-Content logging is **off by default here**, unlike the interactive wizard where each question defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
+Content logging is **off by default here**, unlike the interactive wizard where each question except skill details defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
+
+Skill spans follow only `ARIZE_LOG_SKILL_DETAILS`; the tool flags no longer apply to them, and tools a skill calls are ordinary tool spans under the tool flags. Skill spans are identified for Claude Code, OpenCode and Gemini (`activate_skill`) only; in other harnesses, skill calls are ordinary tool spans under the tool flags.
 
 The API key is never echoed. The installer reports only that it found one and where it came from. Resolved settings include their source, such as `$VAR`, `saved project`, or `default`, so a wrong-credentials install is diagnosable:
 
@@ -253,7 +256,7 @@ On macOS, root can write one config for the machine instead of each user running
   "api_key": "...",
   "space_id": "...",
   "user_id": "dev@example.com",
-  "logging": {"prompts": false, "tool_details": false, "tool_content": false},
+  "logging": {"prompts": false, "tool_details": false, "tool_content": false, "skill_details": false},
   "harnesses": {"claude-code": {"project_name": "claude-code/dev@example.com"}}
 }
 ```

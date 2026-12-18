@@ -378,6 +378,7 @@ Non-interactive install:
   ARIZE_LOG_PROMPTS                 Set true to capture prompt text (off here)
   ARIZE_LOG_TOOL_DETAILS            Set true to capture tool commands and paths
   ARIZE_LOG_TOOL_CONTENT            Set true to capture tool output
+  ARIZE_LOG_SKILL_DETAILS           Set true to capture skill arguments and output
 
 EOF
 }

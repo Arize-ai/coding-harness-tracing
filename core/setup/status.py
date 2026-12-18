@@ -327,7 +327,9 @@ def _format_human(status: dict) -> str:
 
     logging_block = status["logging"]
     if isinstance(logging_block, dict):
-        flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(logging_block.items()))
+        # Configs written before skill_details existed still resolve it to off.
+        shown = {"skill_details": False, **logging_block}
+        flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(shown.items()))
         lines.append(f"Logging:      {flags}")
 
     if not status["harnesses"]:
