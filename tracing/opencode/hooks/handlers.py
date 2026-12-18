@@ -265,12 +265,18 @@ def _agent_span_id(state: StateManager, session_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile fail-safe)") -> None:
+def _close_pending_turn(
+    state: StateManager,
+    reason: str = "(closed by reconcile fail-safe)",
+    *,
+    final_output: Optional[str] = None,
+) -> None:
     """Emit a CHAIN root for any pending turn, then clear trace state.
 
     Called when a new user message arrives while a prior turn is still open
     (idle never fired — crash, abort, etc.). Ensures child LLM/TOOL spans
-    always end up with a root span.
+    always end up with a root span. If an assistant output was already observed
+    for the pending turn, preserve it instead of showing the fail-safe marker.
     """
     pending_trace_id = state.get("current_trace_id")
     pending_span_id = state.get("current_trace_span_id")
@@ -283,13 +289,16 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     start_time = state.get("current_trace_start_time") or str(get_timestamp_ms())
     prompt = state.get("current_trace_prompt") or ""
     pending_uid = state.get("current_user_message_id") or ""
+    output_value = final_output if final_output is not None else state.get("current_trace_last_output")
+    if output_value is None or output_value == "":
+        output_value = reason
 
     attrs: dict[str, Any] = {
         "session.id": session_id,
         "openinference.span.kind": "CHAIN",
         "project.name": project_name,
         "input.value": redact_content(env.log_prompts, prompt),
-        "output.value": reason,
+        "output.value": redact_content(env.log_prompts, output_value),
     }
     attachments_raw = state.get("current_trace_attachments") or ""
     if attachments_raw:
@@ -318,6 +327,7 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_last_output")
     state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
@@ -348,6 +358,7 @@ def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) ->
     start_ms = str(t_created)
     state.set("current_trace_start_time", start_ms)
     state.set("current_trace_prompt", _text_of(user_parts))
+    state.delete("current_trace_last_output")
     attachments = {
         key: user_info[key]
         for key in ("files", "agents", "skills")
@@ -849,6 +860,7 @@ def _reconcile_messages(state: StateManager, messages: list) -> Optional[dict]:
                 if info.get("parentID") == state.get("current_user_message_id"):
                     final_assistant_info = info
                     final_assistant_parts = parts
+                    state.set("current_trace_last_output", _text_of(parts))
             # Always process the tool parts (they may be completed even if
             # the assistant message has not yet completed in some snapshots).
             for tp in _tool_parts(parts):
@@ -901,7 +913,7 @@ def _handle_close(input_json: dict) -> None:
     user_id = state.get("user_id") or ""
     start_time = state.get("current_trace_start_time") or str(get_timestamp_ms())
     prompt = state.get("current_trace_prompt") or ""
-    final_output = _text_of(final["parts"]) if final else ""
+    final_output = _text_of(final["parts"]) if final else (state.get("current_trace_last_output") or "")
 
     execution_error = input_json.get("executionError")
     assistant_error = ((final or {}).get("info") or {}).get("error") if final else None
@@ -949,6 +961,7 @@ def _handle_close(input_json: dict) -> None:
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_last_output")
     state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 

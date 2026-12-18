@@ -1623,3 +1623,46 @@ class TestFailedExecutionAndErrorSanitization:
         assert "bad gateway" in llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
         assert "SECRET_PROVIDER_BODY" not in json.dumps(llm)
         assert "response" not in attrs["llm.error"]["stringValue"]
+
+
+class TestFailSafeClosePreservesOutput:
+    def test_missing_close_uses_last_assistant_output(self, mock_resolve, mock_ensure, state, captured_spans):
+        base_messages = [
+            {
+                "info": {"id": "u-fs-1", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                "parts": [{"type": "text", "sessionID": "ses_test", "text": "first prompt"}],
+            },
+            {
+                "info": {
+                    "id": "a-fs-1",
+                    "sessionID": "ses_test",
+                    "role": "assistant",
+                    "parentID": "u-fs-1",
+                    "time": {"created": 1100, "completed": 1200},
+                    "modelID": "m",
+                    "providerID": "p",
+                    "tokens": {"input": 1, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                },
+                "parts": [{"type": "text", "sessionID": "ses_test", "text": "first answer"}],
+            },
+        ]
+        # Reconcile records the completed assistant output while the turn is open.
+        _handle_reconcile({"type": "reconcile", "sessionID": "ses_test", "messages": base_messages})
+        # If the close event is missed, the next user message closes it safely.
+        _handle_reconcile(
+            {
+                "type": "reconcile",
+                "sessionID": "ses_test",
+                "messages": base_messages
+                + [
+                    {
+                        "info": {"id": "u-fs-2", "sessionID": "ses_test", "role": "user", "time": {"created": 1300}},
+                        "parts": [{"type": "text", "sessionID": "ses_test", "text": "second prompt"}],
+                    }
+                ],
+            }
+        )
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert attrs["output.value"]["stringValue"] == "first answer"
+        assert "closed by reconcile fail-safe" not in json.dumps(turn)
