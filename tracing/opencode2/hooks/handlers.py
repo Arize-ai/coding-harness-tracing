@@ -2,11 +2,7 @@
 """OpenCode V2 hook entry point using the shared OpenCode snapshot reconciler."""
 from __future__ import annotations
 
-from tracing.opencode.hooks import adapter
-
-adapter.configure_harness("opencode2")
-
-from tracing.opencode.hooks.handlers import run_harness  # noqa: E402
+from tracing.opencode.hooks.handlers import run_harness
 
 
 def main() -> None:

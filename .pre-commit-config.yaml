@@ -59,5 +59,8 @@ repos:
         name: mypy (tracing/opencode)
         files: ^tracing/opencode/
       - id: mypy
+        name: mypy (tracing/opencode2)
+        files: ^tracing/opencode2/
+      - id: mypy
         name: mypy (tracing/omp)
         files: ^tracing/omp/

@@ -7,8 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from core.setup.assets import plugin_ts
 from core import hook_table, install_table
+from core.setup.assets import plugin_ts
 from tracing.opencode2 import constants as const
 
 
@@ -24,12 +24,12 @@ def test_opencode2_plugin_is_v2_and_rewrites_hook_command():
     source = const.PLUGIN_SOURCE.read_text(encoding="utf-8")
     generated = plugin_ts("opencode2", source)
     assert generated.startswith("// Arize opencode tracing plugin (shim).")
-    assert 'export default {' in generated
+    assert "export default {" in generated
     assert 'spawn(binaryPath(), ["hook", "opencode2"],' in generated
     assert '"hook", "opencode2"' in generated
-    assert 'ctx.event.subscribe' in generated
-    assert 'ctx.session.context' in generated
-    assert 'export const ArizeTracing' not in generated
+    assert "ctx.event.subscribe" in generated
+    assert "ctx.session.context" in generated
+    assert "export const ArizeTracing" not in generated
 
 
 def test_opencode2_wrapper_selects_separate_state_and_config():
@@ -37,12 +37,13 @@ def test_opencode2_wrapper_selects_separate_state_and_config():
     # Conflicting inherited env must be ignored: harness selection is explicit.
     env = {**os.environ, "PYTHONPATH": str(root), "ARIZE_OPENCODE_HARNESS": "bogus"}
     code = (
-        "import tracing.opencode.hooks.handlers; "
+        "import io, sys; import tracing.opencode.hooks.handlers; "
         "import tracing.opencode.hooks.adapter as a; "
         "print(a.SERVICE_NAME); "
         "from tracing.opencode2.hooks import handlers as v2; "
+        "sys.stdin = io.StringIO(''); v2.main(); "
         "print(a.SERVICE_NAME, a.STATE_DIR.name); "
-        "(lambda: (__import__('tracing.opencode.hooks.handlers', fromlist=['run_harness']).run_harness('opencode')))(); "
+        "import tracing.opencode.hooks.handlers as v1; v1.run_harness('opencode'); "
         "print(a.SERVICE_NAME)"
     )
     result = subprocess.run(

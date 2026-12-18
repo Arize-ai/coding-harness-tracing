@@ -38,11 +38,7 @@ from core.common import (
     send_span,
 )
 from tracing.opencode.hooks import adapter
-from tracing.opencode.hooks.adapter import (
-    check_requirements,
-    ensure_session_initialized,
-    resolve_session,
-)
+from tracing.opencode.hooks.adapter import check_requirements, ensure_session_initialized, resolve_session
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -352,7 +348,11 @@ def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) ->
     start_ms = str(t_created)
     state.set("current_trace_start_time", start_ms)
     state.set("current_trace_prompt", _text_of(user_parts))
-    attachments = {key: user_info[key] for key in ("files", "agents", "skills") if isinstance(user_info.get(key), list) and user_info.get(key)}
+    attachments = {
+        key: user_info[key]
+        for key in ("files", "agents", "skills")
+        if isinstance(user_info.get(key), list) and user_info.get(key)
+    }
     if attachments:
         state.set("current_trace_attachments", json.dumps(attachments, separators=(",", ":"), sort_keys=True))
     else:
