@@ -9,6 +9,28 @@ import { appendFileSync, existsSync, renameSync, statSync } from "node:fs"
 import { homedir, platform } from "node:os"
 import { join } from "node:path"
 
+function safeError(error: any): any {
+  if (!error) return undefined
+  if (typeof error === "string") return error
+  if (typeof error !== "object") return String(error)
+  const out: any = {}
+  for (const key of ["type", "message", "status", "name", "code"]) {
+    const value = error[key]
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[key] = value
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+function sanitizeUri(value: string): string {
+  if (value.startsWith("data:")) return "data:redacted"
+  try {
+    const url = new URL(value)
+    return `${url.protocol}//${url.host}${url.pathname}`
+  } catch {
+    return value.split(/[?#]/, 1)[0]
+  }
+}
+
 function binaryPath(): string {
   const base = join(homedir(), ".arize", "harness", "venv")
   return platform() === "win32"
@@ -70,12 +92,8 @@ function mapToolPart(tool: any, message: any, sessionID: string): any {
   if (state.metadata && typeof state.metadata === "object") mappedState.metadata = state.metadata
   if (status === "completed") mappedState.output = toolContentText(state.content)
   if (status === "error") {
-    const rawMessage =
-      typeof state.error?.message === "string"
-        ? state.error.message
-        : state.error
-          ? JSON.stringify(state.error)
-          : ""
+    const safe = safeError(state.error)
+    const rawMessage = typeof safe === "string" ? safe : safe ? JSON.stringify(safe) : ""
     const rawContent = toolContentText(state.content)
     mappedState.error = [rawMessage, rawContent].filter(Boolean).join("\n") || "error"
   }
@@ -105,7 +123,7 @@ function mapAttachment(file: any): any {
   }
   if (typeof file?.name === "string") out.name = file.name
   if (typeof file?.description === "string") out.description = file.description
-  if (source.type === "uri" && typeof source.uri === "string") out.uri = source.uri
+  if (source.type === "uri" && typeof source.uri === "string") out.uri = sanitizeUri(source.uri)
   return out
 }
 
@@ -186,7 +204,7 @@ function mapMessages(messages: any[], sessionID: string): any[] {
           reasoning: tokens.reasoning ?? 0,
           cache: { read: cache.read ?? 0, write: cache.write ?? 0 },
         },
-        ...(msg.error ? { error: msg.error } : {}),
+        ...(msg.error ? { error: safeError(msg.error) } : {}),
       },
       parts,
     })
@@ -210,7 +228,11 @@ export default {
     const controller = new AbortController()
     debugLog("plugin_setup", { directory: ctx?.location?.directory ?? null })
 
-    async function snapshot(sessionID: string, kind: "reconcile" | "close"): Promise<void> {
+    async function snapshot(
+      sessionID: string,
+      kind: "reconcile" | "close",
+      executionError?: unknown,
+    ): Promise<void> {
       if (!sessionID) return
       try {
         const sessionInfo = await ctx.session.get({ sessionID })
@@ -221,7 +243,7 @@ export default {
 
         const children: any[] = []
         const seen = new Set<string>()
-        const addChildren = async (msgs: any[]) => {
+        const addChildren = async (msgs: any[], parentSessionID: string) => {
           for (const message of msgs) {
             for (const part of message?.parts ?? []) {
               const childID = childSessionID(part)
@@ -229,7 +251,7 @@ export default {
               seen.add(childID)
               try {
                 const info = await ctx.session.get({ sessionID: childID })
-                if (!info || info.parentID !== sessionID) continue
+                if (!info || info.parentID !== parentSessionID) continue
                 const childRaw = await ctx.session.context({ sessionID: childID })
                 if (!Array.isArray(childRaw)) continue
                 const childMessages = mapMessages(childRaw, childID)
@@ -240,7 +262,7 @@ export default {
                   info,
                   messages: childMessages,
                 })
-                await addChildren(childMessages)
+                await addChildren(childMessages, childID)
               } catch (err: any) {
                 /* fail-soft: preserve root snapshot if a child vanished */
                 debugLog("child_snapshot_error", {
@@ -252,7 +274,7 @@ export default {
             }
           }
         }
-        await addChildren(messages)
+        await addChildren(messages, sessionID)
 
         debugLog("snapshot", {
           kind,
@@ -260,7 +282,9 @@ export default {
           messages: messages.length,
           children: children.length,
         })
-        forward({ type: kind, sessionID, messages, childSessions: children })
+        const payload: any = { type: kind, sessionID, messages, childSessions: children }
+        if (executionError !== undefined) payload.executionError = safeError(executionError) ?? "execution failed"
+        forward(payload)
       } catch (err: any) {
         /* fail-soft */
         debugLog("snapshot_error", {
@@ -288,6 +312,8 @@ export default {
             debugLog("event", { type: event.type, sessionID })
             if (event.type === "session.step.ended") {
               await snapshot(sessionID, "reconcile")
+            } else if (event.type === "session.execution.failed") {
+              await snapshot(sessionID, "close", event?.data?.error ?? "execution failed")
             } else {
               await snapshot(sessionID, "close")
             }

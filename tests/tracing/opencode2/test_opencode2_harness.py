@@ -34,20 +34,32 @@ def test_opencode2_plugin_is_v2_and_rewrites_hook_command():
 
 def test_opencode2_wrapper_selects_separate_state_and_config():
     root = Path(__file__).resolve().parents[3]
-    env = {**os.environ, "PYTHONPATH": str(root)}
-    env.pop("ARIZE_OPENCODE_HARNESS", None)
+    # Conflicting inherited env must be ignored: harness selection is explicit.
+    env = {**os.environ, "PYTHONPATH": str(root), "ARIZE_OPENCODE_HARNESS": "bogus"}
+    code = (
+        "import tracing.opencode.hooks.handlers; "
+        "import tracing.opencode.hooks.adapter as a; "
+        "print(a.SERVICE_NAME); "
+        "from tracing.opencode2.hooks import handlers as v2; "
+        "print(a.SERVICE_NAME, a.STATE_DIR.name); "
+        "(lambda: (__import__('tracing.opencode.hooks.handlers', fromlist=['run_harness']).run_harness('opencode')))(); "
+        "print(a.SERVICE_NAME)"
+    )
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from tracing.opencode2.hooks.handlers import main; "
-            "import tracing.opencode.hooks.adapter as a; "
-            "print(a.SERVICE_NAME, a.STATE_DIR.name)",
-        ],
+        [sys.executable, "-c", code],
         cwd=root,
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == "opencode2 opencode2"
+    assert result.stdout.splitlines() == ["opencode", "opencode2 opencode2", "opencode"]
+
+
+def test_configure_harness_rejects_unknown_name():
+    import pytest
+
+    from tracing.opencode.hooks import adapter
+
+    with pytest.raises(ValueError, match="unknown OpenCode harness"):
+        adapter.configure_harness("bogus")

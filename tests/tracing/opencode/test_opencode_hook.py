@@ -1552,3 +1552,74 @@ class TestRichSnapshotFields:
         assert attachments["files"][0]["name"] == "notes.md"
         assert attachments["agents"] == [{"name": "build"}]
         assert attachments["skills"] == [{"id": "s1", "name": "review"}]
+
+
+class TestFailedExecutionAndErrorSanitization:
+    def test_execution_failure_marks_turn_error_without_final_assistant(
+        self, mock_resolve, mock_ensure, state, captured_spans
+    ):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-fail", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                }
+            ],
+            "childSessions": [],
+            "executionError": {
+                "type": "provider-error",
+                "message": "upstream failed",
+                "status": 500,
+                "response": {"body": "SECRET_PROVIDER_BODY"},
+            },
+        }
+        _handle_close(payload)
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert _get_span(turn)["status"]["code"] == 2
+        assert "upstream failed" in turn["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
+        assert "SECRET_PROVIDER_BODY" not in json.dumps(turn)
+        assert "response" not in attrs["turn.error"]["stringValue"]
+
+    def test_llm_error_sets_error_status_and_drops_response_body(
+        self, mock_resolve, mock_ensure, state, captured_spans
+    ):
+        payload = {
+            "type": "reconcile",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-err", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                },
+                {
+                    "info": {
+                        "id": "a-err",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "u-err",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "m",
+                        "providerID": "p",
+                        "tokens": {"input": 1, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                        "error": {
+                            "type": "provider-error",
+                            "message": "bad gateway",
+                            "status": 502,
+                            "response": {"body": "SECRET_PROVIDER_BODY"},
+                        },
+                    },
+                    "parts": [],
+                },
+            ],
+            "childSessions": [],
+        }
+        _handle_reconcile(payload)
+        llm = _by_kind(captured_spans, "LLM")[0]
+        attrs = _get_attrs(llm)
+        assert _get_span(llm)["status"]["code"] == 2
+        assert "bad gateway" in llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
+        assert "SECRET_PROVIDER_BODY" not in json.dumps(llm)
+        assert "response" not in attrs["llm.error"]["stringValue"]

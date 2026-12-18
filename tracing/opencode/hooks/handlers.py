@@ -37,9 +37,8 @@ from core.common import (
     redact_content,
     send_span,
 )
+from tracing.opencode.hooks import adapter
 from tracing.opencode.hooks.adapter import (
-    SCOPE_NAME,
-    SERVICE_NAME,
     check_requirements,
     ensure_session_initialized,
     resolve_session,
@@ -142,6 +141,27 @@ def _reasoning_of(parts: list) -> str:
             if isinstance(text, str) and text:
                 chunks.append(text)
     return "\n".join(chunks)
+
+
+_ERROR_SUMMARY_FIELDS = ("type", "message", "status", "code", "name", "retryAfterMs")
+
+
+def _error_summary(value: Any) -> str:
+    """Serialize only safe, allowlisted error fields (never raw provider response bodies)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:2000]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key in _ERROR_SUMMARY_FIELDS:
+            item = value.get(key)
+            if isinstance(item, (str, int, float, bool)) and not (isinstance(item, float) and not math.isfinite(item)):
+                out[key] = item
+        if out:
+            return json.dumps(out, separators=(",", ":"), sort_keys=True)
+        return "error"
+    return str(value)[:2000]
 
 
 def _string_value(value: Any, default: str = "") -> str:
@@ -290,8 +310,8 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
         start_time,
         str(get_timestamp_ms()),
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
     )
     _send_span_async(span)
 
@@ -466,12 +486,13 @@ def _emit_llm_span(
         attrs["llm.reasoning"] = redact_content(env.log_prompts, reasoning_text)
 
     message_error = info.get("error")
+    llm_status = 1
+    llm_status_message = ""
     if message_error:
-        try:
-            error_raw = message_error if isinstance(message_error, str) else json.dumps(message_error, separators=(",", ":"), sort_keys=True)
-        except (TypeError, ValueError):
-            error_raw = str(message_error)
-        attrs["llm.error"] = redact_content(env.log_prompts, error_raw)
+        error_text = _error_summary(message_error)
+        attrs["llm.error"] = redact_content(env.log_prompts, error_text)
+        llm_status = 2
+        llm_status_message = redact_content(env.log_prompts, error_text)
 
     span_name = f"LLM: {model_id}" if model_id else "LLM"
     span_id = _message_span_id(state, msg_id)
@@ -484,8 +505,10 @@ def _emit_llm_span(
         start_ms,
         end_ms,
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
+        status_code=llm_status,
+        status_message=llm_status_message,
     )
     _send_span_async(span)
     state.set(f"emitted_msg_{msg_id}", "1")
@@ -595,8 +618,8 @@ def _emit_tool_span(
         start_ms,
         end_ms,
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
         status_code=status_code,
         status_message=status_message,
     )
@@ -738,8 +761,8 @@ def _emit_child_session(state: StateManager, child: dict, *, finalize_agent: boo
             start_ms,
             end_ms,
             attrs,
-            SERVICE_NAME,
-            SCOPE_NAME,
+            adapter.SERVICE_NAME,
+            adapter.SCOPE_NAME,
         )
         _send_span_async(span)
         state.set(f"emitted_agent_{child_session_id}", "1")
@@ -880,6 +903,13 @@ def _handle_close(input_json: dict) -> None:
     prompt = state.get("current_trace_prompt") or ""
     final_output = _text_of(final["parts"]) if final else ""
 
+    execution_error = input_json.get("executionError")
+    assistant_error = ((final or {}).get("info") or {}).get("error") if final else None
+    turn_error = execution_error if execution_error not in (None, "", {}, []) else assistant_error
+    turn_error_text = _error_summary(turn_error) if turn_error else ""
+    turn_status = 2 if turn_error else 1
+    turn_status_message = redact_content(env.log_prompts, turn_error_text) if turn_error_text else ""
+
     attrs: dict[str, Any] = {
         "session.id": session_id,
         "openinference.span.kind": "CHAIN",
@@ -890,6 +920,8 @@ def _handle_close(input_json: dict) -> None:
     attachments_raw = state.get("current_trace_attachments") or ""
     if attachments_raw:
         attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
+    if turn_error_text:
+        attrs["turn.error"] = redact_content(env.log_prompts, turn_error_text)
     if user_id:
         attrs["user.id"] = user_id
 
@@ -902,8 +934,10 @@ def _handle_close(input_json: dict) -> None:
         start_time,
         str(get_timestamp_ms()),
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
+        status_code=turn_status,
+        status_message=turn_status_message,
     )
     _send_span_async(span)
 
@@ -924,8 +958,9 @@ def _handle_close(input_json: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    """Hook entry point. NEVER raises — always returns even on internal error."""
+def run_harness(harness_key: str) -> None:
+    """Run the shared reconciler with explicitly selected OpenCode harness metadata."""
+    adapter.configure_harness(harness_key)
     try:
         if not check_requirements():
             return
@@ -954,6 +989,11 @@ def main() -> None:
                 log(f"opencode: unknown type {kind!r}")
     except Exception as exc:  # noqa: BLE001
         error(f"opencode main() crashed: {exc!r}")
+
+
+def main() -> None:
+    """OpenCode V1 hook entry point."""
+    run_harness("opencode")
 
 
 if __name__ == "__main__":
