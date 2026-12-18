@@ -1545,7 +1545,11 @@ class TestRichSnapshotFields:
         attrs = _get_attrs(llm)
         assert attrs["llm.reasoning"]["stringValue"] == "private thought"
         assert attrs["output.value"]["stringValue"] == "final answer"
-        assert "upstream failed" in attrs["llm.error"]["stringValue"]
+        assert json.loads(attrs["llm.output_messages"]["stringValue"]) == [
+            {"message.role": "assistant", "message.content": "final answer"}
+        ]
+        assert "llm.error" not in attrs
+        assert llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["code"] == 2
         turn = _by_kind(captured_spans, "CHAIN")[0]
         turn_attrs = _get_attrs(turn)
         attachments = json.loads(turn_attrs["input.attachments"]["stringValue"])
@@ -1581,7 +1585,7 @@ class TestFailedExecutionAndErrorSanitization:
         assert _get_span(turn)["status"]["code"] == 2
         assert "upstream failed" in turn["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
         assert "SECRET_PROVIDER_BODY" not in json.dumps(turn)
-        assert "response" not in attrs["turn.error"]["stringValue"]
+        assert "turn.error" not in attrs
 
     def test_llm_error_sets_error_status_and_drops_response_body(
         self, mock_resolve, mock_ensure, state, captured_spans
@@ -1622,7 +1626,7 @@ class TestFailedExecutionAndErrorSanitization:
         assert _get_span(llm)["status"]["code"] == 2
         assert "bad gateway" in llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
         assert "SECRET_PROVIDER_BODY" not in json.dumps(llm)
-        assert "response" not in attrs["llm.error"]["stringValue"]
+        assert "llm.error" not in attrs
 
 
 class TestFailSafeClosePreservesOutput:
@@ -1666,3 +1670,40 @@ class TestFailSafeClosePreservesOutput:
         attrs = _get_attrs(turn)
         assert attrs["output.value"]["stringValue"] == "first answer"
         assert "closed by reconcile fail-safe" not in json.dumps(turn)
+
+
+class TestRequestContextCapture:
+    def test_turn_includes_system_prompt_and_tool_definitions(self, mock_resolve, mock_ensure, state, captured_spans):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-ctx", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                },
+                {
+                    "info": {
+                        "id": "a-ctx",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "u-ctx",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "m",
+                        "providerID": "p",
+                        "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                    },
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "done"}],
+                },
+            ],
+            "childSessions": [],
+            "requestContext": {
+                "system": [{"type": "text", "text": "SYSTEM PROMPT"}],
+                "tools": {"shell": {"description": "run a command"}},
+            },
+        }
+        _handle_close(payload)
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert json.loads(attrs["input.system"]["stringValue"]) == [{"type": "text", "text": "SYSTEM PROMPT"}]
+        assert json.loads(attrs["input.tools"]["stringValue"]) == {"shell": {"description": "run a command"}}

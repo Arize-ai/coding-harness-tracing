@@ -113,17 +113,50 @@ function mapToolPart(tool: any, message: any, sessionID: string): any {
 
 // File attachment payloads can be large base64 blobs. Preserve metadata useful
 // for debugging without forwarding the binary/base64 contents to Phoenix.
+const DEFAULT_ATTACHMENT_TEXT_LIMIT = 0
+const MAX_ATTACHMENT_TEXT_LIMIT = 1024 * 1024
+
+function attachmentCaptureEnabled(): boolean {
+  const raw = process.env.ARIZE_OPENCODE2_CAPTURE_ATTACHMENTS
+  return raw !== undefined && ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase())
+}
+
+function contextCaptureEnabled(): boolean {
+  const raw = process.env.ARIZE_OPENCODE2_CAPTURE_CONTEXT
+  return raw !== undefined && ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase())
+}
+
+function attachmentTextLimit(): number {
+  const raw = process.env.ARIZE_OPENCODE2_ATTACHMENT_TEXT_MAX_CHARS
+  if (raw === undefined || raw.trim() === "") return DEFAULT_ATTACHMENT_TEXT_LIMIT
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ATTACHMENT_TEXT_LIMIT
+  return Math.min(parsed, MAX_ATTACHMENT_TEXT_LIMIT)
+}
+
 function mapAttachment(file: any): any {
   const source = file?.source && typeof file.source === "object" ? file.source : {}
   const data = typeof file?.data === "string" ? file.data : ""
+  const mime = typeof file?.mime === "string" ? file.mime : ""
   const out: any = {
-    mime: typeof file?.mime === "string" ? file.mime : "",
+    mime,
     source_type: typeof source.type === "string" ? source.type : "unknown",
     bytes: data ? Math.floor((data.length * 3) / 4) : 0,
   }
   if (typeof file?.name === "string") out.name = file.name
   if (typeof file?.description === "string") out.description = file.description
   if (source.type === "uri" && typeof source.uri === "string") out.uri = sanitizeUri(source.uri)
+  const isTextMime =
+    /^text\//i.test(mime) || /^application\/(json|xml|yaml|x-yaml|javascript|x-sh|sql|toml)$/i.test(mime)
+  const limit = attachmentTextLimit()
+  if (limit > 0 && source.type === "inline" && data && isTextMime) {
+    try {
+      const text = Buffer.from(data, "base64").toString("utf8")
+      out.text = text.length > limit ? `${text.slice(0, limit)}\n[truncated]` : text
+    } catch {
+      /* fail-soft: keep metadata only */
+    }
+  }
   return out
 }
 
@@ -147,13 +180,15 @@ function mapMessages(messages: any[], sessionID: string): any[] {
         time: msg.time || {},
       }
       if (msg.agent) info.agent = msg.agent
-      if (Array.isArray(msg.files) && msg.files.length) info.files = msg.files.map(mapAttachment)
-      if (Array.isArray(msg.agents) && msg.agents.length) {
+      if (attachmentCaptureEnabled() && Array.isArray(msg.files) && msg.files.length) {
+        info.files = msg.files.map(mapAttachment)
+      }
+      if (attachmentCaptureEnabled() && Array.isArray(msg.agents) && msg.agents.length) {
         info.agents = msg.agents.map((a: any) => ({
           ...(typeof a?.name === "string" ? { name: a.name } : {}),
         }))
       }
-      if (Array.isArray(msg.skills) && msg.skills.length) {
+      if (attachmentCaptureEnabled() && Array.isArray(msg.skills) && msg.skills.length) {
         info.skills = msg.skills.map((s: any) => ({
           ...(typeof s?.id === "string" ? { id: s.id } : {}),
           ...(typeof s?.name === "string" ? { name: s.name } : {}),
@@ -226,7 +261,27 @@ export default {
   id: "arize-tracing",
   async setup(ctx: any) {
     const controller = new AbortController()
+    const requestContexts = new Map<string, any>()
     debugLog("plugin_setup", { directory: ctx?.location?.directory ?? null })
+
+    if (contextCaptureEnabled()) {
+      try {
+        await ctx.session.hook("context", (event: any) => {
+          try {
+            const sessionID = event?.sessionID
+            if (!sessionID) return
+            const data: any = {}
+            if (Array.isArray(event.system) && event.system.length) data.system = event.system
+            if (event.tools && typeof event.tools === "object" && Object.keys(event.tools).length) data.tools = event.tools
+            if (Object.keys(data).length) requestContexts.set(sessionID, JSON.parse(JSON.stringify(data)))
+          } catch (err: any) {
+            debugLog("context_hook_error", { error: String(err?.message ?? err) })
+          }
+        })
+      } catch (err: any) {
+        debugLog("context_hook_unavailable", { error: String(err?.message ?? err) })
+      }
+    }
 
     async function snapshot(
       sessionID: string,
@@ -261,6 +316,7 @@ export default {
                   parentCallID: part.callID ?? "",
                   info,
                   messages: childMessages,
+                  ...(requestContexts.has(childID) ? { requestContext: requestContexts.get(childID) } : {}),
                 })
                 await addChildren(childMessages, childID)
               } catch (err: any) {
@@ -283,6 +339,7 @@ export default {
           children: children.length,
         })
         const payload: any = { type: kind, sessionID, messages, childSessions: children }
+        if (requestContexts.has(sessionID)) payload.requestContext = requestContexts.get(sessionID)
         if (executionError !== undefined) payload.executionError = safeError(executionError) ?? "execution failed"
         forward(payload)
       } catch (err: any) {

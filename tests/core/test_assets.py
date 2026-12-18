@@ -148,7 +148,7 @@ class TestPackageData:
         assert package_data() == needed
 
     def test_skill_harnesses(self):
-        assert _skill_harnesses() == {"claude_code", "codex", "cursor", "kiro", "omp", "opencode"}
+        assert _skill_harnesses() == {"claude_code", "codex", "cursor", "kiro", "omp", "opencode", "opencode2"}
 
     def test_every_packaged_file_exists(self):
         for path in package_data():

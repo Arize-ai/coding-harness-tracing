@@ -11,7 +11,7 @@ One trace per **turn** (one user prompt → the assistant response → session i
 | Span | Kind | Notes |
 |------|------|-------|
 | `Turn` | CHAIN | Root span. `input.value` is the user prompt; `output.value` is the assistant's final text. |
-| `LLM: <model>` | LLM | Child of `Turn` (or child subagent `AGENT`). Carries model/provider, token counts, cache read/write tokens, cost, reasoning text (`llm.reasoning`), and sanitized errors (`llm.error`). |
+| `LLM: <model>` | LLM | Child of `Turn` (or child subagent `AGENT`). Carries model/provider, token counts, cache read/write tokens, cost, reasoning text (`llm.reasoning`), and sanitized error status/message (`status.code`/`status.message`). |
 | `<tool>` | TOOL | Child of the requesting `LLM`, with sanitized input/output and tool-specific attributes. |
 | `Agent: <name>` | AGENT | Child of a `subagent` tool call when the child session and `parentID` are available. Nested subagents are included. |
 
@@ -88,4 +88,6 @@ Run any OpenCode V2 session as usual. Check the configured project in Arize AX o
 ## Limitations
 
 - Subagent linking relies on the `subagent` tool's `state.metadata.sessionID` and the child session's `parentID`. If either is absent, the reconciler does not invent a parent link.
-- File attachments are recorded as metadata (name, MIME type, source type, size, sanitized URI); raw file contents are not sent.
+- Prompt-file attachment capture is disabled by default. Set `ARIZE_OPENCODE2_CAPTURE_ATTACHMENTS=true` to capture metadata (name, MIME type, source type, size, sanitized URI). Inline text capture is also off unless `ARIZE_OPENCODE2_ATTACHMENT_TEXT_MAX_CHARS` is set to a positive limit (max 1 MB).
+
+System-prompt and tool-definition capture is disabled by default. Set `ARIZE_OPENCODE2_CAPTURE_CONTEXT=true` to include them as `input.system` and `input.tools`.

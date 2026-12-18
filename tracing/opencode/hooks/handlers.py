@@ -160,6 +160,29 @@ def _error_summary(value: Any) -> str:
     return str(value)[:2000]
 
 
+def _request_context_attrs(value: Any) -> dict[str, Any]:
+    """Return sanitized system/tool definition attributes from a request context."""
+    data = value
+    if isinstance(value, str):
+        try:
+            data = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, attr in (("system", "input.system"), ("tools", "input.tools")):
+        item = data.get(key)
+        if item in (None, [], {}):
+            continue
+        try:
+            raw = json.dumps(item, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError):
+            continue
+        out[attr] = redact_content(env.log_prompts, raw)
+    return out
+
+
 def _string_value(value: Any, default: str = "") -> str:
     """Return a safe string representation for an untrusted SDK leaf value."""
     if isinstance(value, str):
@@ -303,6 +326,7 @@ def _close_pending_turn(
     attachments_raw = state.get("current_trace_attachments") or ""
     if attachments_raw:
         attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
+    attrs.update(_request_context_attrs(state.get("current_trace_request_context")))
     if user_id:
         attrs["user.id"] = user_id
 
@@ -328,6 +352,7 @@ def _close_pending_turn(
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
     state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
     state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
@@ -359,6 +384,7 @@ def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) ->
     state.set("current_trace_start_time", start_ms)
     state.set("current_trace_prompt", _text_of(user_parts))
     state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
     attachments = {
         key: user_info[key]
         for key in ("files", "agents", "skills")
@@ -481,6 +507,10 @@ def _emit_llm_span(
         "input.value": redact_content(env.log_prompts, prompt),
         "output.value": redact_content(env.log_prompts, output_text),
     }
+    if output_text:
+        attrs["llm.output_messages"] = json.dumps(
+            [{"message.role": "assistant", "message.content": redact_content(env.log_prompts, output_text)}]
+        )
     if reasoning_tokens:
         attrs["llm.token_count.completion_details.reasoning"] = reasoning_tokens
     if cache_read:
@@ -501,7 +531,6 @@ def _emit_llm_span(
     llm_status_message = ""
     if message_error:
         error_text = _error_summary(message_error)
-        attrs["llm.error"] = redact_content(env.log_prompts, error_text)
         llm_status = 2
         llm_status_message = redact_content(env.log_prompts, error_text)
 
@@ -760,6 +789,7 @@ def _emit_child_session(state: StateManager, child: dict, *, finalize_agent: boo
             "input.value": redact_content(env.log_prompts, prompt),
             "output.value": redact_content(env.log_prompts, final_output),
         }
+        attrs.update(_request_context_attrs(child.get("requestContext")))
         user_id = state.get("user_id") or ""
         if user_id:
             attrs["user.id"] = user_id
@@ -888,6 +918,12 @@ def _handle_reconcile(input_json: dict) -> None:
         return
     _reconcile_messages(state, messages)
     _reconcile_child_sessions(state, input_json.get("childSessions") or [])
+    request_context = input_json.get("requestContext")
+    if isinstance(request_context, dict) and state.get("current_trace_id"):
+        state.set(
+            "current_trace_request_context",
+            json.dumps(request_context, separators=(",", ":"), sort_keys=True),
+        )
 
 
 def _handle_close(input_json: dict) -> None:
@@ -932,8 +968,10 @@ def _handle_close(input_json: dict) -> None:
     attachments_raw = state.get("current_trace_attachments") or ""
     if attachments_raw:
         attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
-    if turn_error_text:
-        attrs["turn.error"] = redact_content(env.log_prompts, turn_error_text)
+    request_context = input_json.get("requestContext")
+    if not isinstance(request_context, dict):
+        request_context = state.get("current_trace_request_context")
+    attrs.update(_request_context_attrs(request_context))
     if user_id:
         attrs["user.id"] = user_id
 
@@ -962,6 +1000,7 @@ def _handle_close(input_json: dict) -> None:
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
     state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
     state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 

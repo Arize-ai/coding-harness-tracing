@@ -156,7 +156,7 @@ include-package-data = false
 "tracing.kiro" = ["skills/manage-kiro-tracing/SKILL.md"]
 "tracing.omp" = ["plugin/arize-tracing.ts", "skills/manage-omp-tracing/SKILL.md"]
 "tracing.opencode" = ["plugin/arize-tracing.ts", "skills/manage-opencode-tracing/SKILL.md"]
-"tracing.opencode2" = ["plugin/arize-tracing.ts"]
+"tracing.opencode2" = ["plugin/arize-tracing.ts", "skills/manage-opencode2-tracing/SKILL.md"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "tracing*"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -21,11 +22,13 @@ def _node_flags() -> list[str]:
     pytest.skip("node does not support running TypeScript")
 
 
-def _run_node(script: str) -> dict:
+def _run_node(script: str, env: dict[str, str] | None = None) -> dict:
+    full_env = {**os.environ, **(env or {})}
     result = subprocess.run(
         ["node", *_node_flags(), "--input-type=module", "-e", script],
         capture_output=True,
         text=True,
+        env=full_env,
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -56,7 +59,10 @@ def test_v2_maps_nested_children_failure_and_sanitizes_private_fields(tmp_path: 
         const messages = {{
           root: [
             {{ type: "user", id: "u1", text: "hello", time: {{ created: 1 }},
-               files: [{{ data: "YWJj", mime: "text/plain", source: {{ type: "uri", uri: "https://example.com/notes.md?token=SECRET" }}, name: "notes.md" }}] }},
+               files: [
+                 {{ data: "YWJj", mime: "text/plain", source: {{ type: "inline" }}, name: "inline.txt" }},
+                 {{ data: "", mime: "text/plain", source: {{ type: "uri", uri: "https://example.com/notes.md?token=SECRET" }}, name: "notes.md" }},
+               ] }},
             {{ type: "assistant", id: "a1", time: {{ created: 2, completed: 3 }}, model: {{ id: "m", providerID: "p" }},
                tokens: {{ input: 1, output: 2, reasoning: 3, cache: {{ read: 0, write: 0 }} }}, content: [
                  {{ type: "reasoning", text: "think" }},
@@ -79,8 +85,10 @@ def test_v2_maps_nested_children_failure_and_sanitizes_private_fields(tmp_path: 
                content: [{{ type: "text", text: "grand answer" }}] }},
           ],
         }};
+        let contextHook = null;
         const ctx = {{
           location: {{ directory: "/tmp" }},
+          sessionHook: {{}},
           event: {{ subscribe: async function*() {{
             yield {{ type: "session.step.ended", data: {{ sessionID: "root" }} }};
             yield {{ type: "session.execution.failed", data: {{ sessionID: "root", error: {{
@@ -88,20 +96,34 @@ def test_v2_maps_nested_children_failure_and_sanitizes_private_fields(tmp_path: 
             }} }} }};
           }} }},
           session: {{
+            hook: async (name, callback) => {{
+              if (name === "context") contextHook = callback;
+            }},
             get: async ({{ sessionID }}) => sessions[sessionID],
             context: async ({{ sessionID }}) => messages[sessionID] ?? [],
           }},
         }};
         await plugin.setup(ctx);
+        if (!contextHook) throw new Error("context hook not registered");
+        contextHook({{
+          sessionID: "root",
+          system: [{{ type: "text", text: "SYSTEM PROMPT" }}],
+          tools: {{ shell: {{ description: "run a command" }} }},
+        }});
         await new Promise((resolve) => setTimeout(resolve, 150));
         console.log(JSON.stringify({{ payloads: globalThis.__payloads }}));
-        """
+        """,
+        env={"ARIZE_OPENCODE2_CAPTURE_CONTEXT": "true"},
     )
     payloads = result["payloads"]
     assert len(payloads) == 2
     close = next(p for p in payloads if p["type"] == "close")
     assert close["executionError"] == {"message": "boom", "status": 500, "type": "provider-error"}
     assert "SECRET" not in json.dumps(close)
+    assert close["requestContext"] == {
+        "system": [{"type": "text", "text": "SYSTEM PROMPT"}],
+        "tools": {"shell": {"description": "run a command"}},
+    }
 
     child_ids = {c["sessionID"] for c in close["childSessions"]}
     assert child_ids == {"child", "grand"}
@@ -109,8 +131,42 @@ def test_v2_maps_nested_children_failure_and_sanitizes_private_fields(tmp_path: 
     assert grand["parentSessionID"] == "child"
 
     root_user = close["messages"][0]
-    assert root_user["info"]["files"][0]["uri"] == "https://example.com/notes.md"
+    assert "files" not in root_user["info"]
     root_assistant = close["messages"][1]
     assert [p["type"] for p in root_assistant["parts"]] == ["reasoning", "text", "tool", "tool"]
     tool_error = root_assistant["parts"][3]["state"]["error"]
     assert "failed" in tool_error and "SECRET_TOOL_BODY" not in tool_error
+
+
+def test_attachment_text_capture_requires_explicit_limit(tmp_path: Path) -> None:
+    plugin = _instrumented_plugin(tmp_path)
+    result = _run_node(
+        f"""
+        globalThis.__payloads = [];
+        const plugin = (await import({json.dumps(plugin.as_uri())})).default;
+        const ctx = {{
+          location: {{ directory: "/tmp" }},
+          session: {{
+            hook: async () => {{}},
+            get: async () => ({{ id: "root", time: {{ created: 1, updated: 2 }} }}),
+            context: async () => [{{
+              type: "user", id: "u1", text: "hello", time: {{ created: 1 }},
+              files: [{{ data: "YWJj", mime: "text/plain", source: {{ type: "inline" }}, name: "inline.txt" }}],
+            }}],
+          }},
+          event: {{ subscribe: async function*() {{
+            yield {{ type: "session.idle", data: {{ sessionID: "root" }} }};
+          }} }},
+        }};
+        await plugin.setup(ctx);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        console.log(JSON.stringify({{ payloads: globalThis.__payloads }}));
+        """,
+        env={
+            "ARIZE_OPENCODE2_CAPTURE_ATTACHMENTS": "true",
+            "ARIZE_OPENCODE2_ATTACHMENT_TEXT_MAX_CHARS": "2",
+        },
+    )
+    assert "requestContext" not in result["payloads"][0]
+    files = result["payloads"][0]["messages"][0]["info"]["files"]
+    assert files[0]["text"] == "ab\n[truncated]"
