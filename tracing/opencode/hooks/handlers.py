@@ -37,13 +37,8 @@ from core.common import (
     redact_content,
     send_span,
 )
-from tracing.opencode.hooks.adapter import (
-    SCOPE_NAME,
-    SERVICE_NAME,
-    check_requirements,
-    ensure_session_initialized,
-    resolve_session,
-)
+from tracing.opencode.hooks import adapter
+from tracing.opencode.hooks.adapter import check_requirements, ensure_session_initialized, resolve_session
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -129,6 +124,63 @@ def _text_of(parts: list) -> str:
             if isinstance(text, str) and text:
                 chunks.append(text)
     return "".join(chunks)
+
+
+def _reasoning_of(parts: list) -> str:
+    """Concatenate ReasoningPart strings, skipping malformed leaves."""
+    chunks = []
+    for p in parts or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("type") == "reasoning":
+            text = p.get("text")
+            if isinstance(text, str) and text:
+                chunks.append(text)
+    return "\n".join(chunks)
+
+
+_ERROR_SUMMARY_FIELDS = ("type", "message", "status", "code", "name", "retryAfterMs")
+
+
+def _error_summary(value: Any) -> str:
+    """Serialize only safe, allowlisted error fields (never raw provider response bodies)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:2000]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key in _ERROR_SUMMARY_FIELDS:
+            item = value.get(key)
+            if isinstance(item, (str, int, float, bool)) and not (isinstance(item, float) and not math.isfinite(item)):
+                out[key] = item
+        if out:
+            return json.dumps(out, separators=(",", ":"), sort_keys=True)
+        return "error"
+    return str(value)[:2000]
+
+
+def _request_context_attrs(value: Any) -> dict[str, Any]:
+    """Return sanitized system/tool definition attributes from a request context."""
+    data = value
+    if isinstance(value, str):
+        try:
+            data = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, attr in (("system", "input.system"), ("tools", "input.tools")):
+        item = data.get(key)
+        if item in (None, [], {}):
+            continue
+        try:
+            raw = json.dumps(item, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError):
+            continue
+        out[attr] = redact_content(env.log_prompts, raw)
+    return out
 
 
 def _string_value(value: Any, default: str = "") -> str:
@@ -236,12 +288,18 @@ def _agent_span_id(state: StateManager, session_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile fail-safe)") -> None:
+def _close_pending_turn(
+    state: StateManager,
+    reason: str = "(closed by reconcile fail-safe)",
+    *,
+    final_output: Optional[str] = None,
+) -> None:
     """Emit a CHAIN root for any pending turn, then clear trace state.
 
     Called when a new user message arrives while a prior turn is still open
     (idle never fired — crash, abort, etc.). Ensures child LLM/TOOL spans
-    always end up with a root span.
+    always end up with a root span. If an assistant output was already observed
+    for the pending turn, preserve it instead of showing the fail-safe marker.
     """
     pending_trace_id = state.get("current_trace_id")
     pending_span_id = state.get("current_trace_span_id")
@@ -254,14 +312,21 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     start_time = state.get("current_trace_start_time") or str(get_timestamp_ms())
     prompt = state.get("current_trace_prompt") or ""
     pending_uid = state.get("current_user_message_id") or ""
+    output_value = final_output if final_output is not None else state.get("current_trace_last_output")
+    if output_value is None or output_value == "":
+        output_value = reason
 
     attrs: dict[str, Any] = {
         "session.id": session_id,
         "openinference.span.kind": "CHAIN",
         "project.name": project_name,
         "input.value": redact_content(env.log_prompts, prompt),
-        "output.value": reason,
+        "output.value": redact_content(env.log_prompts, output_value),
     }
+    attachments_raw = state.get("current_trace_attachments") or ""
+    if attachments_raw:
+        attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
+    attrs.update(_request_context_attrs(state.get("current_trace_request_context")))
     if user_id:
         attrs["user.id"] = user_id
 
@@ -274,8 +339,8 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
         start_time,
         str(get_timestamp_ms()),
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
     )
     _send_span_async(span)
 
@@ -286,6 +351,9 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
+    state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
 
@@ -315,6 +383,17 @@ def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) ->
     start_ms = str(t_created)
     state.set("current_trace_start_time", start_ms)
     state.set("current_trace_prompt", _text_of(user_parts))
+    state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
+    attachments = {
+        key: user_info[key]
+        for key in ("files", "agents", "skills")
+        if isinstance(user_info.get(key), list) and user_info.get(key)
+    }
+    if attachments:
+        state.set("current_trace_attachments", json.dumps(attachments, separators=(",", ":"), sort_keys=True))
+    else:
+        state.delete("current_trace_attachments")
     state.increment("trace_count")
 
 
@@ -428,6 +507,10 @@ def _emit_llm_span(
         "input.value": redact_content(env.log_prompts, prompt),
         "output.value": redact_content(env.log_prompts, output_text),
     }
+    if output_text:
+        attrs["llm.output_messages"] = json.dumps(
+            [{"message.role": "assistant", "message.content": redact_content(env.log_prompts, output_text)}]
+        )
     if reasoning_tokens:
         attrs["llm.token_count.completion_details.reasoning"] = reasoning_tokens
     if cache_read:
@@ -438,6 +521,18 @@ def _emit_llm_span(
         attrs["llm.cost"] = cost
     if user_id:
         attrs["user.id"] = user_id
+
+    reasoning_text = _reasoning_of(parts)
+    if reasoning_text:
+        attrs["llm.reasoning"] = redact_content(env.log_prompts, reasoning_text)
+
+    message_error = info.get("error")
+    llm_status = 1
+    llm_status_message = ""
+    if message_error:
+        error_text = _error_summary(message_error)
+        llm_status = 2
+        llm_status_message = redact_content(env.log_prompts, error_text)
 
     span_name = f"LLM: {model_id}" if model_id else "LLM"
     span_id = _message_span_id(state, msg_id)
@@ -450,8 +545,10 @@ def _emit_llm_span(
         start_ms,
         end_ms,
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
+        status_code=llm_status,
+        status_message=llm_status_message,
     )
     _send_span_async(span)
     state.set(f"emitted_msg_{msg_id}", "1")
@@ -561,8 +658,8 @@ def _emit_tool_span(
         start_ms,
         end_ms,
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
         status_code=status_code,
         status_message=status_message,
     )
@@ -692,6 +789,7 @@ def _emit_child_session(state: StateManager, child: dict, *, finalize_agent: boo
             "input.value": redact_content(env.log_prompts, prompt),
             "output.value": redact_content(env.log_prompts, final_output),
         }
+        attrs.update(_request_context_attrs(child.get("requestContext")))
         user_id = state.get("user_id") or ""
         if user_id:
             attrs["user.id"] = user_id
@@ -704,8 +802,8 @@ def _emit_child_session(state: StateManager, child: dict, *, finalize_agent: boo
             start_ms,
             end_ms,
             attrs,
-            SERVICE_NAME,
-            SCOPE_NAME,
+            adapter.SERVICE_NAME,
+            adapter.SCOPE_NAME,
         )
         _send_span_async(span)
         state.set(f"emitted_agent_{child_session_id}", "1")
@@ -792,6 +890,7 @@ def _reconcile_messages(state: StateManager, messages: list) -> Optional[dict]:
                 if info.get("parentID") == state.get("current_user_message_id"):
                     final_assistant_info = info
                     final_assistant_parts = parts
+                    state.set("current_trace_last_output", _text_of(parts))
             # Always process the tool parts (they may be completed even if
             # the assistant message has not yet completed in some snapshots).
             for tp in _tool_parts(parts):
@@ -819,6 +918,12 @@ def _handle_reconcile(input_json: dict) -> None:
         return
     _reconcile_messages(state, messages)
     _reconcile_child_sessions(state, input_json.get("childSessions") or [])
+    request_context = input_json.get("requestContext")
+    if isinstance(request_context, dict) and state.get("current_trace_id"):
+        state.set(
+            "current_trace_request_context",
+            json.dumps(request_context, separators=(",", ":"), sort_keys=True),
+        )
 
 
 def _handle_close(input_json: dict) -> None:
@@ -844,7 +949,14 @@ def _handle_close(input_json: dict) -> None:
     user_id = state.get("user_id") or ""
     start_time = state.get("current_trace_start_time") or str(get_timestamp_ms())
     prompt = state.get("current_trace_prompt") or ""
-    final_output = _text_of(final["parts"]) if final else ""
+    final_output = _text_of(final["parts"]) if final else (state.get("current_trace_last_output") or "")
+
+    execution_error = input_json.get("executionError")
+    assistant_error = ((final or {}).get("info") or {}).get("error") if final else None
+    turn_error = execution_error if execution_error not in (None, "", {}, []) else assistant_error
+    turn_error_text = _error_summary(turn_error) if turn_error else ""
+    turn_status = 2 if turn_error else 1
+    turn_status_message = redact_content(env.log_prompts, turn_error_text) if turn_error_text else ""
 
     attrs: dict[str, Any] = {
         "session.id": session_id,
@@ -853,6 +965,13 @@ def _handle_close(input_json: dict) -> None:
         "input.value": redact_content(env.log_prompts, prompt),
         "output.value": redact_content(env.log_prompts, final_output),
     }
+    attachments_raw = state.get("current_trace_attachments") or ""
+    if attachments_raw:
+        attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
+    request_context = input_json.get("requestContext")
+    if not isinstance(request_context, dict):
+        request_context = state.get("current_trace_request_context")
+    attrs.update(_request_context_attrs(request_context))
     if user_id:
         attrs["user.id"] = user_id
 
@@ -865,8 +984,10 @@ def _handle_close(input_json: dict) -> None:
         start_time,
         str(get_timestamp_ms()),
         attrs,
-        SERVICE_NAME,
-        SCOPE_NAME,
+        adapter.SERVICE_NAME,
+        adapter.SCOPE_NAME,
+        status_code=turn_status,
+        status_message=turn_status_message,
     )
     _send_span_async(span)
 
@@ -878,6 +999,9 @@ def _handle_close(input_json: dict) -> None:
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_last_output")
+    state.delete("current_trace_request_context")
+    state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
 
@@ -886,8 +1010,9 @@ def _handle_close(input_json: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    """Hook entry point. NEVER raises — always returns even on internal error."""
+def run_harness(harness_key: str) -> None:
+    """Run the shared reconciler with explicitly selected OpenCode harness metadata."""
+    adapter.configure_harness(harness_key)
     try:
         if not check_requirements():
             return
@@ -916,6 +1041,11 @@ def main() -> None:
                 log(f"opencode: unknown type {kind!r}")
     except Exception as exc:  # noqa: BLE001
         error(f"opencode main() crashed: {exc!r}")
+
+
+def main() -> None:
+    """OpenCode V1 hook entry point."""
+    run_harness("opencode")
 
 
 if __name__ == "__main__":

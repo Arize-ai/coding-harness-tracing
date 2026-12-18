@@ -302,6 +302,7 @@ harness_dir() {
         kiro)    echo "tracing/kiro" ;;
         antigravity) echo "tracing/antigravity" ;;
         opencode) echo "tracing/opencode" ;;
+        opencode2) echo "tracing/opencode2" ;;
         omp)     echo "tracing/omp" ;;
         devin)   echo "tracing/devin" ;;
         *)       return 1 ;;
@@ -344,7 +345,8 @@ Commands:
   gemini      Install and configure tracing for Gemini CLI
   kiro        Install and configure tracing for Kiro CLI
   antigravity Install and configure tracing for Google Antigravity CLI/IDE
-  opencode    Install and configure tracing for opencode
+  opencode    Install and configure tracing for opencode (V1)
+  opencode2   Install and configure tracing for opencode2 (V2)
   omp         Install and configure tracing for Oh My Pi (omp)
   devin       Install and configure tracing for Devin CLI
   status      Report configured harnesses and whether their hooks are wired up
@@ -411,7 +413,7 @@ main() {
     done
 
     case "$cmd" in
-        claude|codex|copilot|cursor|gemini|kiro|antigravity|opencode|omp|devin)
+        claude|codex|copilot|cursor|gemini|kiro|antigravity|opencode|opencode2|omp|devin)
             install_harness "$cmd" "$with_skills"
             ;;
         uninstall)

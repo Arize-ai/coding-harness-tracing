@@ -50,12 +50,12 @@ if /i "%~1"=="--wheel-dir" (
 )
 if /i "%~1"=="--branch" ( set "INSTALL_BRANCH=%~2" & set "TARBALL_URL=https://github.com/Arize-ai/coding-harness-tracing/archive/refs/heads/%~2.tar.gz" & shift & shift & goto :parse_args )
 
-for %%C in (claude codex copilot cursor gemini kiro antigravity opencode omp devin) do if /i "%~1"=="%%C" ( set "COMMAND=%%C" & shift & goto :parse_args )
+for %%C in (claude codex copilot cursor gemini kiro antigravity opencode opencode2 omp devin) do if /i "%~1"=="%%C" ( set "COMMAND=%%C" & shift & goto :parse_args )
 if /i "%~1"=="update" ( set "COMMAND=update" & shift & goto :parse_args )
 if /i "%~1"=="status" ( set "COMMAND=status" & shift & goto :parse_args )
 if /i "%~1"=="uninstall" (
     set "COMMAND=uninstall" & shift
-    for %%C in (claude codex copilot cursor gemini kiro antigravity opencode omp devin) do if /i "%~1"=="%%C" ( set "UNINSTALL_HARNESS=%%C" & shift )
+    for %%C in (claude codex copilot cursor gemini kiro antigravity opencode opencode2 omp devin) do if /i "%~1"=="%%C" ( set "UNINSTALL_HARNESS=%%C" & shift )
     goto :parse_args
 )
 echo [arize] Unknown argument: %~1 >&2
@@ -341,6 +341,7 @@ if /i "%~1"=="gemini"      set "HARNESS_DIR=tracing\gemini"
 if /i "%~1"=="kiro"        set "HARNESS_DIR=tracing\kiro"
 if /i "%~1"=="antigravity" set "HARNESS_DIR=tracing\antigravity"
 if /i "%~1"=="opencode"    set "HARNESS_DIR=tracing\opencode"
+if /i "%~1"=="opencode2"   set "HARNESS_DIR=tracing\opencode2"
 if /i "%~1"=="omp"         set "HARNESS_DIR=tracing\omp"
 if /i "%~1"=="devin"       set "HARNESS_DIR=tracing\devin"
 if "%HARNESS_DIR%"=="" ( echo [arize] Unknown harness: %~1 >&2 & exit /b 1 )
@@ -361,7 +362,8 @@ echo     cursor              Install tracing for Cursor IDE
 echo     gemini              Install tracing for Gemini CLI
 echo     kiro                Install tracing for Kiro CLI
 echo     antigravity         Install tracing for Google Antigravity CLI/IDE
-echo     opencode            Install tracing for opencode
+echo     opencode            Install tracing for opencode (V1)
+echo     opencode2           Install tracing for opencode2 (V2)
 echo     omp                 Install tracing for Oh My Pi (omp)
 echo     devin               Install tracing for Devin CLI
 echo     status              Report configured harnesses and hook wiring

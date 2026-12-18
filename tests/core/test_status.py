@@ -389,7 +389,7 @@ class TestRegistrationDetection:
         from core.setup.status import _REGISTRATION
 
         install_sh = Path(__file__).resolve().parents[2] / "install.sh"
-        dispatch = re.search(r"^        (claude\|[a-z|]+)\)$", install_sh.read_text(), re.MULTILINE)
+        dispatch = re.search(r"^        (claude\|[a-z0-9|]+)\)$", install_sh.read_text(), re.MULTILINE)
         assert dispatch, "could not find the harness dispatch line in install.sh"
         cli_names = set(dispatch.group(1).split("|"))
 
