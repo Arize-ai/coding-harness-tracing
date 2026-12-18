@@ -550,12 +550,15 @@ def ask_content_logging() -> dict:
             "prompts": env_flag("ARIZE_LOG_PROMPTS", default=False),
             "tool_details": env_flag("ARIZE_LOG_TOOL_DETAILS", default=False),
             "tool_content": env_flag("ARIZE_LOG_TOOL_CONTENT", default=False),
+            "skill_details": env_flag("ARIZE_LOG_SKILL_DETAILS", default=False),
         }
         enabled = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in block.items())
         info(f"Content logging: {enabled}")
         if not any(block.values()):
             info("No ARIZE_LOG_* settings given, so no content is captured — span structure only.")
-            info("Set ARIZE_LOG_PROMPTS, ARIZE_LOG_TOOL_DETAILS or ARIZE_LOG_TOOL_CONTENT to true to capture it.")
+            info(
+                "Set ARIZE_LOG_PROMPTS, ARIZE_LOG_TOOL_DETAILS, ARIZE_LOG_TOOL_CONTENT or ARIZE_LOG_SKILL_DETAILS to true to capture it."
+            )
         return block
 
     print("")
@@ -563,17 +566,20 @@ def ask_content_logging() -> dict:
         print("\033[1;33mSecurity:\033[0m Traces can contain sensitive data — credentials, PII, file contents.")
     else:
         print("Security: Traces can contain sensitive data — credentials, PII, file contents.")
-    print("All content is logged by default. Opt out per category to match your security needs.")
+    print("Prompts and tool content are logged by default; skill arguments and output are not.")
+    print("Choose per category to match your security needs.")
     print("")
 
     log_prompts = input("  Log user prompts? [Y/n]: ").strip().lower()
     log_tool_details = input("  Log what tools were asked to do (commands, file paths, URLs)? [Y/n]: ").strip().lower()
     log_tool_content = input("  Log what tools returned (file contents, command output)? [Y/n]: ").strip().lower()
+    log_skill_details = input("  Log skill arguments and output (skill names are always sent)? [y/N]: ").strip().lower()
 
     return {
         "prompts": log_prompts not in ("n", "no"),
         "tool_details": log_tool_details not in ("n", "no"),
         "tool_content": log_tool_content not in ("n", "no"),
+        "skill_details": log_skill_details in ("y", "yes"),
     }
 
 

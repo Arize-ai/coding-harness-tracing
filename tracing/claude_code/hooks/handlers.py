@@ -21,8 +21,10 @@ from core.common import (
     log,
     redact_content,
     send_span,
+    skill_name_of,
 )
 from core.event_model import AgentEvent, EventStatus, GraphDiagnostic, ModelCallEvent, ToolEvent, TurnEvent
+from tracing.claude_code.constants import HARNESS_NAME
 
 from .adapter import (
     SCOPE_NAME,
@@ -165,9 +167,12 @@ def _handle_post_tool_use(input_json: dict) -> None:
 
     # Redaction: tool input/output may contain raw file contents or command output;
     # tool_command/file_path/url/query/description describe what was requested.
-    tool_input = redact_content(env.log_tool_content, tool_input)
-    tool_response = redact_content(env.log_tool_content, tool_response)
-    tool_description = redact_content(env.log_tool_details, tool_description)
+    skill_name = skill_name_of(HARNESS_NAME, tool_name, input_json.get("tool_input"))
+    content_ok = env.log_skill_details if skill_name else env.log_tool_content
+    details_ok = env.log_skill_details if skill_name else env.log_tool_details
+    tool_input = redact_content(content_ok, tool_input)
+    tool_response = redact_content(content_ok, tool_response)
+    tool_description = redact_content(details_ok, tool_description)
     if tool_command:
         tool_command = redact_content(env.log_tool_details, tool_command)
     if tool_file_path:
@@ -189,6 +194,8 @@ def _handle_post_tool_use(input_json: dict) -> None:
     }
     if user_id:
         attrs["user.id"] = user_id
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if tool_command:
         attrs["tool.command"] = tool_command
     if tool_file_path:
@@ -292,10 +299,12 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     output_value = tool_response if tool_response else error_text
 
     # Redaction
-    tool_input = redact_content(env.log_tool_content, tool_input)
-    output_value = redact_content(env.log_tool_content, output_value)
-    redacted_error = redact_content(env.log_tool_content, error_text)
-    tool_description = redact_content(env.log_tool_details, tool_description)
+    skill_name = skill_name_of(HARNESS_NAME, tool_name, input_json.get("tool_input"))
+    content_ok = env.log_skill_details if skill_name else env.log_tool_content
+    tool_input = redact_content(content_ok, tool_input)
+    output_value = redact_content(content_ok, output_value)
+    redacted_error = redact_content(content_ok, error_text)
+    tool_description = redact_content(env.log_skill_details if skill_name else env.log_tool_details, tool_description)
     if tool_command:
         tool_command = redact_content(env.log_tool_details, tool_command)
     if tool_file_path:
@@ -319,6 +328,8 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     }
     if user_id:
         attrs["user.id"] = user_id
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if tool_command:
         attrs["tool.command"] = tool_command
     if tool_file_path:

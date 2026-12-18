@@ -153,7 +153,7 @@ class TestRootSetup:
             "api_key": "sys-key",
             "space_id": "sys-space",
             "user_id": "dev@example.com",
-            "logging": {"prompts": True, "tool_details": False, "tool_content": False},
+            "logging": {"prompts": True, "tool_details": False, "tool_content": False, "skill_details": False},
             "harnesses": {"claude-code": {"project_name": "claude-code/dev@example.com"}},
         }
         assert (system.stat().st_mode & 0o777) == 0o644

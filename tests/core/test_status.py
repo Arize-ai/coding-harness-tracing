@@ -568,3 +568,19 @@ class TestTracingToggle:
         tracing, text = self._report()
         assert (tracing["source"], tracing["enabled"]) == ("unreadable", None)
         assert "tracing:  unknown, could not read settings" in text
+
+
+class TestLoggingLine:
+    def test_missing_skill_details_shown_off(self, status_paths):
+        import core.setup.status as status_mod
+
+        _write_config(status_paths, {"logging": {"prompts": True, "tool_details": True, "tool_content": True}})
+        text = status_mod._format_human(status_mod.collect_status())
+        assert "Logging:      prompts=on, skill_details=off, tool_content=on, tool_details=on" in text
+
+    def test_skill_details_on(self, status_paths):
+        import core.setup.status as status_mod
+
+        _write_config(status_paths, {"logging": {"prompts": False, "skill_details": True}})
+        text = status_mod._format_human(status_mod.collect_status())
+        assert "Logging:      prompts=off, skill_details=on" in text

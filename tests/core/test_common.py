@@ -950,7 +950,7 @@ class TestLoggingFlagPrecedence:
     @pytest.fixture(autouse=True)
     def _fresh_env(self, monkeypatch):
         # Clear any inherited env values so each test starts from a clean slate.
-        for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT"):
+        for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT", "ARIZE_LOG_SKILL_DETAILS"):
             monkeypatch.delenv(key, raising=False)
         # Reset the cached_property between cases.
         from core.common import env as _env
@@ -997,6 +997,47 @@ class TestLoggingFlagPrecedence:
         assert env.log_prompts is False
         assert env.log_tool_details is True
         assert env.log_tool_content is True
+
+    def test_skill_details_default_false(self, monkeypatch):
+        self._patch_config(monkeypatch, {"prompts": True, "tool_details": True, "tool_content": True})
+        assert env.log_skill_details is False
+
+    def test_skill_details_config_overrides_default(self, monkeypatch):
+        self._patch_config(monkeypatch, {"skill_details": True})
+        assert env.log_skill_details is True
+
+    def test_skill_details_env_overrides_config(self, monkeypatch):
+        self._patch_config(monkeypatch, {"skill_details": True})
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "false")
+        assert env.log_skill_details is False
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "true")
+        self._patch_config(monkeypatch, {"skill_details": False})
+        assert env.log_skill_details is True
+
+
+class TestSkillNameOf:
+    @pytest.mark.parametrize(
+        "harness, tool, tool_input, expected",
+        [
+            ("claude-code", "Skill", {"skill": "zq-skill"}, "zq-skill"),
+            ("claude-code", "Skill", '{"skill": "zq-skill"}', "zq-skill"),
+            ("opencode", "skill", {"name": "zq-skill"}, "zq-skill"),
+            ("claude-code", "skill", {"skill": "zq-skill"}, None),
+            ("opencode", "skill", {"skill": "zq-skill"}, None),
+            ("claude-code", "Bash", {"skill": "zq-skill"}, None),
+            ("claude-code", "Skill", {}, None),
+            ("claude-code", "Skill", {"skill": ""}, None),
+            ("claude-code", "Skill", {"skill": 3}, None),
+            ("claude-code", "Skill", "not json", None),
+            ("claude-code", "Skill", None, None),
+            ("codex", "Skill", {"skill": "zq-skill"}, None),
+            ("gemini", "skill", {"name": "zq-skill"}, None),
+        ],
+    )
+    def test_cases(self, harness, tool, tool_input, expected):
+        from core.common import skill_name_of
+
+        assert skill_name_of(harness, tool, tool_input) == expected
 
 
 class TestTraceEnabled:

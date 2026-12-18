@@ -1494,3 +1494,112 @@ class TestSpanServiceMetadata:
         s = captured_spans[0]
         scope = s["resourceSpans"][0]["scopeSpans"][0]["scope"]
         assert scope["name"] == "arize-opencode-plugin"
+
+
+# ---------------------------------------------------------------------------
+# Skill spans: skill.name always sent; content gated only on ARIZE_LOG_SKILL_DETAILS
+# ---------------------------------------------------------------------------
+
+_SKILL = "zq-skill-7731"
+_SKILL_BODY = "ZQ_SKILL_MD_BODY_9182"
+_SKILL_ERR = "ZQ_SKILL_ERROR_4410"
+_BASH_CMD = "echo ZQ_BASH_CMD_3307"
+
+
+def _skill_and_bash_payload(skill_error=False):
+    payload = _make_payload_with_tool("skill", {"name": _SKILL})
+    parts = payload["messages"][1]["parts"]
+    skill_state = parts[1]["state"]
+    skill_state["title"] = f"Loaded skill: {_SKILL}"
+    if skill_error:
+        skill_state.pop("output")
+        skill_state["status"] = "error"
+        skill_state["error"] = _SKILL_ERR
+    else:
+        skill_state["output"] = f"<skill>{_SKILL_BODY}</skill>"
+    bash = copy.deepcopy(parts[1])
+    bash.update(id="p4", callID="call_bash", tool="bash")
+    bash["state"] = {
+        "status": "completed",
+        "input": {"command": _BASH_CMD},
+        "output": "bash-out",
+        "title": "bash-title",
+        "metadata": {},
+        "time": {"start": 230, "end": 240},
+    }
+    parts.append(bash)
+    return payload
+
+
+_SKILL_MATRIX = [(s, c, d) for s in (True, False) for c in (True, False) for d in (True, False)]
+
+
+class TestSkillDetails:
+    @pytest.fixture(autouse=True)
+    def _clear(self, monkeypatch):
+        monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS", raising=False)
+
+    def _flags(self, monkeypatch, skill_on, content, details):
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", str(skill_on).lower())
+        monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", str(content).lower())
+        monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", str(details).lower())
+
+    def _tools(self, captured_spans):
+        tools = {_name(s): s for s in _by_kind(captured_spans, "TOOL")}
+        assert set(tools) == {"skill", "bash"}
+        return tools["skill"], tools["bash"]
+
+    @pytest.mark.parametrize("skill_on, content, details", _SKILL_MATRIX)
+    def test_success_matrix(
+        self, mock_resolve, mock_ensure, state, captured_spans, monkeypatch, skill_on, content, details
+    ):
+        self._flags(monkeypatch, skill_on, content, details)
+        _handle_close(_skill_and_bash_payload())
+        skill, bash = self._tools(captured_spans)
+        a = {k: v["stringValue"] for k, v in _get_attrs(skill).items() if "stringValue" in v}
+
+        assert a["skill.name"] == _SKILL
+        assert a["tool.name"] == "skill"
+        assert a["tool.call_id"] == "call_skill"
+        assert (_SKILL in a["input.value"]) is skill_on
+        assert (_SKILL_BODY in a["output.value"]) is skill_on
+        assert (a["tool.description"] == f"Loaded skill: {_SKILL}") is skill_on
+        if not skill_on:
+            assert a["output.value"].startswith("<redacted (")
+
+        b = {k: v["stringValue"] for k, v in _get_attrs(bash).items() if "stringValue" in v}
+        assert "skill.name" not in b
+        assert (_BASH_CMD in b["input.value"]) is content
+        assert (b["output.value"] == "bash-out") is content
+        assert (b["tool.command"] == _BASH_CMD) is details
+        assert (b["tool.description"] == "bash-title") is details
+
+    @pytest.mark.parametrize("skill_on, content, details", _SKILL_MATRIX)
+    def test_error_matrix(
+        self, mock_resolve, mock_ensure, state, captured_spans, monkeypatch, skill_on, content, details
+    ):
+        self._flags(monkeypatch, skill_on, content, details)
+        _handle_close(_skill_and_bash_payload(skill_error=True))
+        skill, _ = self._tools(captured_spans)
+        span = _get_span(skill)
+
+        assert _get_attrs(skill)["skill.name"]["stringValue"] == _SKILL
+        assert span["status"]["code"] == 2
+        assert (_SKILL_ERR in span["status"].get("message", "")) is skill_on
+        assert (_SKILL_ERR in _get_attrs(skill)["output.value"]["stringValue"]) is skill_on
+
+    def test_unset_flag_redacts_skill(self, mock_resolve, mock_ensure, state, captured_spans, monkeypatch):
+        monkeypatch.setattr("core.config.load_effective_config", lambda config_path=None: {"logging": {}})
+        from core.common import env
+
+        env.__dict__.pop("_logging_config", None)
+        monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", "true")
+        monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", "true")
+        try:
+            _handle_close(_skill_and_bash_payload())
+        finally:
+            env.__dict__.pop("_logging_config", None)
+        skill, _ = self._tools(captured_spans)
+        a = _get_attrs(skill)
+        assert a["skill.name"]["stringValue"] == _SKILL
+        assert _SKILL_BODY not in a["output.value"]["stringValue"]

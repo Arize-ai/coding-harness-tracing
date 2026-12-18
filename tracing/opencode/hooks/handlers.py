@@ -36,7 +36,9 @@ from core.common import (
     log,
     redact_content,
     send_span,
+    skill_name_of,
 )
+from tracing.opencode.constants import HARNESS_NAME
 from tracing.opencode.hooks.adapter import (
     SCOPE_NAME,
     SERVICE_NAME,
@@ -531,6 +533,9 @@ def _emit_tool_span(
     input_json_str = json.dumps(tool_input) if isinstance(tool_input, (dict, list)) else str(tool_input)
 
     specialized = _per_tool_attrs(tool_name, tool_input if isinstance(tool_input, dict) else {})
+    skill_name = skill_name_of(HARNESS_NAME, tool_name, tool_input)
+    content_ok = env.log_skill_details if skill_name else env.log_tool_content
+    details_ok = env.log_skill_details if skill_name else env.log_tool_details
 
     attrs: dict[str, Any] = {
         "session.id": session_id,
@@ -539,18 +544,20 @@ def _emit_tool_span(
         "tool.name": tool_name,
         "tool.call_id": call_id,
         "tracing.parentage": parentage,
-        "input.value": redact_content(env.log_tool_content, input_json_str),
-        "output.value": redact_content(env.log_tool_content, output_raw),
+        "input.value": redact_content(content_ok, input_json_str),
+        "output.value": redact_content(content_ok, output_raw),
     }
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if title_raw:
-        attrs["tool.description"] = redact_content(env.log_tool_details, title_raw)
+        attrs["tool.description"] = redact_content(details_ok, title_raw)
     for k, v in specialized.items():
-        attrs[k] = redact_content(env.log_tool_details, v)
+        attrs[k] = redact_content(details_ok, v)
     if user_id:
         attrs["user.id"] = user_id
 
     status_code = 2 if is_error else 1
-    status_message = redact_content(env.log_tool_content, output_raw) if is_error else ""
+    status_message = redact_content(content_ok, output_raw) if is_error else ""
 
     span = build_span(
         tool_name,

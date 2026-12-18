@@ -32,6 +32,7 @@ _RESOLVED_ENV_KEYS = (
     "ARIZE_LOG_PROMPTS",
     "ARIZE_LOG_TOOL_DETAILS",
     "ARIZE_LOG_TOOL_CONTENT",
+    "ARIZE_LOG_SKILL_DETAILS",
     "ARIZE_KIRO_AGENT",
     "ARIZE_KIRO_SET_DEFAULT",
     "PHOENIX_ENDPOINT",
@@ -254,7 +255,7 @@ class TestPromptContentLogging:
         with patch("builtins.input", return_value=""):
             with patch.object(sys.stdout, "isatty", return_value=False):
                 block = prompt_content_logging()
-        assert block == {"prompts": True, "tool_details": True, "tool_content": True}
+        assert block == {"prompts": True, "tool_details": True, "tool_content": True, "skill_details": False}
 
     def test_declines_all_with_no(self):
         from core.setup import prompt_content_logging
@@ -262,16 +263,16 @@ class TestPromptContentLogging:
         with patch("builtins.input", return_value="n"):
             with patch.object(sys.stdout, "isatty", return_value=False):
                 block = prompt_content_logging()
-        assert block == {"prompts": False, "tool_details": False, "tool_content": False}
+        assert block == {"prompts": False, "tool_details": False, "tool_content": False, "skill_details": False}
 
     def test_mixed_answers_per_category(self):
         from core.setup import prompt_content_logging
 
-        inputs = iter(["n", "y", "no"])
+        inputs = iter(["n", "y", "no", "yes"])
         with patch("builtins.input", lambda prompt="": next(inputs)):
             with patch.object(sys.stdout, "isatty", return_value=False):
                 block = prompt_content_logging()
-        assert block == {"prompts": False, "tool_details": True, "tool_content": False}
+        assert block == {"prompts": False, "tool_details": True, "tool_content": False, "skill_details": True}
 
     def test_shows_colored_prompt_on_tty(self):
         """The isatty()-and-not-Windows branch prints an ANSI-colored security banner."""
@@ -280,7 +281,7 @@ class TestPromptContentLogging:
         with patch("builtins.input", return_value="y"):
             with patch.object(sys.stdout, "isatty", return_value=True):
                 block = prompt_content_logging()
-        assert block == {"prompts": True, "tool_details": True, "tool_content": True}
+        assert block == {"prompts": True, "tool_details": True, "tool_content": True, "skill_details": True}
 
 
 class TestWriteLoggingConfig:
@@ -787,7 +788,7 @@ class TestNonInteractive:
         with self._no_prompts():
             block = prompt_content_logging()
 
-        assert block == {"prompts": False, "tool_details": False, "tool_content": False}
+        assert block == {"prompts": False, "tool_details": False, "tool_content": False, "skill_details": False}
 
     def test_logging_opt_in_per_category(self, monkeypatch):
         from core.setup import prompt_content_logging
@@ -798,7 +799,7 @@ class TestNonInteractive:
         with self._no_prompts():
             block = prompt_content_logging()
 
-        assert block == {"prompts": True, "tool_details": False, "tool_content": True}
+        assert block == {"prompts": True, "tool_details": False, "tool_content": True, "skill_details": False}
 
     def test_logging_opt_out(self, monkeypatch):
         from core.setup import prompt_content_logging
@@ -806,11 +807,12 @@ class TestNonInteractive:
         monkeypatch.setenv("ARIZE_LOG_PROMPTS", "false")
         monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", "true")
         monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", "0")
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "true")
 
         with self._no_prompts():
             block = prompt_content_logging()
 
-        assert block == {"prompts": False, "tool_details": True, "tool_content": False}
+        assert block == {"prompts": False, "tool_details": True, "tool_content": False, "skill_details": True}
 
     def test_env_flag_default_off_needs_explicit_optin(self, monkeypatch):
         """A default-off setting must not be turned on by any old value."""

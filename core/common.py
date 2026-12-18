@@ -261,6 +261,10 @@ class _Env:
     def log_tool_content(self) -> bool:
         return self._resolve_log_flag("ARIZE_LOG_TOOL_CONTENT", "tool_content", True)
 
+    @property
+    def log_skill_details(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_DETAILS", "skill_details", False)
+
 
 env = _Env()
 
@@ -604,6 +608,30 @@ def redact_content(allowed: bool, content: str) -> str:
     if allowed:
         return text
     return f"<redacted ({len(text)} chars)>"
+
+
+# harness -> (skill tool name, input key holding the skill name). Only harnesses
+# whose skill calls were confirmed from real sessions; others keep tool flags.
+_SKILL_TOOLS: dict[str, tuple[str, str]] = {
+    "claude-code": ("Skill", "skill"),
+    "opencode": ("skill", "name"),
+}
+
+
+def skill_name_of(harness: str, tool_name: Optional[str], tool_input: object) -> Optional[str]:
+    """Return the skill name if this tool call invokes a skill, else None. Accepts a dict or JSON string input."""
+    entry = _SKILL_TOOLS.get(harness)
+    if entry is None or tool_name != entry[0]:
+        return None
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            return None
+    if not isinstance(tool_input, dict):
+        return None
+    name = tool_input.get(entry[1])
+    return name if isinstance(name, str) and name else None
 
 
 # ---------------------------------------------------------------------------
