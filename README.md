@@ -173,7 +173,7 @@ Values come from the environment.
 
 Content logging is **off by default here**, unlike the interactive wizard where each question except skill details defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
 
-Skill spans follow only `ARIZE_LOG_SKILL_DETAILS`; the tool flags no longer apply to them, and tools a skill calls are ordinary tool spans under the tool flags. Skill spans are identified for Claude Code and OpenCode only; in other harnesses, skill calls are ordinary tool spans under the tool flags.
+Skill spans follow only `ARIZE_LOG_SKILL_DETAILS`; the tool flags no longer apply to them, and tools a skill calls are ordinary tool spans under the tool flags. Skill spans are identified for Claude Code, OpenCode and Gemini (`activate_skill`) only; in other harnesses, skill calls are ordinary tool spans under the tool flags.
 
 The API key is never echoed. The installer reports only that it found one and where it came from. Resolved settings include their source, such as `$VAR`, `saved project`, or `default`, so a wrong-credentials install is diagnosable:
 

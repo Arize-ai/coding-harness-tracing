@@ -1032,6 +1032,8 @@ class TestSkillNameOf:
             ("claude-code", "Skill", None, None),
             ("codex", "Skill", {"skill": "zq-skill"}, None),
             ("gemini", "skill", {"name": "zq-skill"}, None),
+            ("gemini", "activate_skill", {"name": "zq-skill"}, "zq-skill"),
+            ("gemini", "activate_skill", {"skill": "zq-skill"}, None),
         ],
     )
     def test_cases(self, harness, tool, tool_input, expected):

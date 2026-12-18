@@ -615,6 +615,7 @@ def redact_content(allowed: bool, content: str) -> str:
 _SKILL_TOOLS: dict[str, tuple[str, str]] = {
     "claude-code": ("Skill", "skill"),
     "opencode": ("skill", "name"),
+    "gemini": ("activate_skill", "name"),
 }
 
 
