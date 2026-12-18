@@ -25,6 +25,7 @@ from core.setup import (
     prompt_content_logging,
     remove_harness_entry,
     remove_harness_files,
+    warn,
     write_logging_config,
 )
 from core.setup.assets import install_plugin_ts
@@ -57,10 +58,26 @@ def _plugin_file():
 # ---------------------------------------------------------------------------
 
 
+def _warn_if_v2_plugin() -> None:
+    try:
+        from tracing.opencode2.constants import PLUGIN_FILE as v2_plugin
+    except Exception:
+        return
+    try:
+        text = v2_plugin.read_text(encoding="utf-8")
+    except OSError:
+        return
+    if text.startswith(_HEADER_MARKER):
+        warn(
+            f"OpenCode V2 Arize plugin also exists at {v2_plugin}; "
+            "OpenCode V2 may load both shims. Uninstall opencode2 if you only use opencode."
+        )
+
+
 def _install_plugin() -> None:
     """Write the generated plugin into opencode's plugin dir."""
     plugin_file = _plugin_file()
-
+    _warn_if_v2_plugin()
     install_plugin_ts("opencode", plugin_file)
 
 

@@ -89,6 +89,13 @@ HARNESSES: dict[str, HarnessMetadata] = {
         "state_subdir": "opencode",
         "default_log_file": LOG_DIR / "opencode.log",
     },
+    "opencode2": {
+        "service_name": "opencode2",
+        "scope_name": "arize-opencode-plugin",
+        "default_project_name": "opencode2",
+        "state_subdir": "opencode2",
+        "default_log_file": LOG_DIR / "opencode2.log",
+    },
     "omp": {
         "service_name": "omp",
         "scope_name": "arize-omp-plugin",

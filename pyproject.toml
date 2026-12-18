@@ -90,6 +90,7 @@ arize-hook-cursor = "tracing.cursor.hooks.handlers:main"
 arize-hook-kiro = "tracing.kiro.hooks.handlers:main"
 # opencode hook
 arize-hook-opencode = "tracing.opencode.hooks.handlers:main"
+arize-hook-opencode2 = "tracing.opencode2.hooks.handlers:main"
 # omp hook
 arize-hook-omp = "tracing.omp.hooks.handlers:main"
 # Devin hook
@@ -155,6 +156,7 @@ include-package-data = false
 "tracing.kiro" = ["skills/manage-kiro-tracing/SKILL.md"]
 "tracing.omp" = ["plugin/arize-tracing.ts", "skills/manage-omp-tracing/SKILL.md"]
 "tracing.opencode" = ["plugin/arize-tracing.ts", "skills/manage-opencode-tracing/SKILL.md"]
+"tracing.opencode2" = ["plugin/arize-tracing.ts"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "tracing*"]

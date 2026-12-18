@@ -131,6 +131,19 @@ def _text_of(parts: list) -> str:
     return "".join(chunks)
 
 
+def _reasoning_of(parts: list) -> str:
+    """Concatenate ReasoningPart strings, skipping malformed leaves."""
+    chunks = []
+    for p in parts or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("type") == "reasoning":
+            text = p.get("text")
+            if isinstance(text, str) and text:
+                chunks.append(text)
+    return "\n".join(chunks)
+
+
 def _string_value(value: Any, default: str = "") -> str:
     """Return a safe string representation for an untrusted SDK leaf value."""
     if isinstance(value, str):
@@ -262,6 +275,9 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
         "input.value": redact_content(env.log_prompts, prompt),
         "output.value": reason,
     }
+    attachments_raw = state.get("current_trace_attachments") or ""
+    if attachments_raw:
+        attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
     if user_id:
         attrs["user.id"] = user_id
 
@@ -286,6 +302,7 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
 
@@ -315,6 +332,11 @@ def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) ->
     start_ms = str(t_created)
     state.set("current_trace_start_time", start_ms)
     state.set("current_trace_prompt", _text_of(user_parts))
+    attachments = {key: user_info[key] for key in ("files", "agents", "skills") if isinstance(user_info.get(key), list) and user_info.get(key)}
+    if attachments:
+        state.set("current_trace_attachments", json.dumps(attachments, separators=(",", ":"), sort_keys=True))
+    else:
+        state.delete("current_trace_attachments")
     state.increment("trace_count")
 
 
@@ -438,6 +460,18 @@ def _emit_llm_span(
         attrs["llm.cost"] = cost
     if user_id:
         attrs["user.id"] = user_id
+
+    reasoning_text = _reasoning_of(parts)
+    if reasoning_text:
+        attrs["llm.reasoning"] = redact_content(env.log_prompts, reasoning_text)
+
+    message_error = info.get("error")
+    if message_error:
+        try:
+            error_raw = message_error if isinstance(message_error, str) else json.dumps(message_error, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError):
+            error_raw = str(message_error)
+        attrs["llm.error"] = redact_content(env.log_prompts, error_raw)
 
     span_name = f"LLM: {model_id}" if model_id else "LLM"
     span_id = _message_span_id(state, msg_id)
@@ -853,6 +887,9 @@ def _handle_close(input_json: dict) -> None:
         "input.value": redact_content(env.log_prompts, prompt),
         "output.value": redact_content(env.log_prompts, final_output),
     }
+    attachments_raw = state.get("current_trace_attachments") or ""
+    if attachments_raw:
+        attrs["input.attachments"] = redact_content(env.log_prompts, attachments_raw)
     if user_id:
         attrs["user.id"] = user_id
 
@@ -878,6 +915,7 @@ def _handle_close(input_json: dict) -> None:
     state.delete("current_trace_span_id")
     state.delete("current_trace_start_time")
     state.delete("current_trace_prompt")
+    state.delete("current_trace_attachments")
     state.delete("current_user_message_id")
 
 

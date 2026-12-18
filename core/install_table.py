@@ -31,6 +31,7 @@ INSTALLERS: Dict[str, Installer] = {
     "gemini": Installer("tracing.gemini.install", None),
     "antigravity": Installer("tracing.antigravity.install", None),
     "opencode": Installer("tracing.opencode.install", "tracing.opencode.constants"),
+    "opencode2": Installer("tracing.opencode2.install", "tracing.opencode2.constants"),
     "omp": Installer("tracing.omp.install", "tracing.omp.constants"),
     "kiro": Installer("tracing.kiro.install", "tracing.kiro.constants"),
     "devin": Installer("tracing.devin.install", "tracing.devin.constants"),

@@ -1494,3 +1494,61 @@ class TestSpanServiceMetadata:
         s = captured_spans[0]
         scope = s["resourceSpans"][0]["scopeSpans"][0]["scope"]
         assert scope["name"] == "arize-opencode-plugin"
+
+
+# ---------------------------------------------------------------------------
+# Rich V2 snapshot fields
+# ---------------------------------------------------------------------------
+
+
+class TestRichSnapshotFields:
+    def test_reasoning_attachments_and_message_error(self, mock_resolve, mock_ensure, state, captured_spans):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {
+                        "id": "msg_user_v2",
+                        "sessionID": "ses_test",
+                        "role": "user",
+                        "time": {"created": 1000},
+                        "files": [{"name": "notes.md", "mime": "text/markdown", "source_type": "inline", "bytes": 42}],
+                        "agents": [{"name": "build"}],
+                        "skills": [{"id": "s1", "name": "review"}],
+                    },
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "inspect this"}],
+                },
+                {
+                    "info": {
+                        "id": "msg_assistant_v2",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "msg_user_v2",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "deepseek-ai/DeepSeek-V4.1-Flash-fast",
+                        "providerID": "lithosai",
+                        "cost": 0.01,
+                        "tokens": {"input": 10, "output": 5, "reasoning": 3, "cache": {"read": 0, "write": 0}},
+                        "error": {"type": "provider-error", "message": "upstream failed"},
+                    },
+                    "parts": [
+                        {"type": "reasoning", "sessionID": "ses_test", "text": "private thought"},
+                        {"type": "text", "sessionID": "ses_test", "text": "final answer"},
+                    ],
+                },
+            ],
+            "childSessions": [],
+        }
+        _handle_close(payload)
+        llm = _by_kind(captured_spans, "LLM")[0]
+        attrs = _get_attrs(llm)
+        assert attrs["llm.reasoning"]["stringValue"] == "private thought"
+        assert attrs["output.value"]["stringValue"] == "final answer"
+        assert "upstream failed" in attrs["llm.error"]["stringValue"]
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        turn_attrs = _get_attrs(turn)
+        attachments = json.loads(turn_attrs["input.attachments"]["stringValue"])
+        assert attachments["files"][0]["name"] == "notes.md"
+        assert attachments["agents"] == [{"name": "build"}]
+        assert attachments["skills"] == [{"id": "s1", "name": "review"}]

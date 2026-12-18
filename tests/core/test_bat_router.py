@@ -58,7 +58,7 @@ class TestFlagParity:
 
     def test_every_harness_in_the_shell_dispatch_is_also_here(self):
         """A harness added to one router must be added to the other."""
-        dispatch = re.search(r"^        (claude\|[a-z|]+)\)$", _sh(), re.MULTILINE)
+        dispatch = re.search(r"^        (claude\|[a-z0-9|]+)\)$", _sh(), re.MULTILINE)
         assert dispatch, "could not find the harness dispatch line in install.sh"
         for harness in dispatch.group(1).split("|"):
             assert (

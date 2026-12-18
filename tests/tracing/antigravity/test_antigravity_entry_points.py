@@ -146,7 +146,7 @@ class TestInstallShAntigravity:
     def test_main_dispatch_includes_antigravity(self, install_sh_text: str) -> None:
         """The command-validation alternation must include ``antigravity``."""
         match = re.search(
-            r"case\s+\"\$cmd\".*?\n\s*([a-zA-Z|]+)\)\s*\n\s*install_harness",
+            r"case\s+\"\$cmd\".*?\n\s*([a-zA-Z0-9|]+)\)\s*\n\s*install_harness",
             install_sh_text,
             re.DOTALL,
         )
@@ -158,7 +158,7 @@ class TestInstallShAntigravity:
         """Every harness with a directory mapping must also be valid in the dispatch alternation."""
         expected = {"claude", "codex", "copilot", "cursor", "gemini", "kiro", "antigravity"}
         match = re.search(
-            r"case\s+\"\$cmd\".*?\n\s*([a-zA-Z|]+)\)\s*\n\s*install_harness",
+            r"case\s+\"\$cmd\".*?\n\s*([a-zA-Z0-9|]+)\)\s*\n\s*install_harness",
             install_sh_text,
             re.DOTALL,
         )

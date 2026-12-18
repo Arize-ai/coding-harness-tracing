@@ -14,10 +14,13 @@ from core.common import StateManager, env, get_timestamp_ms, log, redirect_stder
 from core.constants import HARNESSES, STATE_BASE_DIR
 
 # --- Module-level constants derived from HARNESSES ---
-_HARNESS = HARNESSES["opencode"]
-SERVICE_NAME = _HARNESS["service_name"]  # "opencode"
-SCOPE_NAME = _HARNESS["scope_name"]  # "arize-opencode-plugin"
-STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]  # ~/.arize/harness/state/opencode
+# The V2 wrapper sets ARIZE_OPENCODE_HARNESS=opencode2 before importing the
+# shared handler/adapter, so V1 and V2 keep separate state and config.
+_HARNESS_KEY = os.environ.get("ARIZE_OPENCODE_HARNESS", "opencode")
+_HARNESS = HARNESSES[_HARNESS_KEY]
+SERVICE_NAME = _HARNESS["service_name"]
+SCOPE_NAME = _HARNESS["scope_name"]
+STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]
 
 # Route hook stderr to a per-harness log file unless the user already set one.
 os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))

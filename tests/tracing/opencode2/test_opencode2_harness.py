@@ -1,0 +1,53 @@
+"""Focused tests for the OpenCode V2 harness target."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from core.setup.assets import plugin_ts
+from core import hook_table, install_table
+from tracing.opencode2 import constants as const
+
+
+def test_opencode2_is_a_separate_install_and_hook_target():
+    assert install_table.resolve("opencode2") == "opencode2"
+    assert hook_table.SINGLE_HOOKS["opencode2"] == "tracing.opencode2.hooks.handlers:main"
+    assert const.HARNESS_NAME == "opencode2"
+    assert const.PLUGIN_DIR.name == "plugins"
+    assert const.PLUGIN_SOURCE.is_file()
+
+
+def test_opencode2_plugin_is_v2_and_rewrites_hook_command():
+    source = const.PLUGIN_SOURCE.read_text(encoding="utf-8")
+    generated = plugin_ts("opencode2", source)
+    assert generated.startswith("// Arize opencode tracing plugin (shim).")
+    assert 'export default {' in generated
+    assert 'spawn(binaryPath(), ["hook", "opencode2"],' in generated
+    assert '"hook", "opencode2"' in generated
+    assert 'ctx.event.subscribe' in generated
+    assert 'ctx.session.context' in generated
+    assert 'export const ArizeTracing' not in generated
+
+
+def test_opencode2_wrapper_selects_separate_state_and_config():
+    root = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    env.pop("ARIZE_OPENCODE_HARNESS", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tracing.opencode2.hooks.handlers import main; "
+            "import tracing.opencode.hooks.adapter as a; "
+            "print(a.SERVICE_NAME, a.STATE_DIR.name)",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "opencode2 opencode2"

@@ -138,6 +138,7 @@ class TestPackageData:
             "tracing/claude_code/.claude-plugin/plugin.json",
             "tracing/claude_code/hooks/hooks.json",
             "tracing/opencode/plugin/arize-tracing.ts",
+            "tracing/opencode2/plugin/arize-tracing.ts",
             "tracing/omp/plugin/arize-tracing.ts",
         }
         for sub in _skill_harnesses():
@@ -164,6 +165,7 @@ class TestPackageData:
                 ("claude_code", ".claude-plugin/plugin.json"),
                 ("claude_code", "hooks/hooks.json"),
                 ("opencode", "plugin/arize-tracing.ts"),
+                ("opencode2", "plugin/arize-tracing.ts"),
                 ("omp", "plugin/arize-tracing.ts"),
             )
         }
@@ -576,7 +578,7 @@ class TestEveryHarness:
     def test_written_files_equal_package_sources_except_hook_command(self, set_up):
         home, _ = set_up
         manifest = json.loads((home / ".arize" / "harness" / "manifest.json").read_text())
-        assert set(manifest["harnesses"]) == {"claude-code", "codex", "cursor", "kiro", "omp", "opencode"}
+        assert set(manifest["harnesses"]) == {"claude-code", "codex", "cursor", "kiro", "omp", "opencode", "opencode2"}
         kinds = set()
         for harness, files in manifest["harnesses"].items():
             for path, entry in files.items():
