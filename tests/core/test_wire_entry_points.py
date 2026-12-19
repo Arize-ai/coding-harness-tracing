@@ -217,6 +217,7 @@ class TestHooksDirsInHarnessPackages:
             ("tracing/gemini", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/kiro", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/opencode", ["__init__.py", "adapter.py", "handlers.py"]),
+            ("tracing/opencode2", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/omp", ["__init__.py", "adapter.py", "handlers.py"]),
         ],
     )

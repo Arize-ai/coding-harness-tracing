@@ -57,6 +57,26 @@ def test_opencode2_wrapper_selects_separate_state_and_config():
     assert result.stdout.splitlines() == ["opencode", "opencode2 opencode2", "opencode"]
 
 
+def test_opencode2_adapter_configures_separate_namespace():
+    root = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    code = (
+        "from tracing.opencode2.hooks import adapter; "
+        "from tracing.opencode.hooks import adapter as shared; "
+        "adapter.configure_harness(); "
+        "print(shared.SERVICE_NAME, shared.STATE_DIR.name)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "opencode2 opencode2"
+
+
 def test_configure_harness_rejects_unknown_name():
     import pytest
 
