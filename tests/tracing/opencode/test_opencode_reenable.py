@@ -254,3 +254,73 @@ class TestSubagent:
         assert "Agent: general" not in names
         assert "child-b" not in _texts(spans)
         assert {s[2] for s in _summary(spans)} == {None, "a3", "t3"}
+
+
+class TestReviewFollowups:
+    def test_late_reply_to_off_period_turn_is_dropped(self, spans):
+        _set_tracing(False, "file")
+        _run(_payload("reconcile", [B[0], _assistant("a2", "u2", 2100, "reply-b", completed=False)]), now=OFF_AT)
+
+        _set_tracing(True, "file")
+        late = _assistant("a2b", "u2", 2600, "late-b", [_tool("t2b", "a2b", start=2650)])
+        _run(_payload("reconcile", [B[0], late, C[0]]))
+        _run(_payload("close", [B[0], late] + C))
+
+        assert "late-b" not in _texts(spans)
+        assert {s[2] for s in _summary(spans)} == {None, "a3", "t3"}
+        assert all(s[1] == "prompt-c" for s in _summary(spans) if s[0] in ("Turn", "LLM: m"))
+
+    def test_late_reply_to_turn_closed_while_on_keeps_current_behaviour(self, spans, state):
+        # Only turns closed while tracing was off are checked; others behave as on main.
+        state.set("tracing_off_seen_ms", "0")
+        _run(_payload("close", A))
+        spans.clear()
+        late = _assistant("a1b", "u1", 1500, "late-a")
+        _run(_payload("reconcile", A + [late, C[0]]))
+        _run(_payload("close", A + [late] + C))
+        assert "a1b" in {s[2] for s in _summary(spans)}
+
+    def test_watermark_uses_time_tracing_was_seen_off(self, spans, state):
+        clock = {"now": OFF_AT}
+        real_lock = handlers.FileLock
+
+        class SlowLock(real_lock):
+            def __enter__(self):
+                clock["now"] = 9999  # tracing resumes while this hook waits for the lock
+                return super().__enter__()
+
+        _set_tracing(False, "file")
+        with mock.patch.multiple(
+            "tracing.opencode.hooks.handlers",
+            _read_stdin=mock.Mock(return_value=_payload("close", B)),
+            get_timestamp_ms=lambda: clock["now"],
+            FileLock=SlowLock,
+        ):
+            handlers.main()
+        assert state.get("tracing_off_seen_ms") == str(OFF_AT)
+
+        _set_tracing(True, "file")
+        _run(_payload("close", B + C))
+        assert {s[2] for s in _summary(spans)} == {None, "a3", "t3"}
+
+    def test_watermark_never_moves_back(self, spans, state):
+        state.set("tracing_off_seen_ms", "5000")
+        _set_tracing(False, "file")
+        _run(_payload("close", B), now=OFF_AT)
+        assert state.get("tracing_off_seen_ms") == "5000"
+
+    @pytest.mark.parametrize("turns", [10, 200])
+    def test_off_pass_reads_and_writes_state_a_fixed_number_of_times(self, spans, state, turns):
+        history = []
+        for i in range(turns):
+            history.append(_user(f"u{i}", 1000 + i, "p"))
+            history.append(_assistant(f"a{i}", f"u{i}", 1000 + i, "r", [_tool(f"t{i}", f"a{i}")]))
+        _set_tracing(False, "file")
+        with (
+            mock.patch.object(StateManager, "_read", autospec=True, side_effect=StateManager._read) as reads,
+            mock.patch.object(StateManager, "_write", autospec=True, side_effect=StateManager._write) as writes,
+        ):
+            _run(_payload("close", history), now=OFF_AT)
+        assert writes.call_count <= 3
+        assert reads.call_count <= 8
+        assert state.get(f"emitted_tool_t{turns - 1}") == "1"

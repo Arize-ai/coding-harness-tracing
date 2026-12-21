@@ -365,6 +365,24 @@ class TestStateManager:
         sm.init_state()
         sm.delete("missing")  # should not raise
 
+    def test_get_all_returns_a_copy(self, tmp_path):
+        sm = self._make_sm(tmp_path)
+        sm.init_state()
+        sm.set("a", "1")
+        data = sm.get_all()
+        data["b"] = "2"
+        assert sm.get_all() == {"a": "1"}
+
+    def test_update_sets_and_removes_in_one_write(self, tmp_path):
+        sm = self._make_sm(tmp_path)
+        sm.init_state()
+        sm.set("keep", "1")
+        sm.set("drop", "1")
+        with mock.patch.object(sm, "_write", wraps=sm._write) as write:
+            sm.update({"new": 2, "keep": "3"}, remove=("drop", "missing"))
+        assert write.call_count == 1
+        assert sm.get_all() == {"keep": "3", "new": "2"}
+
     def test_increment_missing_key(self, tmp_path):
         """increment("count") on missing key -> get returns "1"."""
         sm = self._make_sm(tmp_path)
