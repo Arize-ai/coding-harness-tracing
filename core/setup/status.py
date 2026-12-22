@@ -206,6 +206,7 @@ def _our_commands(harness: str, path: Path) -> List[Tuple[Path, str]]:
 
 def _codex_lifecycle_registration(path: Path) -> tuple:
     """Check all required command hooks without guessing Codex's trust decision."""
+    from tracing.codex.constants import LIFECYCLE_EVENTS
     from tracing.codex.install import _hooks_load_strict
 
     try:
@@ -215,14 +216,7 @@ def _codex_lifecycle_registration(path: Path) -> tuple:
     hooks = data.get("hooks") if isinstance(data, dict) else None
     if not isinstance(hooks, dict):
         return (False, str(path), None)
-    events = {
-        "SessionStart": "session-start",
-        "UserPromptSubmit": "user-prompt-submit",
-        "Stop": "stop",
-        "Interrupt": "interrupt",
-        "SessionEnd": "session-end",
-    }
-    for event, suffix in events.items():
+    for event, suffix in LIFECYCLE_EVENTS.items():
         rules = hooks.get(event)
         commands = []
         if not isinstance(rules, list):

@@ -75,6 +75,12 @@ export TMPDIR="$work/tmp" TEMP="$work/tmp" TMP="$work/tmp"
 export UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$work/uv-cache"
 export UV_TOOL_DIR="$work/tools" UV_TOOL_BIN_DIR="$work/bin"
 
+# Model tasks are outside this install smoke test. Supply only a version probe.
+mkdir -p "$work/clients" || die "could not create fake client directory"
+printf '#!/bin/sh\nprintf "codex-cli 0.179.0\\n"\n' > "$work/clients/codex" || die "could not write fake Codex client"
+chmod +x "$work/clients/codex" || die "could not make fake Codex executable"
+export PATH="$work/clients:$PATH"
+
 offline=()
 [[ -n "$deps" ]] && offline=(--offline --no-index --find-links "$deps")
 

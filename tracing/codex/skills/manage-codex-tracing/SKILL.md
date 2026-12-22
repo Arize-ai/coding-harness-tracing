@@ -53,6 +53,8 @@ Choose the backend and project. To install the management skill in the current w
 
 Setup merges backend settings into `~/.arize/harness/config.json` and runtime overrides into `~/.arize/harness/settings/codex.json`. It preserves unrelated settings and an existing tracing toggle. If `CODEX_HOME` is set, expand it to an existing directory before setup. Setup validates `hooks.json` and `config.toml` before configuration writes and serializes setup and uninstall across processes.
 
+Setup checks `codex --version` before configuration changes, including legacy notify removal. It requires a stable Codex CLI version of at least 0.179.0. Missing, old, failed, timed-out, unknown, or prerelease version probes cause a nonzero exit. Upgrade with `npm install -g @openai/codex@latest`, check the version locally, then rerun setup. Do not bypass this check for dry runs or managed per-user setup and sync. Root system-policy provisioning is exempt because it does not install local hooks.
+
 Use the installer rather than manually replacing `hooks.json`. Preserve user groups, matchers, commands, unknown fields, and foreign notify argv. Setup removes only recognized owned registrations. A failed configuration update restores the prior registration and backend settings.
 
 ## Trust and verification

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -39,7 +40,14 @@ from core.setup import (
 )
 from core.setup.runner import hook_command
 from tracing.codex._toml import _toml_load_strict, _toml_write
-from tracing.codex.constants import DISPLAY_NAME, HARNESS_BIN, HARNESS_HOME, HARNESS_NAME, get_codex_home
+from tracing.codex.constants import (
+    DISPLAY_NAME,
+    HARNESS_BIN,
+    HARNESS_HOME,
+    HARNESS_NAME,
+    LIFECYCLE_EVENTS,
+    get_codex_home,
+)
 from tracing.codex.install_legacy import cleanup_legacy_install
 
 # Hook events from the legacy installer; used only for cleanup
@@ -52,13 +60,26 @@ _HOOK_EVENTS = (
     "Stop",
 )
 
-LIFECYCLE_EVENTS = {
-    "SessionStart": "session-start",
-    "UserPromptSubmit": "user-prompt-submit",
-    "Stop": "stop",
-    "Interrupt": "interrupt",
-    "SessionEnd": "session-end",
-}
+
+def preflight_client_compatibility() -> None:
+    """Require a known lifecycle-capable client before changing any configuration.
+
+    This also applies to managed per-user setup and dry runs. Policy-only root
+    provisioning does not install local hooks and does not call this function.
+    Never include version-probe output in diagnostics.
+    """
+    message = (
+        "Cannot confirm Codex lifecycle hook support. Upgrade Codex to 0.179.0 or newer "
+        "(npm install -g @openai/codex@latest), check `codex --version`, then run setup again. "
+        "Existing tracing configuration was not changed."
+    )
+    try:
+        result = subprocess.run([HARNESS_BIN, "--version"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise NotRegistered(message) from None
+    match = re.fullmatch(r"codex-cli ([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})\s*", result.stdout)
+    if result.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 179, 0):
+        raise NotRegistered(message)
 
 
 def _setup_lock():
@@ -400,6 +421,7 @@ def _is_our_env_file(path: Path) -> bool:
 
 def install(with_skills: bool = False) -> None:
     """Register lifecycle hooks. Trust approval remains a separate user action."""
+    preflight_client_compatibility()
     # Refuse missing replacement credentials before even creating a lock file.
     preflight_backend_replacement(HARNESS_NAME)
     home = get_codex_home()

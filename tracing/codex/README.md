@@ -5,6 +5,8 @@ Automatic [OpenInference](https://github.com/Arize-ai/openinference) tracing for
 ## Setup
 Use Codex CLI 0.179.0 or later with lifecycle-hook support. Run `arize-harness setup codex` from a persistent installation. Choose Phoenix or Arize AX and a project name. Setup writes backend settings to `~/.arize/harness/config.json` and registers five lifecycle observers in `~/.codex/hooks.json`. If you set `CODEX_HOME`, setup uses that existing directory instead of `~/.codex`.
 
+Setup first runs `codex --version` with a five-second timeout. Older clients, missing clients, failed probes, and unknown or prerelease version formats cause a nonzero exit before configuration changes or removal of owned notify tracing. Upgrade with `npm install -g @openai/codex@latest`, check `codex --version`, then rerun setup. This check also applies to dry runs and managed per-user setup or sync. Root system-policy provisioning does not install local hooks and does not require a local Codex client.
+
 Setup preserves user hooks and foreign `notify` argv, including Computer Use callbacks. It does not wrap or chain notify programs. During an upgrade, setup removes only a recognized tracing-owned notify command and owned legacy hook entries from `config.toml`.
 
 After setup, start Codex, run `/hooks`, and approve the tracing entries. Setup does not grant trust. Changed commands or installations can require approval again.
