@@ -145,32 +145,32 @@ Status must distinguish configuration present, command available, trusted/active
 
 Arize managed setup is a separate contract: effective system policy takes precedence over personal config; validate the complete desired harness/backend set before user mutation; run only for eligible user accounts; serialize operations; save `pending` before mutation; save `ready` only on success or `error` on failure; retry partial work on the next synchronization; remove stale managed registrations when policy removes the harness. Repeated sync with a foreign notify must converge without overwriting it. Preserve personal configuration while system policy is present. MacOS policy/MDM and Desktop Computer Use need platform tests outside this Linux lab.
 
-## 4. Finalization sources and recovery
+## 4. Finalization sources and delivery
 
-Pinned source reasoning is documented with line links in [RESEARCH.md](RESEARCH.md). The following are design constraints, not an implemented architecture.
+Pinned source reasoning is documented with line links in [RESEARCH.md](RESEARCH.md). Completion detection and delivery recovery are separate concerns. The selected delivery policy is best effort, as described in [DESIGN.md](DESIGN.md).
 
 | Source | Viable use | Limit |
 | --- | --- | --- |
-| `Stop` | Wake a rollout reconciler and record a candidate checkpoint | Another Stop hook can continue the same turn; repeated Stop is not terminal |
+| `Stop` | Start a bounded watcher for this session's rollout | Another Stop hook can continue the same turn; repeated Stop is not terminal |
 | `PostModelRequest` | Request/attempt identity, outcome, optional usage cross-check | Not full content/hosted-tool coverage; transcript path preparation is not a post-response flush guarantee |
 | Durable `task_complete` | Strongest recorded normal turn-end marker, final output, completed time, duration | Occurs after Stop; file write/flush can lag or fail; requires a later reader |
-| Next turn / session-end / later process start | Retry pending prior-turn reconciliation | May never occur; cannot be the only low-latency completion route |
-| `Interrupt`, request error, process exit | Record an abnormal candidate and reconcile evidence | Not equivalent to task_complete; forced kill may deliver no hook |
+| Next turn / session-end / later hook | Start another bounded watcher for the current session | May never occur; does not replay failed export attempts |
+| `Interrupt`, request error, process exit | Inspect available terminal evidence | Not equivalent to task_complete; forced kill may deliver no hook |
 | Notify | Differential baseline only | Must not be required, wrapped, chained, or modified for the migration |
 
 Normal Stop obtains a transcript path through a persistence/flush path. Final sampling usage is awaited before the normal Stop path, which supports visibility of already queued response/usage records. Persistence can fail with only a warning. This does not prove finality because another hook can continue. Nor does it provide task_complete timing, which comes later.
 
-A viable candidate is lifecycle-triggered reconciliation of durable rollout records, with a bounded post-Stop wait or a separately managed reader, plus persistent recovery at a later opportunity. A synchronous Stop hook cannot simply wait forever for a record that Codex emits only after the hook returns. A deferred child process is not automatically durable across process exit, sandbox limits, or OS shutdown. Choose and test its lifetime explicitly before implementation.
+Use a lifecycle-triggered, bounded per-session reader to observe rollout completion. A synchronous Stop hook cannot wait forever for a record that Codex emits only after the hook returns. Choose and test the detached watcher's lifetime. Delivery is best effort: record the attempt before the shared transport call, save no payload outbox, and do not queue failed exports for later retry.
 
 Required state invariants:
 
 1. Key work by effective Codex home, actual thread/session, and turn identity. A transcript path alone is insufficient. Separate subagent thread identity from its parent session. Missing IDs must not fall back to a shared `unknown` turn.
-2. Persist candidate state and immutable evidence position safely. Duplicate/reordered hooks must converge. Re-read partial final JSONL lines after append, rotation, truncation, or restart. Treat growing EOF as incomplete evidence.
+2. Record session observation and attempt cursors under a short state lock. Coordinate repeated/reordered hooks and watcher startup/exit. Re-read partial final JSONL lines after append. On replacement or truncation, exclude earlier history rather than replaying already attempted turns. Treat growing EOF as incomplete evidence.
 3. Keep a candidate open through continuation Stop and later model/tool activity. Do not publish an immutable terminal span from the first Stop, a quiet interval alone, or the baseline parser's non-None return.
 4. Require observed final evidence before normal terminal export, including all available prompt, response, tools, usage, and recorded completion time. Keep model retries and tools attributed to their own turn and call identities.
-5. Lock/claim one terminal build per identity. Persist stable export IDs before retry so network ambiguity does not create a new trace each time. State the backend duplicate-delivery limit rather than claiming transport exactly-once.
-6. Define bounded behavior for permanently missing task_complete, interruption, model failure, and forced kill. Either keep an explicitly recoverable incomplete record or emit a separately specified incomplete/error result. Do not fabricate successful completion, usage, or a task duration. Any extra spans/status attributes require approved expectations distinct from exact baseline.
-7. Recheck trace enablement, cutoff, privacy, and backend configuration at recovery/export. Keep old turns ineligible after off/on. Expose bounded pending/failure diagnostics without content or credentials.
+5. Serialize observation per session and record each attempt before transport. Failed sends and process crashes can lose telemetry. Do not add payload replay, receipt collections, or a global recovery scheduler to satisfy duplicate-delivery tests.
+6. Bound the wait for missing task_complete, interruption, model failure, and forced kill. Export no completed span without valid completion evidence. Do not fabricate usage or task duration, or move incomplete data to the next turn.
+7. Recheck trace enablement, cutoff, privacy, and backend configuration before export. Store no prompt or tool content in watcher metadata. Keep diagnostics free of content and credentials.
 
 ## 5. Differential fixture and verification plan
 
@@ -188,9 +188,9 @@ Normalize only random trace/span IDs with a graph-preserving mapping, attribute 
 | Multiple model requests, retry/error/cancel, repeated total snapshots | Sum deltas once, observed zero preserved, unknown absent, optional cache-write/reasoning fields, noncached derivation |
 | Fractional start/end timestamps, integer task times, missing/late task_complete | Exact completed timing when present, no last-tool fallback mistaken for new terminal evidence |
 | Blocking/continuation Stop followed by more calls and a second Stop | No early terminal export; final response/usage includes continuation; exactly one terminal build |
-| Delayed file creation, partial last line, append after early callback, truncation, unreadable/missing/nonregular path | Bounded handling, later reconciliation, no blocking FIFO read, no cross-turn fallback |
-| Repeated/out-of-order callbacks, concurrent workers, crash before/after send, restart recovery | Claims/IDs persist, no duplicate terminal construction; acknowledge POST acceptance ambiguity |
-| Interrupt, model error, graceful exit, kill with no final hook | Explicit incomplete/recovery policy, no invented successful terminal result |
+| Delayed file creation, partial last line, append after early callback, truncation, unreadable/missing/nonregular path | Bounded session observation, no blocking FIFO read, no historical replay or cross-turn fallback |
+| Repeated/out-of-order callbacks, concurrent watchers, crash before/after send, failed HTTP | Session isolation and duplicate suppression; attempts precede transport; failed delivery is not replayed |
+| Interrupt, model error, graceful exit, kill with no final hook | Bounded wait, best-effort loss policy, no invented successful terminal result |
 | Image/PDF plus text and disabled-content sentinels | Baseline text-only boundary explicit; no accidental payload serialization or privacy leak |
 | Privacy flag matrix, trace off/on, malformed settings, export cutoff | No disabled content in spans/logs/debug/state; no old/undated export or orphan child |
 | Phoenix/AX env/config precedence, custom attributes, dry-run, failing HTTP | Exact shared routing/wire encoding/resource fields, secret-safe errors, bounded send/retry behavior |

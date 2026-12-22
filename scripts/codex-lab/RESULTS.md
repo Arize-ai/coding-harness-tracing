@@ -8,6 +8,12 @@ This report separates completed observations from planned checks. Linux evidence
 
 Final live ledger: exactly twelve started tasks, including four baseline tasks and eight candidate tasks. Eleven completed and one was deliberately interrupted. No further model task is authorized. All seven completed candidate turns passed same-rollout full OTLP reconstruction and actual Phoenix graph comparison against pinned main, with random IDs and irrelevant ordering only.
 
+## Snapshot provenance
+
+The observations below apply to the source snapshots recorded in each section. They predate the best-effort per-session watcher redesign in [DESIGN.md](DESIGN.md). References to global reconciliation, outboxes, saved retry identities, and explicit reconciliation commands describe that earlier implementation. They do not establish acceptance of the rewritten watcher.
+
+The executable lab smoke check exercises the legacy notify callback and OTLP transport. Validate the session watcher separately with synthetic delayed-completion, CLI, installed-wheel, privacy, and concurrency checks. The twelve-task live budget is exhausted, so new validation must not start model tasks.
+
 ## Completed observations
 
 ### Readiness without inference
