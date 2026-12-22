@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -73,8 +74,11 @@ def preflight_client_compatibility() -> None:
         "(npm install -g @openai/codex@latest), check `codex --version`, then run setup again. "
         "Existing tracing configuration was not changed."
     )
+    client = shutil.which(HARNESS_BIN)
+    if client is None:
+        raise NotRegistered(message)
     try:
-        result = subprocess.run([HARNESS_BIN, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        result = subprocess.run([client, "--version"], capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise NotRegistered(message) from None
     match = re.fullmatch(r"codex-cli ([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})\s*", result.stdout)

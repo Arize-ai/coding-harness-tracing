@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,6 +14,11 @@ import pytest
 
 from core.setup import NotRegistered
 from tracing.codex import install
+
+
+@pytest.fixture
+def client_on_path(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: "codex")
 
 
 @pytest.mark.parametrize(
@@ -30,7 +36,7 @@ from tracing.codex import install
     ],
 )
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_unsupported_client_preserves_every_file(tmp_path, monkeypatch, capsys, result, dry_run):
+def test_unsupported_client_preserves_every_file(tmp_path, monkeypatch, capsys, result, dry_run, client_on_path):
     home = tmp_path / "codex"
     home.mkdir()
     config = home / "config.toml"
@@ -56,11 +62,25 @@ def test_unsupported_client_preserves_every_file(tmp_path, monkeypatch, capsys, 
 
 
 @pytest.mark.parametrize("version", ["0.179.0", "0.180.0", "1.0.0"])
-def test_supported_client_passes_preflight(monkeypatch, version):
+def test_supported_client_passes_preflight(monkeypatch, version, client_on_path):
     monkeypatch.setattr(
         subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 0, f"codex-cli {version}\n"))
     )
     install.preflight_client_compatibility()
+
+
+@pytest.mark.parametrize("client", [None, r"C:\Program Files\nodejs\codex.cmd"])
+def test_preflight_uses_resolved_client_path(monkeypatch, client):
+    monkeypatch.setattr(shutil, "which", lambda name: client)
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, "codex-cli 0.179.0\n"))
+    monkeypatch.setattr(subprocess, "run", probe)
+    if client is None:
+        with pytest.raises(NotRegistered, match="Upgrade Codex"):
+            install.preflight_client_compatibility()
+        probe.assert_not_called()
+    else:
+        install.preflight_client_compatibility()
+        probe.assert_called_once_with([client, "--version"], capture_output=True, text=True, timeout=5, check=False)
 
 
 @pytest.mark.parametrize("sync", [False, True])
