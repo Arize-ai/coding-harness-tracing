@@ -46,7 +46,6 @@ EVENT_HOOKS: Dict[str, Dict[str, str]] = {
         "stop": "tracing.codex.hooks.lifecycle:main",
         "interrupt": "tracing.codex.hooks.lifecycle:main",
         "session-end": "tracing.codex.hooks.lifecycle:main",
-        "reconcile": "tracing.codex.hooks.lifecycle:reconcile_main",
         "worker": "tracing.codex.hooks.lifecycle:worker_main",
     },
     "copilot": {

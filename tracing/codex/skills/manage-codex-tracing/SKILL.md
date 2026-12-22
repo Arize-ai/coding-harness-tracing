@@ -300,6 +300,10 @@ Common issues and fixes:
 | Flat spans only (no children) | The real hooks haven't been trusted yet. Run `codex` → `/hooks` and approve the `arize-harness hook codex` entries. |
 | User ID not appearing on spans | Set `ARIZE_USER_ID` in `~/.arize/harness/settings/codex.json` or export before running Codex |
 
-## Lifecycle reconciliation scope
+## Lifecycle watcher scope
 
-The lifecycle reconciliation runtime covers main-thread turns only. Codex subagents share the root session ID but use separate transcripts. Inputs with a nonempty `agent_id` are ignored before queuing lifecycle work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+Lifecycle observers start a bounded watcher for one main-thread session. The watcher waits for the exact matching, newline-complete `task_complete` rollout record before exporting the LLM span and TOOL children. Stop and Interrupt alone do not close a turn. Watchers stop after completion or a 30-second cooperative deadline. A delayed terminal with no later lifecycle event can be lost.
+
+Delivery is best effort. The attempt cursor advances before transport. Failed or interrupted sends are not replayed on later hooks or process restarts. There is no delivery queue or global recovery command. With tracing disabled, observers do not spawn watchers or record new observations. Watchers refresh tracing and privacy settings before sending.
+
+Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.

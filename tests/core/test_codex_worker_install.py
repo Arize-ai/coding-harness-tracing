@@ -120,8 +120,9 @@ def test_installed_worker_ignores_project_shadow_packages(wheel_dir, tmp_path, p
             capture_output=True,
             timeout=20,
         )
-        with FileLock(state / "worker.lock", timeout=5, break_on_timeout=False):
-            pass
+        for lock in (state / "locks").glob("*.worker.lock"):
+            with FileLock(lock, timeout=5, break_on_timeout=False):
+                pass
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)

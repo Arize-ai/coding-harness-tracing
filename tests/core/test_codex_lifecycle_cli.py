@@ -21,7 +21,6 @@ from tests.core.test_cli import _modules_loaded_by, _other_harness_modules
         ("stop", "main"),
         ("interrupt", "main"),
         ("session-end", "main"),
-        ("reconcile", "reconcile_main"),
         ("worker", "worker_main"),
     ],
 )

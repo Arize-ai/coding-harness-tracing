@@ -113,21 +113,19 @@ Then check:
 
 Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
 
-## Lifecycle reconciliation runtime
+## Lifecycle watchers
 
-The lifecycle runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and durably queues reconciliation. The bounded detached worker exports the root LLM span and TOOL children only after the matching complete `task_complete` rollout record.
+The runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and requests a detached watcher for that session only. The watcher exports the root LLM span and TOOL children only after the exact matching, newline-complete `task_complete` record. A Stop or Interrupt event alone does not close a turn.
 
-Hints contain only session and turn identities, the rollout path, and ownership metadata. The runtime writes each hint before requesting the coordinator lock. If that lock times out, the hint is retained for an active worker, a later hook, or explicit reconciliation. A retained hint does not guarantee a worker is running. A failed intake write logs that the hint could not be queued.
+Each watcher runs for at most 30 seconds, with cooperative checks between rollout scans and exports. A current scan or transport call can exceed that budget. After the requested completed turn has been attempted and no newer hinted or observed turn needs attention, the watcher exits. There is no successor process. If the terminal record arrives after timeout, another lifecycle event is needed to start a watcher. With no later event, telemetry can be lost.
 
-Each hook invocation and worker pass merges at most 32 retained hints. A worker checks its time budget before each merge and retains the rest. If intake is pending at worker expiry, it requests a successor. Incomplete turns that were already visited do not by themselves start a successor.
+Delivery is best effort. The runtime saves a session byte cursor and last attempted turn before transport. Failed sends and interrupted attempts are not retried on later hooks or process restarts. No payload outbox, hint queue, per-turn receipt collection, or global recovery command exists. Session metadata contains identities, paths and adoption/cursor information, not prompt or span content.
 
-With `ARIZE_TRACE_ENABLED=false`, hooks retain metadata but do not start workers. An existing worker refreshes settings and exits without polling rollouts, after applying stricter privacy settings to pending payloads. Re-enable tracing and run reconciliation to recover retained work. Installed Python workers use isolated startup, so the project directory and `PYTHONPATH` do not affect worker imports.
+With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers or save new observations. Running watchers refresh settings and stop before the next rollout scan. The runtime checks tracing and privacy settings again before building and sending spans. Installed Python watchers use isolated startup, so the project directory and `PYTHONPATH` cannot change worker imports.
 
-Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before queuing work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+Coverage is main-thread only. Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
 
-The first lifecycle hook records a fixed ownership boundary for each session. Resuming a session does not import earlier notify-era turns. Explicit lifecycle turn hints and queued outbox work remain recoverable. A turn active at adoption is eligible when its terminal record arrives later. When the rollout is unavailable or replaced, automatic discovery requires a valid record timestamp at or after adoption. Use a turn-specific lifecycle hint to recover a turn with an older or missing timestamp.
-
-Run `arize-harness hook codex reconcile` to retry pending work. Retry payloads retain their span IDs. A lost acknowledgement can cause another send after backend acceptance. Recovery after a process kill requires a later invocation or an external scheduler. Setup in this change still registers the existing notify exporter. Lifecycle registration and Codex hook approval are separate steps.
+The first hook records an adoption boundary. A first Stop can capture its explicit current turn even when its terminal record is already on disk. Automatic discovery excludes earlier history and includes turns that complete after adoption. For a delayed rollout, discovery requires a terminal timestamp at or after adoption, unless the explicit current hint matches. Later hints do not rewind a cursor through rejected history. A changed or replaced rollout starts a fresh observation boundary and can lose uncertain intervening turns. Old scheduler metadata is preserved but not used for delivery.
 
 ## Troubleshooting
 

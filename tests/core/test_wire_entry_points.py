@@ -56,7 +56,6 @@ EXPECTED_HARNESS_ENTRY_POINTS = {
     "arize-hook-codex-stop": "tracing.codex.hooks.lifecycle:main",
     "arize-hook-codex-interrupt": "tracing.codex.hooks.lifecycle:main",
     "arize-hook-codex-session-end": "tracing.codex.hooks.lifecycle:main",
-    "arize-hook-codex-reconcile": "tracing.codex.hooks.lifecycle:reconcile_main",
     "arize-hook-codex-worker": "tracing.codex.hooks.lifecycle:worker_main",
     # Copilot hooks
     "arize-hook-copilot-session-start": "tracing.copilot.hooks.handlers:session_start",
