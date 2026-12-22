@@ -417,6 +417,114 @@ class _PassBudget:
         return True
 
 
+@dataclass(frozen=True)
+class _TurnSelection:
+    session_id: str
+    rollout_path: Path | None
+    scan: _Scan | None
+    turn_ids: list[str]
+    timestamp_required: set[str]
+    adopted_at_ms: float
+
+
+def _select_turns(root: Path, entry: dict, namespace: str) -> _TurnSelection:
+    """Combine owned hints, durable outboxes and eligible scan discoveries fairly."""
+    session_id = entry["session_id"]
+    path_value = entry.get("rollout_path")
+    path = (
+        Path(path_value)
+        if path_value
+        else handlers._find_rollout_file(session_id, sessions_root=Path(entry["codex_home"]) / "sessions")
+    )
+    scan = (
+        _scan(path, session_id, root / "scans" / f"{namespace}.json", entry["adoption"]) if path is not None else None
+    )
+    requested = {_identity(turn) for turn in entry.get("turn_ids", [])}
+    for saved in (root / "turns" / namespace).glob("*.json"):
+        requested.add(_identity(_read(saved).get("turn_id")))
+    requested.discard("")
+    timestamp_required: set[str] = set()
+    if entry.get("scan_session") and scan is not None:
+        timestamp_required = scan.tentative - scan.owned - requested
+        requested.update(scan.owned | scan.tentative)
+    cursor = _identity(_read(root / "scans" / f"{namespace}.turns.json").get("turn_id"))
+    ordered = sorted(requested)
+    ordered = [turn for turn in ordered if turn > cursor] + [turn for turn in ordered if turn <= cursor]
+    return _TurnSelection(session_id, path, scan, ordered, timestamp_required, entry["adoption"]["observed_at_ms"])
+
+
+@dataclass(frozen=True)
+class _PreparedOutbox:
+    outbox: dict | None = None
+    unresolved: bool = False
+
+
+def _persist_outbox_policy(path: Path, outbox: dict) -> None:
+    """Apply privacy tightening before persisting or retrying a captured payload."""
+    previous = outbox.get("privacy", {})
+    outbox["payload"] = _redact_outbox(outbox["payload"], previous)
+    outbox["privacy"] = {key: previous.get(key, True) and value for key, value in _privacy().items()}
+    _write(path, outbox)
+
+
+def _prepare_outbox(
+    outbox_path: Path, turn_id: str, selection: _TurnSelection, environment: _Environment
+) -> _PreparedOutbox:
+    """Validate terminal ownership, refresh privacy, and durably prepare one payload."""
+    outbox = _read(outbox_path)
+    if outbox.get("status") == "sent":
+        return _PreparedOutbox()
+    scan = selection.scan
+    if outbox.get("status") == "waiting":
+        if scan is not None and outbox.get("signature") == scan.signature:
+            return _PreparedOutbox(unresolved=True)
+        outbox = {}
+    path = selection.rollout_path
+    if not outbox and (scan is None or turn_id not in scan.completed or path is None):
+        return _PreparedOutbox(unresolved=True)
+    environment.refresh()
+    if outbox:
+        _persist_outbox_policy(outbox_path, outbox)
+    if not env.trace_enabled("codex"):
+        return _PreparedOutbox(unresolved=True)
+    if not outbox:
+        assert path is not None
+        turn = handlers._extract_turn_from_rollout(path, turn_id, completed_only=True, session_id=selection.session_id)
+        if turn is None:
+            if scan is not None and turn_id not in selection.timestamp_required:
+                _write(outbox_path, {"status": "waiting", "turn_id": turn_id, "signature": scan.signature})
+            return _PreparedOutbox(unresolved=True)
+        if turn_id in selection.timestamp_required:
+            terminal_ms = turn["terminal_event_ms"]
+            if terminal_ms is None or terminal_ms < selection.adopted_at_ms:
+                return _PreparedOutbox()
+        outbox = {
+            "status": "pending",
+            "turn_id": turn_id,
+            "privacy": _privacy(),
+            "payload": handlers._build_turn_payload(selection.session_id, turn_id, turn),
+        }
+    _persist_outbox_policy(outbox_path, outbox)
+    return _PreparedOutbox(outbox)
+
+
+def _deliver_outbox(root: Path, outbox_path: Path, outbox: dict, cursor_path: Path, budget: _PassBudget) -> bool:
+    """Return whether delivery remains unresolved, retaining IDs until acknowledged."""
+    if not budget.claim_export():
+        return True
+    # Advance before transport so a crash or transport exception also leaves a
+    # fair starting point for the next reconciler, rather than a failing prefix.
+    turn_id = outbox["turn_id"]
+    _write(cursor_path, {"turn_id": turn_id})
+    with _transport(root):
+        with _coordinator(root):
+            installation_enabled = _read(root / "control.json").get("installation_enabled", True)
+        if installation_enabled and send_span_to_backend(outbox["payload"]):
+            _write(outbox_path, {"status": "sent", "turn_id": turn_id})
+            return False
+    return True
+
+
 def _reconcile_session(root: Path, entry: dict, environment: _Environment, budget: _PassBudget) -> bool:
     """Return whether this session has incomplete or unacknowledged requested work."""
     session_id = _identity(entry.get("session_id"))
@@ -433,95 +541,17 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
                 entry = _read(entry_path)
                 _ensure_adoption(root, namespace, entry)
                 _write(entry_path, entry)
-        path_value = entry.get("rollout_path")
-        path = (
-            Path(path_value)
-            if path_value
-            else handlers._find_rollout_file(session_id, sessions_root=Path(codex_home) / "sessions")
-        )
-        scan = (
-            _scan(path, session_id, root / "scans" / f"{namespace}.json", entry["adoption"])
-            if path is not None
-            else None
-        )
-        started, completed = (scan.started, scan.completed) if scan is not None else (set(), set())
-        requested = set(entry.get("turn_ids", []))
-        outbox_directory = root / "turns" / namespace
-        for saved in outbox_directory.glob("*.json"):
-            saved_turn = _identity(_read(saved).get("turn_id"))
-            if saved_turn:
-                requested.add(saved_turn)
-        timestamp_required: set[str] = set()
-        if entry.get("scan_session") and scan is not None:
-            timestamp_required = scan.tentative - scan.owned - requested
-            requested.update(scan.owned | scan.tentative)
-        unresolved = scan.pending if scan is not None else True
-        # Persist the last attempted turn under this session's lock. A failed
-        # prefix must not consume every later pass's export allowance.
+        selection = _select_turns(root, entry, namespace)
+        unresolved = selection.scan.pending if selection.scan is not None else True
         cursor_path = root / "scans" / f"{namespace}.turns.json"
-        cursor = _identity(_read(cursor_path).get("turn_id"))
-        ordered = sorted(requested)
-        ordered = [turn for turn in ordered if turn > cursor] + [turn for turn in ordered if turn <= cursor]
-        for turn_id in ordered:
+        for turn_id in selection.turn_ids:
             if budget.exhausted():
                 return True
-            if not _identity(turn_id):
-                continue
-            outbox_path = outbox_directory / f"{_key(turn_id)}.json"
-            outbox = _read(outbox_path)
-            if outbox.get("status") == "sent":
-                continue
-            if outbox.get("status") == "waiting":
-                if scan is not None and outbox.get("signature") == scan.signature:
-                    unresolved = True
-                    continue
-                outbox = {}
-            if not outbox and (turn_id not in completed or path is None):
-                unresolved = True
-                continue
-            environment.refresh()
-            if outbox:
-                previous = outbox.get("privacy", {})
-                outbox["payload"] = _redact_outbox(outbox["payload"], previous)
-                outbox["privacy"] = {key: previous.get(key, True) and value for key, value in _privacy().items()}
-                _write(outbox_path, outbox)
-            if not env.trace_enabled("codex"):
-                unresolved = True
-                continue
-            if not outbox:
-                assert path is not None
-                turn = handlers._extract_turn_from_rollout(path, turn_id, completed_only=True, session_id=session_id)
-                if turn is None:
-                    if scan is not None and turn_id not in timestamp_required:
-                        _write(outbox_path, {"status": "waiting", "turn_id": turn_id, "signature": scan.signature})
-                    unresolved = True
-                    continue
-                if turn_id in timestamp_required:
-                    terminal_ms = turn["terminal_event_ms"]
-                    if terminal_ms is None or terminal_ms < entry["adoption"]["observed_at_ms"]:
-                        continue
-                outbox = {
-                    "status": "pending",
-                    "turn_id": turn_id,
-                    "privacy": _privacy(),
-                    "payload": handlers._build_turn_payload(session_id, turn_id, turn),
-                }
-            previous = outbox.get("privacy", {})
-            outbox["payload"] = _redact_outbox(outbox["payload"], previous)
-            outbox["privacy"] = {key: previous.get(key, True) and value for key, value in _privacy().items()}
-            _write(outbox_path, outbox)
-            if not budget.claim_export():
-                return True
-            # Advance before transport so a crash or transport exception also
-            # leaves a fair starting point for the next reconciler.
-            _write(cursor_path, {"turn_id": turn_id})
-            with _transport(root):
-                with _coordinator(root):
-                    installation_enabled = _read(root / "control.json").get("installation_enabled", True)
-                if installation_enabled and send_span_to_backend(outbox["payload"]):
-                    _write(outbox_path, {"status": "sent", "turn_id": turn_id})
-                else:
-                    unresolved = True
+            outbox_path = root / "turns" / namespace / f"{_key(turn_id)}.json"
+            prepared = _prepare_outbox(outbox_path, turn_id, selection, environment)
+            unresolved = prepared.unresolved or unresolved
+            if prepared.outbox is not None:
+                unresolved = _deliver_outbox(root, outbox_path, prepared.outbox, cursor_path, budget) or unresolved
         return unresolved
 
 
