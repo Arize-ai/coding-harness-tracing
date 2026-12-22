@@ -1299,6 +1299,28 @@ _DEDICATED_TOOL_NAMES = frozenset(
 )
 
 
+def _post_tool_output(input_json: dict) -> str:
+    """Return the tool result text from a postToolUse payload.
+
+    Cursor sends it as ``tool_output``, a JSON string such as
+    ``{"output": "...", "exitCode": 0}``. Anything that isn't a JSON object
+    with an ``output`` key is returned as it came.
+    """
+    raw = _jq_str(input_json, "tool_output")
+    if not raw:
+        return _jq_str(input_json, "result", "output", "response", "stdout")
+    try:
+        result = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if not isinstance(result, dict) or "output" not in result:
+        return raw
+    output = result["output"]
+    if output is None:
+        return ""
+    return output if isinstance(output, str) else json.dumps(output)
+
+
 def _handle_post_tool_use(input_json, conversation_id, gen_id, trace_id, now_ms):
     """TOOL span for Cursor CLI postToolUse event."""
     tool_name = _jq_str(input_json, "tool_name", "toolName", "name", "tool")
@@ -1312,7 +1334,7 @@ def _handle_post_tool_use(input_json, conversation_id, gen_id, trace_id, now_ms)
     resolved_trace, parent, _, _ = _resolve_turn(conversation_id, gen_id, trace_id, now_ms)
 
     tool_input = _jq_str(input_json, "tool_input", "toolInput", "input", "arguments", "args")
-    output = _jq_str(input_json, "result", "output", "response", "stdout")
+    output = _post_tool_output(input_json)
 
     tool_input = redact_content(env.log_tool_content, tool_input)
     output = redact_content(env.log_tool_content, output)

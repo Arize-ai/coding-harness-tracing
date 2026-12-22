@@ -1662,6 +1662,42 @@ class TestHandlePostToolUse:
         # tool_input comes from the standard extraction keys
         assert attrs["output.value"]["stringValue"] == "total 40\ndrwxr-xr-x ..."
 
+    @pytest.mark.parametrize(
+        ("tool_output", "expected"),
+        [
+            pytest.param('{"output": "src/a.py\\n", "exitCode": 0}', "src/a.py\n", id="json-with-output"),
+            pytest.param('{"output": ["a.py", "b.py"]}', '["a.py", "b.py"]', id="json-with-non-string-output"),
+            pytest.param('{"matches": 3}', '{"matches": 3}', id="json-without-output"),
+            pytest.param("[1, 2]", "[1, 2]", id="json-not-an-object"),
+            pytest.param("found 2 files", "found 2 files", id="plain-text"),
+            pytest.param('{"output": "cut o', '{"output": "cut o', id="malformed-json"),
+            pytest.param('{"output": "", "exitCode": 0}', None, id="empty-output"),
+        ],
+    )
+    def test_post_tool_use_reads_tool_output(self, captured_spans, monkeypatch, tool_output, expected):
+        """Cursor sends the result as tool_output, usually a JSON string wrapping the text."""
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        with (
+            mock.patch("tracing.cursor.hooks.handlers.get_timestamp_ms", return_value=3000),
+            mock.patch("tracing.cursor.hooks.handlers.gen_root_span_get", return_value=""),
+        ):
+            _dispatch(
+                "postToolUse",
+                {
+                    "conversation_id": "c1",
+                    "generation_id": "g1",
+                    "tool_name": "Grep",
+                    "tool_input": {"pattern": "foo"},
+                    "tool_output": tool_output,
+                },
+            )
+
+        attrs = {
+            a["key"]: a["value"]
+            for a in captured_spans[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+        }
+        assert attrs.get("output.value", {}).get("stringValue") == expected
+
     def test_post_tool_use_missing_fields_omitted(self, captured_spans, monkeypatch):
         """Missing optional fields are omitted from attributes."""
         monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
