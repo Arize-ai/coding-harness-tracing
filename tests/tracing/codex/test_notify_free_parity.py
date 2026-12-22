@@ -1027,3 +1027,40 @@ def test_real_hook_invalid_json_does_not_echo_sensitive_values(processes):
     assert child.returncode == 0
     assert stdout == b""
     assert secret.encode() not in stderr
+
+
+def test_65_settled_sessions_exit_after_one_cycle_retaining_receipts(runtime, monkeypatch):
+    state, path, sent = runtime
+    for index in range(65):
+        session_id = f"session-{index}"
+        rollout = path.with_name(f"rollout-{index}.jsonl")
+        write_rollout(rollout, turn_records(), session_id=session_id)
+        lifecycle.handle_lifecycle_event(hint(rollout, session_id=session_id))
+    for _ in range(12):
+        reconcile(state)
+    assert len(sent) == 65
+    roots = [spans(payload)[0] for payload in sent]
+    assert len({span["traceId"] for span in roots}) == 65
+    for payload in sent:
+        parent, child = spans(payload)
+        assert child["parentSpanId"] == parent["spanId"]
+        assert child["traceId"] == parent["traceId"]
+    receipts = {file: file.read_bytes() for file in (state / "turns").rglob("*.json")}
+    assert len(receipts) == 65
+    assert all(json.loads(data)["status"] == "sent" for data in receipts.values())
+    visited = []
+    original = lifecycle._reconcile_session
+
+    def observe(root, entry, environment, budget):
+        visited.append(entry["session_id"])
+        return original(root, entry, environment, budget)
+
+    clock = [0.0]
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(lifecycle, "_reconcile_session", observe)
+    lifecycle.reconcile_pending(state_root=state, timeout_seconds=1)
+    assert len(visited) == len(set(visited)) == 65
+    assert clock[0] < 1
+    assert len(sent) == 65
+    assert all(file.read_bytes() == data for file, data in receipts.items())

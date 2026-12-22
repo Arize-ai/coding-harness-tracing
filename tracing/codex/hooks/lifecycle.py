@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -523,25 +524,32 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
             lifetime.__enter__()
         except TimeoutError:
             return
+        covered_generation = _generation(root)
     environment = _Environment()
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     released = False
+    cycle_generation: int | None = None
+    remaining: deque[Path] = deque()
+    unresolved = False
     try:
         while True:
             with _coordinator(root):
                 generation = _generation(root)
-                cursor = _read(root / "control.json").get("session_cursor", "")
-            entries = sorted((root / "sessions").glob("*.json"))
-            entries = [path for path in entries if path.name > cursor] + [
-                path for path in entries if path.name <= cursor
-            ]
-            unresolved = False
+                if cycle_generation != generation or not remaining:
+                    cycle_generation = generation
+                    cursor = _read(root / "control.json").get("session_cursor", "")
+                    entries = sorted((root / "sessions").glob("*.json"))
+                    remaining = deque(
+                        [path for path in entries if path.name > cursor]
+                        + [path for path in entries if path.name <= cursor]
+                    )
+                    unresolved = False
             budget = _PassBudget(deadline if timeout_seconds > 0 else None, _MAX_EXPORTS_PER_PASS)
             last_entry = None
-            for index, entry_path in enumerate(entries):
-                if index >= _MAX_SESSIONS_PER_PASS or budget.exhausted():
-                    unresolved = True
+            for _ in range(_MAX_SESSIONS_PER_PASS):
+                if not remaining or budget.exhausted():
                     break
+                entry_path = remaining.popleft()
                 last_entry = entry_path.name
                 try:
                     unresolved = _reconcile_session(root, _read(entry_path), environment, budget) or unresolved
@@ -553,13 +561,19 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                     control = _read(root / "control.json")
                     control["session_cursor"] = last_entry
                     _write(root / "control.json", control)
+                current_generation = _generation(root)
+                cycle_complete = not remaining and cycle_generation == current_generation
+                if cycle_complete:
+                    covered_generation = current_generation
                 expired = time.monotonic() >= deadline
                 disabled = not _read(root / "control.json").get("installation_enabled", True)
-                if expired or disabled or (not unresolved and generation == _generation(root)):
-                    # Release before coordinator unlock so a concurrent hook cannot
-                    # enqueue into a worker's final empty-check/exit window.
+                if expired or disabled or (cycle_complete and not unresolved):
+                    # Keep final generation check, lifetime release and any handoff
+                    # atomic against enqueue. Visited retries do not chain workers.
                     lifetime.__exit__(None, None, None)
                     released = True
+                    if expired and not disabled and current_generation != covered_generation:
+                        _start_worker(root)
                     return
             time.sleep(min(_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
     finally:

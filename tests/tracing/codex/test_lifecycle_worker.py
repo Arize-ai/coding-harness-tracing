@@ -1,0 +1,182 @@
+"""Deterministic scan-cycle, enqueue generation, and worker exit checks."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+import pytest
+
+from tracing.codex.hooks import lifecycle
+
+
+@pytest.fixture
+def worker(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    lifecycle._prepare(root)
+    for index in range(65):
+        lifecycle._write(root / "sessions" / f"{index:03}.json", {"session_id": str(index)})
+    clock = [0.0]
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    return root, clock
+
+
+def test_full_cycle_of_65_settled_sessions_exits_without_deadline_scanning(worker, monkeypatch):
+    root, clock = worker
+    visited = []
+    monkeypatch.setattr(
+        lifecycle, "_reconcile_session", lambda root, entry, env, budget: visited.append(entry["session_id"]) or False
+    )
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert Counter(visited) == Counter(str(index) for index in range(65))
+    assert clock[0] < 1
+    assert len(list((root / "sessions").glob("*.json"))) == 65
+
+
+@pytest.mark.parametrize("pending_index", [0, 33, 64])
+def test_unresolved_work_on_each_page_prevents_false_quiet_exit(worker, monkeypatch, pending_index):
+    root, clock = worker
+    visited = []
+
+    def reconcile(root, entry, environment, budget):
+        visited.append(int(entry["session_id"]))
+        # Pending once, then settled on the second complete cycle.
+        return int(entry["session_id"]) == pending_index and visited.count(pending_index) == 1
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=2)
+    assert Counter(visited) == Counter({index: 2 for index in range(65)})
+    assert clock[0] < 2
+
+
+def test_generation_change_invalidates_quiet_cycle_and_visits_new_session(worker, monkeypatch):
+    root, clock = worker
+    visited = []
+
+    def reconcile(root, entry, environment, budget):
+        visited.append(entry["session_id"])
+        if len(visited) == 40:
+            with lifecycle._coordinator(root):
+                lifecycle._write(root / "sessions" / "new.json", {"session_id": "new"})
+                lifecycle._write(root / "control.json", {"generation": 1})
+        return False
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=2)
+    assert "new" in visited
+    # A stable generation must cover every entry, including entries before the change.
+    assert all(visited.count(str(index)) >= 2 for index in range(32))
+    assert clock[0] < 2
+    assert len(visited) <= 130
+
+
+def test_budget_exhaustion_preserves_unvisited_session_fairness(worker, monkeypatch):
+    root, clock = worker
+    visited = []
+
+    def reconcile(root, entry, environment, budget):
+        visited.append(int(entry["session_id"]))
+        if len(visited) <= 16:
+            assert budget.claim_export()
+            return True
+        return False
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=2)
+    assert set(visited) == set(range(65))
+    assert visited[:16] == list(range(16))
+    assert clock[0] < 2
+
+
+def test_deadline_hands_off_only_unvisited_concurrent_generation(worker, monkeypatch):
+    root, clock = worker
+    requested = []
+
+    def reconcile(root, entry, environment, budget):
+        # An enqueue races after the worker loaded this session's old state.
+        with lifecycle._coordinator(root):
+            control = lifecycle._read(root / "control.json")
+            control["generation"] = control.get("generation", 0) + 1
+            lifecycle._write(root / "control.json", control)
+        clock[0] = 2
+        return True
+
+    def successor(root):
+        # Lifetime is already released, coordinator is still held.
+        with lifecycle._lifetime(root):
+            requested.append(lifecycle._generation(root))
+        with pytest.raises(TimeoutError):
+            with lifecycle._coordinator(root):
+                pass
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", successor)
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert requested == [1]
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_deadline_does_not_chain_preexisting_pending_or_disabled_work(worker, monkeypatch, disabled):
+    root, clock = worker
+    requested = []
+    lifecycle._write(root / "control.json", {"generation": 1, "installation_enabled": not disabled})
+
+    def reconcile(root, entry, environment, budget):
+        clock[0] = 2
+        return True
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert requested == []
+
+
+def test_new_generation_fully_visited_but_pending_does_not_chain(worker, monkeypatch):
+    root, clock = worker
+    requested = []
+    visited = []
+
+    def reconcile(root, entry, environment, budget):
+        visited.append(entry["session_id"])
+        if len(visited) == 1:
+            with lifecycle._coordinator(root):
+                lifecycle._write(root / "control.json", {"generation": 1})
+        if len(visited) == 97:  # First page, then all 65 at the new generation.
+            clock[0] = 2
+        return True
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert len(visited) == 97
+    assert requested == []
+
+
+def test_disabled_concurrent_generation_has_no_successor(worker, monkeypatch):
+    root, clock = worker
+    requested = []
+
+    def reconcile(root, entry, environment, budget):
+        with lifecycle._coordinator(root):
+            lifecycle._write(root / "control.json", {"generation": 1, "installation_enabled": False})
+        clock[0] = 2
+        return True
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert requested == []
+
+
+def test_failed_existing_work_does_not_chain_workers(worker, monkeypatch):
+    root, clock = worker
+    requested = []
+
+    def reconcile(root, entry, environment, budget):
+        clock[0] = 2
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert requested == []
