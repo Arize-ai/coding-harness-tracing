@@ -91,7 +91,7 @@ install.bat uninstall codex
 | Hook config file | `~/.codex/hooks.json` or `$CODEX_HOME/hooks.json` |
 | Hook events | `SessionStart`, `UserPromptSubmit`, `Stop`, `Interrupt`, `SessionEnd` |
 | Env override file | `~/.arize/harness/settings/codex.json` (`env` block) |
-| State directory | `~/.arize/harness/state/codex/lifecycle/` (pending work and durable export state) |
+| State directory | `~/.arize/harness/state/codex/lifecycle/` (session cursors and locks) |
 | Log file | `~/.arize/harness/logs/codex.log` |
 
 ## Trust prompt
@@ -105,23 +105,21 @@ Until approval, this installation does not collect lifecycle events. There is no
 
 Arize managed setup can distribute and reconcile this registration. It does not make user hooks policy-trusted in Codex. Administrators must use the supported Codex managed-hook policy separately if they require that behavior.
 
-## Completion and recovery
+## Completion and delivery
 
-The short hooks enqueue reconciliation. A bounded detached worker reads the session rollout and builds the root LLM span plus TOOL children after the exact turn's durable `task_complete` record. Stop can occur before that record and can request continuation, so Stop alone does not close the trace. Response, tools, token usage, and timing come from the completed rollout, not from a partial Stop payload.
+The hooks start a bounded watcher for the current Codex session. The watcher reads that session's rollout and builds the root LLM span plus TOOL children after the exact turn's newline-complete `task_complete` record. Stop can occur before that record and can request continuation, so Stop alone does not close the trace. Response, tools, token usage, and timing come from the completed rollout, not from a partial Stop payload.
 
-Hints contain only session and turn identities, the rollout path, and ownership metadata. The runtime writes each hint before requesting the coordinator lock. If that lock times out, the hint is retained for an active worker, a later hook, or explicit reconciliation. A retained hint does not guarantee a worker is running. A failed intake write logs that the hint could not be queued.
+Each watcher polls for up to 30 seconds. A later lifecycle event can start another watcher for the session. Session cursors and locks prevent overlapping exports. The watcher does not scan other sessions or start successor workers.
 
-Each hook invocation and worker pass merges at most 32 retained hints. A worker checks its time budget before each merge and retains the rest. If intake is pending at worker expiry, it requests a successor. Incomplete turns that were already visited do not by themselves start a successor.
+Delivery is best effort. The watcher records an export attempt before sending through the shared OTLP transport. Failed exports are not queued for later retries. A timeout or process failure can lose a turn. Session metadata contains identities, the rollout location, and cursor positions, not saved span payloads.
 
-With `ARIZE_TRACE_ENABLED=false`, hooks retain metadata but do not start workers. An existing worker refreshes settings and exits without polling rollouts, after applying stricter privacy settings to pending payloads. Re-enable tracing and run reconciliation to recover retained work. Installed Python workers use isolated startup, so the project directory and `PYTHONPATH` do not affect worker imports.
+With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers. Running watchers refresh settings and stop before export when tracing is disabled. Installed Python watchers use isolated startup, so the project directory and `PYTHONPATH` do not affect their imports.
 
-Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before queuing work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before changing main-thread state. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
 
-The first lifecycle hook records a fixed ownership boundary for each session. Resuming a session does not import earlier notify-era turns. Explicit lifecycle turn hints and queued outbox work are recoverable. A turn active at adoption is eligible when its terminal record arrives later. When the rollout is unavailable or replaced, automatic discovery requires a valid record timestamp at or after adoption. Use a turn-specific lifecycle hint to recover a turn with an older or missing timestamp.
+The first lifecycle hook records where observation begins for the session. Resuming a session does not import earlier notify-era turns. A turn already in progress can be exported when it later completes.
 
-Pending work survives a worker timeout. A later trusted event or `arize-harness hook codex reconcile` retries it. If the process is killed and no later invocation occurs, delivery requires an external scheduler. A lost export acknowledgement can cause a retry after server acceptance. Stable span identities do not establish transport exactly-once delivery.
-
-Setup and uninstall serialize their complete configuration operations. Malformed `hooks.json` or `config.toml` stops the operation before configuration writes. A failed configuration update restores the prior registration and backend settings. Uninstall removes owned entries, preserves changed or unrelated entries, and leaves pending state and lock files intact.
+Setup and uninstall serialize their complete configuration operations. Malformed `hooks.json` or `config.toml` stops the operation before configuration writes. A failed configuration update restores the prior registration and backend settings. Uninstall removes owned entries, preserves changed or unrelated entries, and leaves session metadata and lock files intact.
 
 ## Verifying tracing
 
@@ -134,7 +132,7 @@ codex exec "explain what this file does" path/to/file.py
 Then check:
 
 - Hook activity in `~/.arize/harness/logs/codex.log`.
-- Pending work and export state in `~/.arize/harness/state/codex/lifecycle/`.
+- Session metadata in `~/.arize/harness/state/codex/lifecycle/`.
 - Spans appear in your configured project in Arize AX or Phoenix.
 
 Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
@@ -145,4 +143,4 @@ Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true
 
 **No spans appear.** Check `arize-harness status` for the tracing line. Check `~/.arize/harness/logs/codex.log` for backend/auth errors. Confirm the hooks are trusted via `/hooks`.
 
-**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`; it applies from the next event. Full uninstall: `./install.sh uninstall codex`.
+**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`. Hooks and active watchers read this setting before export. Full uninstall: `./install.sh uninstall codex`.
