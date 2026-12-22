@@ -255,7 +255,6 @@ def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
         stream.seek(offset)
         consumed = 0
         while consumed < _SCAN_BYTES:
-            before = dict(cursor)
             start = stream.tell()
             limit = min(_SCAN_LINE_BYTES, _SCAN_BYTES - consumed)
             line = stream.readline(limit)
@@ -314,9 +313,9 @@ def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
                 ownership_boundary=entry["adoption"],
             )
             if turn is None:
-                # Extraction can wait for a delayed trailing UTF-8 line.
-                cursor = before
-                cursor["offset"] = start
+                # Keep forward progress past a rejected complete record. Partial
+                # lines are retained above, before extraction. Return to the
+                # watcher deadline check before validating another candidate.
                 break
             if turn["terminal_end_offset"] <= start or not _owned(turn, candidate, entry):
                 continue
