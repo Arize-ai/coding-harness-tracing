@@ -370,6 +370,7 @@ def fake_installers(monkeypatch, tmp_path):
     monkeypatch.setattr(commands, "migrate_yaml_config", lambda: False)
     monkeypatch.setattr(commands, "load_config", lambda: {})
     monkeypatch.setattr(commands, "preflight_backend_replacement", lambda key, quiet=False: None)
+    monkeypatch.setattr(commands, "_preflight_clients", lambda keys: True)
     return calls
 
 
