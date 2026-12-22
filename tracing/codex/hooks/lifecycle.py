@@ -311,11 +311,9 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
                     # A large terminal can include an arbitrarily long response.
                     # Do not drop it permanently because discovery is chunked.
                     if current_turn:
-                        if current_turn not in completed and same_history and offset > boundary_offset:
-                            owned.add(current_turn)
-                        elif current_turn not in completed and not same_history:
-                            tentative.add(current_turn)
                         completed.add(current_turn)
+                        if not same_history or offset > boundary_offset:
+                            tentative.add(current_turn)
                     skipping = False
                     continue
                 try:
@@ -423,8 +421,10 @@ class _TurnSelection:
     rollout_path: Path | None
     scan: _Scan | None
     turn_ids: list[str]
-    timestamp_required: set[str]
-    adopted_at_ms: float
+    terminal_check_required: set[str]
+    adoption: dict
+    rejections_path: Path
+    rejections: dict
 
 
 def _select_turns(root: Path, entry: dict, namespace: str) -> _TurnSelection:
@@ -443,14 +443,21 @@ def _select_turns(root: Path, entry: dict, namespace: str) -> _TurnSelection:
     for saved in (root / "turns" / namespace).glob("*.json"):
         requested.add(_identity(_read(saved).get("turn_id")))
     requested.discard("")
-    timestamp_required: set[str] = set()
+    terminal_check_required: set[str] = set()
+    rejections_path = root / "scans" / f"{namespace}.excluded.json"
+    rejections = _read(rejections_path)
+    if scan is not None and rejections.get("signature") != scan.signature:
+        rejections = {"signature": scan.signature, "turn_ids": []}
     if entry.get("scan_session") and scan is not None:
-        timestamp_required = scan.tentative - scan.owned - requested
-        requested.update(scan.owned | scan.tentative)
+        candidates = scan.tentative - set(rejections.get("turn_ids", []))
+        terminal_check_required = candidates - scan.owned - requested
+        requested.update(scan.owned | candidates)
     cursor = _identity(_read(root / "scans" / f"{namespace}.turns.json").get("turn_id"))
     ordered = sorted(requested)
     ordered = [turn for turn in ordered if turn > cursor] + [turn for turn in ordered if turn <= cursor]
-    return _TurnSelection(session_id, path, scan, ordered, timestamp_required, entry["adoption"]["observed_at_ms"])
+    return _TurnSelection(
+        session_id, path, scan, ordered, terminal_check_required, entry["adoption"], rejections_path, rejections
+    )
 
 
 @dataclass(frozen=True)
@@ -465,6 +472,19 @@ def _persist_outbox_policy(path: Path, outbox: dict) -> None:
     outbox["payload"] = _redact_outbox(outbox["payload"], previous)
     outbox["privacy"] = {key: previous.get(key, True) and value for key, value in _privacy().items()}
     _write(path, outbox)
+
+
+def _accept_discovered_terminal(turn: dict, turn_id: str, selection: _TurnSelection) -> bool:
+    """Authorize tentative discovery only with the exact validated terminal record."""
+    if turn["ownership_prefix_matches"]:
+        accepted = turn["terminal_end_offset"] > selection.adoption["offset"]
+    else:
+        terminal_ms = turn["terminal_event_ms"]
+        accepted = terminal_ms is not None and terminal_ms >= selection.adoption["observed_at_ms"]
+    if not accepted:
+        selection.rejections["turn_ids"].append(turn_id)
+        _write(selection.rejections_path, selection.rejections)
+    return accepted
 
 
 def _prepare_outbox(
@@ -489,15 +509,19 @@ def _prepare_outbox(
         return _PreparedOutbox(unresolved=True)
     if not outbox:
         assert path is not None
-        turn = handlers._extract_turn_from_rollout(path, turn_id, completed_only=True, session_id=selection.session_id)
+        turn = handlers._extract_turn_from_rollout(
+            path,
+            turn_id,
+            completed_only=True,
+            session_id=selection.session_id,
+            ownership_boundary=selection.adoption,
+        )
         if turn is None:
-            if scan is not None and turn_id not in selection.timestamp_required:
+            if scan is not None and turn_id not in selection.terminal_check_required:
                 _write(outbox_path, {"status": "waiting", "turn_id": turn_id, "signature": scan.signature})
             return _PreparedOutbox(unresolved=True)
-        if turn_id in selection.timestamp_required:
-            terminal_ms = turn["terminal_event_ms"]
-            if terminal_ms is None or terminal_ms < selection.adopted_at_ms:
-                return _PreparedOutbox()
+        if turn_id in selection.terminal_check_required and not _accept_discovered_terminal(turn, turn_id, selection):
+            return _PreparedOutbox()
         outbox = {
             "status": "pending",
             "turn_id": turn_id,
@@ -548,6 +572,9 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
             if budget.exhausted():
                 return True
             outbox_path = root / "turns" / namespace / f"{_key(turn_id)}.json"
+            if turn_id in selection.terminal_check_required:
+                # Eligibility extraction can consume the pass deadline too.
+                _write(cursor_path, {"turn_id": turn_id})
             prepared = _prepare_outbox(outbox_path, turn_id, selection, environment)
             unresolved = prepared.unresolved or unresolved
             if prepared.outbox is not None:

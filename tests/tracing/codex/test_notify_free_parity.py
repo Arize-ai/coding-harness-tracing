@@ -1130,3 +1130,96 @@ def test_extractor_keeps_terminal_event_timestamp_separate_from_span_fallback(ru
     assert turn is not None
     assert turn["terminal_event_ms"] == (handlers._iso_to_ms(timestamp) or None)
     assert turn["turn_end_ms"] > 0
+
+
+def test_pre_adoption_oversized_tool_output_does_not_hide_later_oversized_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("active", terminal=False)
+    rows[4]["payload"]["output"] = "large-tool-output" * 500
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    terminal = turn_records("active")[-1]
+    terminal["payload"]["last_agent_message"] = "large-final-response" * 500
+    with path.open("a") as stream:
+        stream.write(json.dumps(terminal) + "\n")
+    for _ in range(20):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-final-response" in json.dumps(sent)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_terminal_ownership_offset_counts_binary_unicode_bytes(runtime, newline):
+    _, path, _ = runtime
+    rows = [record("session_meta", {"id": "s1"}), *turn_records()]
+    rows[3]["payload"]["message"] = "multibyte: 中文 😀"
+    initial = json.dumps(rows[0]).encode() + newline
+    path.write_bytes(initial)
+    boundary = lifecycle._adoption_boundary(path)
+    terminal_bytes = newline.join(json.dumps(row, ensure_ascii=False).encode() for row in rows) + newline
+    trailing = json.dumps(event("agent_message", message="unrelated trailing row")).encode() + newline
+    path.write_bytes(terminal_bytes + trailing)
+    turn = handlers._extract_turn_from_rollout(
+        path, "t1", completed_only=True, session_id="s1", ownership_boundary=boundary
+    )
+    assert turn["terminal_end_offset"] == len(terminal_bytes)
+    assert turn["ownership_prefix_matches"] is True
+    assert turn["terminal_end_offset"] > boundary["offset"]
+    assert len(terminal_bytes) > len(terminal_bytes.decode())
+
+
+def test_historical_oversized_terminal_and_later_unrelated_oversize_do_not_gain_ownership(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("history")
+    rows[-1]["payload"]["last_agent_message"] = "large-history-response" * 500
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    with path.open("a") as stream:
+        stream.write(json.dumps(event("agent_message", message="unrelated" * 1000)) + "\n")
+    for _ in range(20):
+        reconcile(state)
+    assert sent == []
+    assert not list((state / "turns").rglob("*.json"))
+
+
+@pytest.mark.parametrize("incomplete_history", [False, True])
+def test_fallback_terminal_checks_are_fair_and_cache_rejected_history(runtime, monkeypatch, incomplete_history):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    old = turn_records("a-history", terminal=not incomplete_history)
+    old[4]["payload"]["output"] = "large-history-tool" * 500
+    fresh = turn_records("z-new")
+    for row in fresh:
+        row["timestamp"] = "2026-12-21T00:00:11.000Z"
+    write_rollout(path, [*old, *fresh])
+    original = handlers._extract_turn_from_rollout
+    clock = [0.0]
+    calls = []
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    def slow_extract(path, turn_id, **kwargs):
+        calls.append(turn_id)
+        clock[0] += 0.25
+        return original(path, turn_id, **kwargs)
+
+    monkeypatch.setattr(handlers, "_extract_turn_from_rollout", slow_extract)
+    for _ in range(3):
+        lifecycle.reconcile_pending(state_root=state, timeout_seconds=0.2)
+    assert len(sent) == 1
+    assert "z-new" in json.dumps(sent)
+    assert calls.count("z-new") == 1
+    if not incomplete_history:
+        assert calls.count("a-history") == 1
+        # A later explicit lifecycle hint must override the discovery rejection.
+        lifecycle.handle_lifecycle_event(hint(path, turn_id="a-history"))
+        reconcile(state)
+        assert len(sent) == 2
+        assert "a-history" in json.dumps(sent[-1])

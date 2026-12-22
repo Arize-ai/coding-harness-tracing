@@ -12,6 +12,7 @@ plus all TOOL child spans.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -163,8 +164,27 @@ def _valid_rollout_record(value: object) -> bool:
     return True
 
 
+def _matches_ownership_prefix(stream, boundary: dict | None) -> bool:
+    """Check the adopted binary prefix on the same stream used for extraction."""
+    if boundary is None:
+        return False
+    stat = os.fstat(stream.fileno())
+    offset = int(boundary.get("offset", 0))
+    if boundary.get("identity") != [stat.st_dev, stat.st_ino] or offset > stat.st_size:
+        return False
+    stream.seek(max(0, offset - 256))
+    digest = hashlib.sha256(stream.read(min(offset, 256))).hexdigest()
+    stream.seek(0)
+    return boundary.get("tail") == digest
+
+
 def _extract_turn_from_rollout(
-    rollout_path: Path, turn_id: str, *, completed_only: bool = False, session_id: str | None = None
+    rollout_path: Path,
+    turn_id: str,
+    *,
+    completed_only: bool = False,
+    session_id: str | None = None,
+    ownership_boundary: dict | None = None,
 ) -> "dict | None":
     """Extract a turn, optionally requiring its validated, newline-complete terminal record."""
     if not turn_id or not rollout_path.is_file():
@@ -189,6 +209,8 @@ def _extract_turn_from_rollout(
     turn_start_ms = 0
     turn_end_ms = 0
     terminal_event_ms: int | None = None
+    terminal_end_offset: int | None = None
+    line_end_offset = 0
     duration_ms: "int | None" = None
     user_prompt = ""
     assistant_output = ""
@@ -204,8 +226,11 @@ def _extract_turn_from_rollout(
     pending_search_end: "dict | None" = None  # most recent unmatched web_search_end
 
     try:
-        with open(rollout_path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(rollout_path, "rb") as f:
+            ownership_prefix_matches = _matches_ownership_prefix(f, ownership_boundary)
+            for raw_line in f:
+                line_end_offset += len(raw_line)
+                line = raw_line.decode("utf-8")
                 if completed_only and not line.endswith("\n"):
                     break
                 line = line.strip()
@@ -266,6 +291,7 @@ def _extract_turn_from_rollout(
                     if completed_only and payload.get("turn_id") != turn_id:
                         continue
                     terminal_event_ms = ts_ms or None
+                    terminal_end_offset = line_end_offset
                     msg = payload.get("last_agent_message")
                     if msg:
                         assistant_output = msg
@@ -449,6 +475,8 @@ def _extract_turn_from_rollout(
         "turn_start_ms": turn_start_ms or _fallback_turn_start_ms(),
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
         "terminal_event_ms": terminal_event_ms,
+        "terminal_end_offset": terminal_end_offset,
+        "ownership_prefix_matches": ownership_prefix_matches,
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,
         "assistant_output": assistant_output,
