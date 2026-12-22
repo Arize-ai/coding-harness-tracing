@@ -113,6 +113,12 @@ Then check:
 
 Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
 
+## Lifecycle reconciliation runtime
+
+The lifecycle runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and durably queues reconciliation. The bounded detached worker exports the root LLM span and TOOL children only after the matching complete `task_complete` rollout record.
+
+Run `arize-harness hook codex reconcile` to retry pending work. Retry payloads retain their span IDs. A lost acknowledgement can cause another send after backend acceptance. Recovery after a process kill requires a later invocation or an external scheduler. Setup in this change still registers the existing notify exporter. Lifecycle registration and Codex hook approval are separate steps.
+
 ## Troubleshooting
 
 **Hooks not firing.** Run `codex` → `/hooks` and confirm the `arize-harness hook codex` entries are listed and trusted. If they aren't listed at all, re-run the installer.

@@ -51,6 +51,13 @@ EXPECTED_HARNESS_ENTRY_POINTS = {
     "arize-hook-permission-denied": "tracing.claude_code.hooks.handlers:permission_denied",
     # Codex hooks
     "arize-hook-codex-notify": "tracing.codex.hooks.handlers:notify",
+    "arize-hook-codex-session-start": "tracing.codex.hooks.lifecycle:main",
+    "arize-hook-codex-user-prompt-submit": "tracing.codex.hooks.lifecycle:main",
+    "arize-hook-codex-stop": "tracing.codex.hooks.lifecycle:main",
+    "arize-hook-codex-interrupt": "tracing.codex.hooks.lifecycle:main",
+    "arize-hook-codex-session-end": "tracing.codex.hooks.lifecycle:main",
+    "arize-hook-codex-reconcile": "tracing.codex.hooks.lifecycle:reconcile_main",
+    "arize-hook-codex-worker": "tracing.codex.hooks.lifecycle:worker_main",
     # Copilot hooks
     "arize-hook-copilot-session-start": "tracing.copilot.hooks.handlers:session_start",
     "arize-hook-copilot-user-prompt": "tracing.copilot.hooks.handlers:user_prompt_submitted",

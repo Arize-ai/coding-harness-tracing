@@ -56,6 +56,7 @@ def isolate_config(tmp_path, monkeypatch):
     monkeypatch.setattr("core.config.SYSTEM_CONFIG_FILE", tmp_path / "no-such-system-config.json")
     # Hooks migrate legacy env vars into settings/<harness>.json; keep that out of the real home.
     monkeypatch.setattr("core.constants.SETTINGS_DIR", tmp_path / "settings")
+    monkeypatch.setattr("core.constants.STATE_BASE_DIR", tmp_path / "state")
     monkeypatch.setattr("core.common._claude_settings_file", lambda: tmp_path / "claude-settings.json")
     monkeypatch.setattr("core.common._codex_env_file", lambda: tmp_path / "codex-arize-env.sh")
     env.invalidate_caches()
