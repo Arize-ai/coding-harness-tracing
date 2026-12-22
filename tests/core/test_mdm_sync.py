@@ -339,7 +339,7 @@ def test_full_managed_uninstall_cleans_personal_only_registrations(deployment, p
     result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert personal.read_bytes() == before
-    registration = home / (".claude/settings.json" if personal_harness == "claude-code" else ".codex/config.toml")
+    registration = home / (".claude/settings.json" if personal_harness == "claude-code" else ".codex/hooks.json")
     assert "arize-harness" not in registration.read_text()
     assert "claude_plugin" not in registration.read_text()
     assert not (home / ".arize/harness/claude_plugin").exists()

@@ -374,6 +374,7 @@ def _seed_codex(home: Path, cwd: Path) -> None:
     path = home / ".codex" / "config.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'model = "gpt-5"\nnotify = ["{_old(home, "arize-hook-codex-notify")}"]\n')
+    _write(home / ".codex" / "hooks.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": USER_CMD}]}]}})
 
 
 def _seed_copilot(home: Path, cwd: Path) -> None:
@@ -459,7 +460,9 @@ HARNESSES: Dict[str, Harness] = {
     h.name: h
     for h in (
         Harness("claude", lambda home, cwd: [home / ".claude" / "settings.json"], _seed_claude),
-        Harness("codex", lambda home, cwd: [home / ".codex" / "config.toml"], _seed_codex),
+        Harness(
+            "codex", lambda home, cwd: [home / ".codex" / "config.toml", home / ".codex" / "hooks.json"], _seed_codex
+        ),
         Harness("copilot", lambda home, cwd: [cwd / ".github" / "hooks" / "hooks.json"], _seed_copilot),
         Harness("cursor", lambda home, cwd: [home / ".cursor" / "hooks.json"], _seed_cursor),
         Harness("devin", lambda home, cwd: [home / ".config" / "devin" / "config.json"], _seed_devin),
@@ -544,7 +547,9 @@ class TestInstallers:
         assert not any(isinstance(v, str) and "/old/arize-harness" in v for v in values), values
         if name == "codex":
             config = tomllib.loads(files[0].read_text())
-            assert config["notify"] == [link.as_posix(), "hook", "codex", "notify"]
+            assert "notify" not in config
+            assert len(ours) == 5
+            assert USER_CMD in values
             assert config["model"] == "gpt-5"
         else:
             assert USER_CMD in values
@@ -565,8 +570,7 @@ class TestInstallers:
         assert gone.returncode == 0, gone.stdout + gone.stderr
         left = [v for f in files for v in _commands(f)]
         assert not any(is_our_hook_command(v, name) for v in left), left
-        if name != "codex":
-            assert USER_CMD in left
+        assert USER_CMD in left
         if name == "claude":
             assert json.loads(files[0].read_text())["plugins"] == ["/user/plugin"]
 
@@ -646,22 +650,22 @@ class TestJsoncComments:
 
 @POSIX_ONLY
 class TestCodexForeignNotify:
-    def test_setup_fails_and_leaves_the_users_notify(self, link_home):
+    def test_setup_coexists_with_the_users_notify(self, link_home):
         home, link = link_home
         config = home / ".codex" / "config.toml"
         config.write_text('notify = ["notify-send", "codex"]\n')
         result = _harness_cli(home, link, "setup", "codex", "--non-interactive")
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "Codex runs one notify program" in result.stderr
-        assert "Setup complete!" not in result.stdout + result.stderr
-        assert "Codex tracing installed" not in result.stdout
+        assert result.returncode == 0, result.stdout + result.stderr
         assert (home / ".arize" / "harness" / "settings" / "codex.json").is_file()
         assert tomllib.loads(config.read_text())["notify"] == ["notify-send", "codex"]
         status = _harness_cli(home, link, "status", "--json")
-        assert status.returncode == 2
+        assert status.returncode == 0, status.stdout + status.stderr
+        item = _status_item(home, link, "codex")
+        assert item["registered"] is True
+        assert item["activation"]["state"] == "unverified"
 
     def test_other_harnesses_still_set_up(self, link_home):
-        """Picking codex and cursor from the menu registers cursor and exits 1."""
+        """Picking Codex and Cursor registers both without changing foreign notify."""
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
@@ -674,13 +678,12 @@ class TestCodexForeignNotify:
             **creds,
             ARIZE_NONINTERACTIVE="1",
         )
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "Codex runs one notify program" in result.stderr
-        assert result.stdout.count("Setup complete!") == 1
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _status_item(home, link, "codex")["registered"] is True
         cursor = [v for v in _commands(home / ".cursor" / "hooks.json") if is_arize_hook_command(v, "cursor")]
         assert cursor and {registered_command_path(v) for v in cursor} == {link.as_posix()}
 
-    def test_installer_module_exits_1_without_a_traceback(self, link_home):
+    def test_installer_module_coexists_with_foreign_notify(self, link_home):
         """``python -m tracing.codex.install install``, as install.sh and install.bat run it."""
         from tests.core.test_cli_commands import _run
 
@@ -695,12 +698,12 @@ class TestCodexForeignNotify:
             **creds,
             ARIZE_NONINTERACTIVE="1",
         )
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "Codex runs one notify program" in result.stderr
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (home / ".codex" / "hooks.json").is_file()
         assert "Traceback" not in result.stderr
         assert config.read_bytes() == before
 
-    def test_dry_run_reports_the_conflict(self, link_home):
+    def test_dry_run_preserves_foreign_notify_and_writes_no_hooks(self, link_home):
         from tests.core.test_cli_commands import _run
 
         home, link = link_home
@@ -714,9 +717,8 @@ class TestCodexForeignNotify:
             **creds,
             ARIZE_DRY_RUN="true",
         )
-        assert result.returncode != 0, result.stdout + result.stderr
-        assert "Codex runs one notify program" in result.stderr
-        assert "Setup complete!" not in result.stdout + result.stderr
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (home / ".codex" / "hooks.json").exists()
         assert config.read_bytes() == before
 
     @pytest.mark.parametrize("ours", [False, True], ids=["no-notify", "our-notify"])
@@ -757,13 +759,17 @@ class TestCodexForeignNotify:
         assert gone.returncode == 0, gone.stdout + gone.stderr
         assert tomllib.loads(config.read_text()) == {"hooks": {"Stop": [{"command": ["/usr/local/bin/my-stop"]}]}}
 
-    def test_old_command_appended_to_the_users_list_is_removed(self, link_home):
+    def test_owned_looking_argument_in_foreign_notify_is_preserved(self, link_home):
         home, link = link_home
         config = home / ".codex" / "config.toml"
         config.write_text(f'notify = ["notify-send", "{_old(home, "arize-hook-codex-notify")}"]\n')
+        before = config.read_bytes()
         result = _harness_cli(home, link, "setup", "codex", "--non-interactive")
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert tomllib.loads(config.read_text())["notify"] == ["notify-send"]
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert config.read_bytes() == before
+        gone = _harness_cli(home, link, "uninstall", "codex")
+        assert gone.returncode == 0, gone.stdout + gone.stderr
+        assert config.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------
