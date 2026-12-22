@@ -299,3 +299,7 @@ Common issues and fixes:
 | Stale state files | Run: `rm -rf ~/.arize/harness/state/codex/state_*.json ~/.arize/harness/state/codex/spans_*.jsonl` |
 | Flat spans only (no children) | The real hooks haven't been trusted yet. Run `codex` → `/hooks` and approve the `arize-harness hook codex` entries. |
 | User ID not appearing on spans | Set `ARIZE_USER_ID` in `~/.arize/harness/settings/codex.json` or export before running Codex |
+
+## Lifecycle reconciliation scope
+
+The lifecycle reconciliation runtime covers main-thread turns only. Codex subagents share the root session ID but use separate transcripts. Inputs with a nonempty `agent_id` are ignored before queuing lifecycle work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.

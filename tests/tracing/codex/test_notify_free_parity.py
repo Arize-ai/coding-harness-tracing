@@ -212,6 +212,78 @@ def test_stop_is_hint_not_terminal_and_continuation_is_complete(runtime):
     assert len(spans(sent[0])) == 2
 
 
+@pytest.mark.parametrize("root_marker", [{}, {"agent_id": None}, {"agent_id": ""}])
+@pytest.mark.parametrize("child_before_root", [False, True])
+def test_child_lifecycle_hints_cannot_take_main_thread_ownership(runtime, root_marker, child_before_root):
+    state, path, sent = runtime
+    child_path = write_rollout(
+        path.with_name("child.jsonl"),
+        [
+            event("task_started", turn_id="child-turn"),
+            record("turn_context", {"turn_id": "child-turn", "model": "gpt-6-luna"}),
+            event("user_message", 1, message="child-only-prompt"),
+            event("agent_message", 2, message="child-only-response"),
+            event(
+                "token_count",
+                3,
+                info={"last_token_usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}},
+            ),
+            event("task_complete", 4, turn_id="child-turn", last_agent_message="child-only-response"),
+        ],
+        session_id="child-agent",
+    )
+    child_prompt = {
+        **hint(child_path, "UserPromptSubmit", turn_id="child-turn"),
+        "agent_id": "child-agent",
+        "agent_type": "explorer",
+    }
+    if child_before_root:
+        lifecycle.handle_lifecycle_event(child_prompt)
+        assert not state.exists()
+        reconcile(state)
+        assert sent == []
+        assert not list(state.glob("sessions/*.json"))
+
+    rows = turn_records(terminal=False)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event({**hint(path, "SessionStart", turn_id=""), **root_marker})
+    lifecycle.handle_lifecycle_event({**hint(path, "UserPromptSubmit"), **root_marker})
+    reconcile(state)
+    assert sent == []
+    # The persisted queue is the worker's input. Child hints must not change its
+    # path, pending turn identities, adoption boundary, or generation.
+    before = {file.relative_to(state): file.read_bytes() for file in state.rglob("*.json")}
+    for name in ["SessionEnd", "UserPromptSubmit", "Interrupt", "UserPromptSubmit", "Stop", "SessionStart"]:
+        lifecycle.handle_lifecycle_event({**child_prompt, "hook_event_name": name})
+    assert {file.relative_to(state): file.read_bytes() for file in state.rglob("*.json")} == before
+    reconcile(state)
+    assert sent == []
+
+    rows.append(event("task_complete", 6, turn_id="t1", last_agent_message="distinctive-private-response"))
+    write_rollout(path, rows)
+    # No replacement root hint: reconciliation must retain the original owner.
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    parent, tool = spans(sent[0])
+    attrs = {attr["key"]: attr["value"] for attr in parent["attributes"]}
+    assert attrs["session.id"] == {"stringValue": "s1"}
+    assert attrs["input.value"] == {"stringValue": "distinctive-private-prompt"}
+    assert attrs["output.value"] == {"stringValue": "distinctive-private-response"}
+    assert attrs["llm.token_count.prompt"] == {"intValue": 10}
+    assert attrs["llm.token_count.completion"] == {"intValue": 3}
+    assert attrs["llm.token_count.total"] == {"intValue": 13}
+    assert not parent.get("parentSpanId")
+    assert tool["parentSpanId"] == parent["spanId"]
+    assert tool["traceId"] == parent["traceId"]
+    assert tool["spanId"] != parent["spanId"]
+    tool_attrs = {attr["key"]: attr["value"] for attr in tool["attributes"]}
+    assert tool_attrs["input.value"] == {"stringValue": "distinctive-private-args"}
+    assert tool_attrs["output.value"] == {"stringValue": "distinctive-private-tool-output"}
+    receipts = [json.loads(file.read_text()) for file in (state / "turns").rglob("*.json")]
+    assert receipts == [{"status": "sent", "turn_id": "t1"}]
+
+
 @pytest.mark.parametrize("newline", [False, True])
 @pytest.mark.parametrize("session_id", ["s1", "other"])
 def test_requires_complete_terminal_line_and_matching_session(runtime, newline, session_id):

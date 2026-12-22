@@ -185,6 +185,10 @@ def handle_lifecycle_event(input_json: dict) -> None:
     """Synchronously persist a metadata-only hint, then request a bounded worker."""
     if not isinstance(input_json, dict):
         return
+    # Codex descendants share the root session_id but own a different rollout.
+    # Main-thread lifecycle state must never adopt a descendant's path or turns.
+    if input_json.get("agent_id"):
+        return
     event_name = input_json.get("hook_event_name")
     session_id = _identity(input_json.get("session_id"))
     turn_id = _identity(input_json.get("turn_id"))
