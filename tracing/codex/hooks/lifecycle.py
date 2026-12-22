@@ -235,9 +235,9 @@ def _owned(turn: dict, turn_id: str, entry: dict) -> bool:
 def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
     """Read a bounded slice and return at most one strictly validated turn.
 
-    Keep only a byte cursor and the current turn identity. Inspect oversized
-    lines in chunks, then check them with the strict full-turn extractor.
-    Retain partial lines for the next poll, including split UTF-8 sequences.
+    Keep only byte offsets and the current turn identity. After the newline,
+    inspect an oversized record alone before full-turn extraction. Retain
+    partial lines for the next poll, including split UTF-8 sequences.
     """
     cursor = dict(entry.get("cursor", {}))
     with path.open("rb") as stream:
@@ -264,43 +264,46 @@ def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
             if not line.endswith(b"\n"):
                 if not cursor.get("skipping") and (len(line) < limit or limit < _SCAN_LINE_BYTES):
                     break
+                if not cursor.get("skipping"):
+                    cursor["record_start"] = start
                 cursor.update(offset=stream.tell(), skipping=True)
                 continue
+            if cursor.get("skipping"):
+                record_start = cursor.pop("record_start", None)
+                cursor.update(offset=stream.tell(), skipping=False)
+                if record_start is None:
+                    # Older cursors lack the start of this partly consumed record.
+                    # Drop it without replaying history or guessing a terminal.
+                    continue
+                end = stream.tell()
+                stream.seek(record_start)
+                line = stream.read(end - record_start)
             candidate = ""
             timestamp = None
-            oversized = bool(cursor.get("skipping"))
-            if cursor.get("skipping"):
-                candidate = cursor.get("current_turn", "")
-                cursor["skipping"] = False
-            else:
-                try:
-                    row = json.loads(line)
-                except (ValueError, UnicodeDecodeError):
-                    row = {}
-                payload = row.get("payload") if isinstance(row, dict) else None
-                if isinstance(payload, dict):
-                    if row.get("type") == "session_meta" and payload.get("id") != entry["session_id"]:
-                        return entry.get("cursor", {}), None
-                    turn_id = _identity(payload.get("turn_id"))
-                    if row.get("type") == "event_msg" and turn_id:
-                        if payload.get("type") == "task_started":
-                            cursor["current_turn"] = turn_id
-                        elif payload.get("type") == "task_complete":
-                            candidate = turn_id
-                            timestamp = row.get("timestamp")
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                row = {}
+            payload = row.get("payload") if isinstance(row, dict) else None
+            if isinstance(payload, dict):
+                if row.get("type") == "session_meta" and payload.get("id") != entry["session_id"]:
+                    return entry.get("cursor", {}), None
+                turn_id = _identity(payload.get("turn_id"))
+                if row.get("type") == "event_msg" and turn_id:
+                    if payload.get("type") == "task_started":
+                        cursor["current_turn"] = turn_id
+                    elif payload.get("type") == "task_complete":
+                        candidate = turn_id
+                        timestamp = row.get("timestamp")
             cursor["offset"] = stream.tell()
             if candidate == entry.get("last_attempt"):
                 continue
             if candidate != entry.get("turn_id"):
                 if same_history and cursor["offset"] <= entry["adoption"]["offset"]:
                     continue
-                if (
-                    not same_history
-                    and not oversized
-                    and (
-                        not isinstance(timestamp, str)
-                        or handlers._iso_to_ms(timestamp) < entry["adoption"]["observed_at_ms"]
-                    )
+                if not same_history and (
+                    not isinstance(timestamp, str)
+                    or handlers._iso_to_ms(timestamp) < entry["adoption"]["observed_at_ms"]
                 ):
                     continue
             if not candidate:
