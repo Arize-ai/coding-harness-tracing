@@ -160,6 +160,16 @@ def synchronize(install: Callable[[str], bool]) -> int:
         if not path.is_file():
             raise ValueError(f"No system config at {path}")
         desired = desired_harnesses(config.load_config(str(path)))
+        # Validate the same policy snapshot that this synchronization will apply.
+        # Do this before the per-user lock, log, migration, or state writes.
+        if "codex" in desired:
+            from tracing.codex.install import preflight_client_compatibility
+
+            try:
+                preflight_client_compatibility()
+            except setup.NotRegistered as e:
+                setup.err(str(e))
+                return 1
         revision = path.stat().st_mtime_ns
         if not eligible_user():
             raise ValueError("Managed setup requires a regular user account")
