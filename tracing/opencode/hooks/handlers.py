@@ -830,14 +830,16 @@ def _handle_tracing_off(input_json: dict, off_seen_ms: int) -> None:
     state = resolve_session(input_json)
     existing = state.get_all()
     prior = _timestamp_value(existing.get(_OFF_WATERMARK))
-    # Written alone first, so a walk that fails below still leaves the watermark.
-    state.set(_OFF_WATERMARK, str(off_seen_ms if prior is None else max(prior, off_seen_ms)))
-
-    updates: dict[str, str] = {}
+    # The watermark and the open turn's cancellation go in one write before the walk, so a walk
+    # or batch write that fails below never leaves the watermark with an open turn.
+    first = {_OFF_WATERMARK: str(off_seen_ms if prior is None else max(prior, off_seen_ms))}
     pending_uid = existing.get("current_user_message_id")
     if pending_uid:
-        _mark_message(existing, updates, {"info": {"id": pending_uid, "role": "user"}})
+        _mark_message(existing, first, {"info": {"id": pending_uid, "role": "user"}})
+    state.update(first, remove=_CURRENT_TURN_KEYS)
+    existing.update(first)
 
+    updates: dict[str, str] = {}
     messages = _validated_messages(input_json.get("messages"), input_json.get("sessionID") or "")
     for message in messages or []:
         _mark_message(existing, updates, message)
@@ -852,7 +854,7 @@ def _handle_tracing_off(input_json: dict, off_seen_ms: int) -> None:
     for child_id in _pending_child_finalizers(state):
         _add_marker(existing, updates, f"emitted_agent_{child_id}")
 
-    state.update(updates, remove=(*_CURRENT_TURN_KEYS, _PENDING_CHILD_FINALIZERS))
+    state.update(updates, remove=(_PENDING_CHILD_FINALIZERS,))
 
 
 def _skip_off_period(state: StateManager, messages: list, children: Any) -> None:

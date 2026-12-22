@@ -324,3 +324,40 @@ class TestReviewFollowups:
         assert writes.call_count <= 3
         assert reads.call_count <= 8
         assert state.get(f"emitted_tool_t{turns - 1}") == "1"
+
+
+class TestOffPassFailureWithOpenTurn:
+    def _fail_batch_write(self):
+        real_write = StateManager._write
+        calls = {"n": 0}
+
+        def write(self, data):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise OSError("disk full")
+            real_write(self, data)
+
+        return mock.patch.object(StateManager, "_write", autospec=True, side_effect=write)
+
+    def _fail_walk(self):
+        return mock.patch("tracing.opencode.hooks.handlers._mark_message", side_effect=[None, RuntimeError("boom")])
+
+    @pytest.mark.parametrize("failure", ["_fail_batch_write", "_fail_walk"])
+    def test_off_period_reply_is_never_sent(self, spans, state, failure):
+        _run(_payload("reconcile", [A[0], _assistant("a0", "u1", 1050, "early")]))
+        assert state.get("current_trace_id")
+        spans.clear()
+
+        off_reply = _assistant("a1", "u1", 1100, "off-period-reply")
+        snapshot = [A[0], _assistant("a0", "u1", 1050, "early"), off_reply]
+        _set_tracing(False, "file")
+        with getattr(self, failure)():
+            _run(_payload("close", snapshot), now=OFF_AT)
+        assert state.get("tracing_off_seen_ms") == str(OFF_AT)
+        assert state.get("current_trace_id") is None
+
+        _set_tracing(True, "file")
+        _run(_payload("close", snapshot))
+        _run(_payload("close", snapshot + C))
+        assert "off-period-reply" not in _texts(spans)
+        assert [s for s in _summary(spans) if s[0] == "Turn"] == [("Turn", "prompt-c", None)]
