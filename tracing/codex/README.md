@@ -109,7 +109,7 @@ Arize managed setup can distribute and reconcile this registration. It does not 
 
 The hooks start a bounded watcher for the current Codex session. The watcher reads that session's rollout and builds the root LLM span plus TOOL children after the exact turn's newline-complete `task_complete` record. Stop can occur before that record and can request continuation, so Stop alone does not close the trace. Response, tools, token usage, and timing come from the completed rollout, not from a partial Stop payload.
 
-Each watcher polls for up to 30 seconds. A later lifecycle event can start another watcher for the session. Session cursors and locks prevent overlapping exports. The watcher does not scan other sessions or start successor workers.
+The polling deadline is 30 seconds. A scan or send already in progress can finish after that deadline. A later lifecycle event can start another watcher for the session. Session cursors and locks prevent overlapping exports. The watcher does not scan other sessions or start successor workers.
 
 Delivery is best effort. The watcher records an export attempt before sending through the shared OTLP transport. Failed exports are not queued for later retries. A timeout or process failure can lose a turn. Session metadata contains identities, the rollout location, and cursor positions, not saved span payloads.
 
@@ -117,7 +117,7 @@ With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers. Running watchers 
 
 Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before changing main-thread state. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
 
-The first lifecycle hook records where observation begins for the session. Resuming a session does not import earlier notify-era turns. A turn already in progress can be exported when it later completes.
+The first lifecycle hook records where observation begins for the session. Resuming a session does not import earlier notify-era turns. A turn already in progress can be exported when it later completes. If the rollout is replaced, truncated, or rewritten, the watcher records a new observation boundary and can drop uncertain turns.
 
 Setup and uninstall serialize their complete configuration operations. Malformed `hooks.json` or `config.toml` stops the operation before configuration writes. A failed configuration update restores the prior registration and backend settings. Uninstall removes owned entries, preserves changed or unrelated entries, and leaves session metadata and lock files intact.
 

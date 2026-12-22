@@ -91,7 +91,7 @@ Setup ignores runtime project overrides. Reinstall preserves the saved project u
 
 ## Completion and troubleshooting
 
-Check `~/.arize/harness/logs/codex.log` for errors and `~/.arize/harness/state/codex/lifecycle/` for session metadata. A watcher polls for up to 30 seconds and exits after the requested completion is attempted. It records the attempt before sending. Failed exports are not queued for retry, and timeout or process failure can lose a turn. A later lifecycle event can start another watcher for the session.
+Check `~/.arize/harness/logs/codex.log` for errors and `~/.arize/harness/state/codex/lifecycle/` for session metadata. A watcher uses a 30-second cooperative polling deadline and exits after the requested completion is attempted. A scan or send already in progress can finish later. The watcher records the attempt before sending. Failed exports are not queued for retry, and timeout or process failure can lose a turn. A later lifecycle event can start another watcher for the session. A replaced, truncated, or rewritten rollout starts a new observation boundary and can lose uncertain turns.
 
 If registration is missing, rerun setup. If activation is unverified, inspect `/hooks` in Codex. If spans are missing, check the tracing toggle, backend endpoint, project, and authentication. Preserve session metadata and live locks during diagnosis.
 
