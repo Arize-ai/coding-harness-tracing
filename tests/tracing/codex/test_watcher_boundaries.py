@@ -113,3 +113,10 @@ def test_duplicate_terminal_after_a_later_turn_does_not_rewind_cursor(watcher, t
     lifecycle.handle_lifecycle_event(hint(path, turn_id="t1"))
     watch(watcher, namespace)
     assert len(sent) == 2
+
+
+def test_first_session_end_does_not_import_pre_adoption_history(watcher, tmp_path, monkeypatch):
+    path = write_rollout(tmp_path / "rollout.jsonl", [*turn_records("old1"), *turn_records("old2")])
+    lifecycle.handle_lifecycle_event(hint(path, "SessionEnd", turn_id=None))
+    monkeypatch.setattr(lifecycle, "send_span_to_backend", lambda payload: pytest.fail("historical send"))
+    watch(watcher, session(watcher))

@@ -68,14 +68,15 @@ def test_watcher_reads_only_requested_session_and_does_not_walk_state(watcher, t
     assert len(sent) == 2
 
 
-def test_newer_hint_does_not_filter_intervening_owned_turns(watcher, tmp_path, monkeypatch):
+@pytest.mark.parametrize("event_name,turn_id", [("Stop", "third"), ("SessionEnd", None)])
+def test_newer_hint_does_not_filter_intervening_owned_turns(watcher, tmp_path, monkeypatch, event_name, turn_id):
     path = write_rollout(tmp_path / "rollout.jsonl", turn_records("old"))
     lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=None))
     with path.open("a") as stream:
         for turn in ("first", "second", "third"):
             for row in turn_records(turn):
                 stream.write(json.dumps(row) + "\n")
-    lifecycle.handle_lifecycle_event(hint(path, turn_id="third"))
+    lifecycle.handle_lifecycle_event(hint(path, event_name, turn_id=turn_id))
     sent = []
     monkeypatch.setattr(lifecycle, "send_span_to_backend", lambda payload: sent.append(payload) or True)
     watch(watcher, session(watcher))
