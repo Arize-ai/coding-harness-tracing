@@ -188,6 +188,7 @@ def _extract_turn_from_rollout(
     trace_count = 0
     turn_start_ms = 0
     turn_end_ms = 0
+    terminal_event_ms: int | None = None
     duration_ms: "int | None" = None
     user_prompt = ""
     assistant_output = ""
@@ -264,6 +265,7 @@ def _extract_turn_from_rollout(
                 if outer == "event_msg" and ptype == "task_complete":
                     if completed_only and payload.get("turn_id") != turn_id:
                         continue
+                    terminal_event_ms = ts_ms or None
                     msg = payload.get("last_agent_message")
                     if msg:
                         assistant_output = msg
@@ -446,6 +448,7 @@ def _extract_turn_from_rollout(
         "trace_count": trace_count,
         "turn_start_ms": turn_start_ms or _fallback_turn_start_ms(),
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
+        "terminal_event_ms": terminal_event_ms,
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,
         "assistant_output": assistant_output,

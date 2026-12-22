@@ -1064,3 +1064,69 @@ def test_65_settled_sessions_exit_after_one_cycle_retaining_receipts(runtime, mo
     assert clock[0] < 1
     assert len(sent) == 65
     assert all(file.read_bytes() == data for file, data in receipts.items())
+
+
+@pytest.mark.parametrize("source", ["delayed", "rotate", "truncate"])
+def test_oversized_active_terminal_uses_exact_timestamp_on_adoption_fallback(runtime, monkeypatch, source):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    if source != "delayed":
+        write_rollout(path, turn_records("pre-adoption-padding"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("active")
+    rows[-1]["timestamp"] = "2026-12-21T00:00:11.000Z"
+    rows[-1]["payload"]["last_agent_message"] = "large-response" * 500
+    if source == "rotate":
+        replacement = path.with_suffix(".replacement")
+        write_rollout(replacement, rows)
+        replacement.replace(path)
+    else:
+        write_rollout(path, rows)
+    for _ in range(10):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-response" in json.dumps(sent)
+    assert "terminal_event_ms" not in json.dumps(sent)
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-21T00:00:06.000Z"])
+def test_unrelated_oversized_fresh_record_cannot_claim_old_or_unknown_terminal(runtime, monkeypatch, timestamp):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("history")
+    # Deliberately make fallback completed_at fresh. It is not event evidence.
+    rows[-1]["payload"]["completed_at"] = int(cutoff + 1)
+    rows[-1]["payload"]["last_agent_message"] = "large-response" * 500
+    if timestamp is None:
+        rows[-1].pop("timestamp")
+    else:
+        rows[-1]["timestamp"] = timestamp
+    unrelated = event("agent_message", message="unrelated-large-message" * 500)
+    unrelated["timestamp"] = "2026-12-21T00:00:11.000Z"
+    write_rollout(path, [*rows, unrelated])
+    for _ in range(10):
+        reconcile(state)
+    assert sent == []
+    assert not list((state / "turns").rglob("*.json"))
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-21T00:00:11.000Z"])
+def test_extractor_keeps_terminal_event_timestamp_separate_from_span_fallback(runtime, timestamp):
+    _, path, _ = runtime
+    rows = turn_records()
+    if timestamp is None:
+        rows[-1].pop("timestamp")
+    else:
+        rows[-1]["timestamp"] = timestamp
+    write_rollout(path, rows)
+    turn = handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="s1")
+    assert turn is not None
+    assert turn["terminal_event_ms"] == (handlers._iso_to_ms(timestamp) or None)
+    assert turn["turn_end_ms"] > 0

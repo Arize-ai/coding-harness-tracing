@@ -251,6 +251,7 @@ class _Scan:
     pending: bool
     signature: str
     owned: set[str]
+    tentative: set[str]
 
 
 def _tail_digest(stream, offset: int) -> str:
@@ -286,6 +287,7 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
                 offset = 0
             started = set(cache.get("started", []))
             completed = set(cache.get("completed", []))
+            tentative = set(cache.get("tentative", []))
             current_turn = cache.get("current_turn", "")
             skipping = bool(cache.get("skipping", False))
             consumed = 0
@@ -311,6 +313,8 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
                     if current_turn:
                         if current_turn not in completed and same_history and offset > boundary_offset:
                             owned.add(current_turn)
+                        elif current_turn not in completed and not same_history:
+                            tentative.add(current_turn)
                         completed.add(current_turn)
                     skipping = False
                     continue
@@ -349,13 +353,14 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
                 "started": sorted(started),
                 "completed": sorted(completed),
                 "owned": sorted(owned),
+                "tentative": sorted(tentative),
                 "current_turn": current_turn,
                 "skipping": skipping,
             }
             if updated != cache:
                 _write(cache_path, updated)
             signature = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
-            return _Scan(started, completed, offset < stat.st_size or skipping, signature, owned)
+            return _Scan(started, completed, offset < stat.st_size or skipping, signature, owned, tentative)
     except OSError:
         return None
 
@@ -446,8 +451,10 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
             saved_turn = _identity(_read(saved).get("turn_id"))
             if saved_turn:
                 requested.add(saved_turn)
-        if entry.get("scan_session"):
-            requested.update(scan.owned if scan is not None else set())
+        timestamp_required: set[str] = set()
+        if entry.get("scan_session") and scan is not None:
+            timestamp_required = scan.tentative - scan.owned - requested
+            requested.update(scan.owned | scan.tentative)
         unresolved = scan.pending if scan is not None else True
         # Persist the last attempted turn under this session's lock. A failed
         # prefix must not consume every later pass's export allowance.
@@ -485,10 +492,14 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
                 assert path is not None
                 turn = handlers._extract_turn_from_rollout(path, turn_id, completed_only=True, session_id=session_id)
                 if turn is None:
-                    if scan is not None:
+                    if scan is not None and turn_id not in timestamp_required:
                         _write(outbox_path, {"status": "waiting", "turn_id": turn_id, "signature": scan.signature})
                     unresolved = True
                     continue
+                if turn_id in timestamp_required:
+                    terminal_ms = turn["terminal_event_ms"]
+                    if terminal_ms is None or terminal_ms < entry["adoption"]["observed_at_ms"]:
+                        continue
                 outbox = {
                     "status": "pending",
                     "turn_id": turn_id,
