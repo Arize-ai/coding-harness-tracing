@@ -152,6 +152,34 @@ def _start_worker(root: Path) -> None:
     )
 
 
+def _adoption_boundary(path: Path | None) -> dict:
+    """Capture ownership at the first hook, before a delayed worker can scan history."""
+    boundary: dict = {"observed_at_ms": time.time() * 1000}
+    if path is not None:
+        try:
+            with path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                boundary.update(
+                    identity=[stat.st_dev, stat.st_ino],
+                    offset=stat.st_size,
+                    tail=_tail_digest(stream, stat.st_size),
+                )
+        except OSError:
+            pass
+    return boundary
+
+
+def _ensure_adoption(root: Path, namespace: str, entry: dict) -> None:
+    """Called under coordinator. Preserve work already requested by older workers."""
+    if "adoption" in entry:
+        return
+    value = entry.get("rollout_path")
+    entry["adoption"] = _adoption_boundary(Path(value) if value else None)
+    if entry.get("scan_session"):
+        cache = _read(root / "scans" / f"{namespace}.json")
+        entry["adoption"]["turn_ids"] = sorted(set(cache.get("started", [])) | set(cache.get("completed", [])))
+
+
 def handle_lifecycle_event(input_json: dict) -> None:
     """Synchronously persist a metadata-only hint, then request a bounded worker."""
     if not isinstance(input_json, dict):
@@ -175,9 +203,10 @@ def handle_lifecycle_event(input_json: dict) -> None:
         entry = _read(path, {"codex_home": codex_home, "session_id": session_id, "turn_ids": [], "scan_session": False})
         if transcript and Path(transcript).is_absolute():
             entry["rollout_path"] = transcript
+        _ensure_adoption(root, namespace, entry)
         if event_name in _SESSION_EVENTS:
             entry["scan_session"] = True
-        elif turn_id not in entry["turn_ids"]:
+        if turn_id and turn_id not in entry["turn_ids"]:
             entry["turn_ids"].append(turn_id)
         _write(path, entry)
         control = _read(root / "control.json")
@@ -220,6 +249,7 @@ class _Scan:
     completed: set[str]
     pending: bool
     signature: str
+    owned: set[str]
 
 
 def _tail_digest(stream, offset: int) -> str:
@@ -227,7 +257,7 @@ def _tail_digest(stream, offset: int) -> str:
     return hashlib.sha256(stream.read(min(offset, 256))).hexdigest()
 
 
-def _scan(path: Path, session_id: str, cache_path: Path) -> _Scan | None:
+def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Scan | None:
     """Advance a metadata-only cursor with bounded reads and no raw bytes on disk.
 
     Oversized lines produce tentative hints only. The strict extractor is the
@@ -238,6 +268,13 @@ def _scan(path: Path, session_id: str, cache_path: Path) -> _Scan | None:
             stat = os.fstat(stream.fileno())
             identity = [stat.st_dev, stat.st_ino]
             cache = _read(cache_path)
+            owned = set(cache.get("owned", [])) | set(adoption.get("turn_ids", []))
+            boundary_offset = int(adoption.get("offset", 0))
+            same_history = (
+                adoption.get("identity") == identity
+                and boundary_offset <= stat.st_size
+                and adoption.get("tail") == _tail_digest(stream, boundary_offset)
+            )
             offset = int(cache.get("offset", 0))
             if (
                 cache.get("identity") != identity
@@ -271,6 +308,8 @@ def _scan(path: Path, session_id: str, cache_path: Path) -> _Scan | None:
                     # A large terminal can include an arbitrarily long response.
                     # Do not drop it permanently because discovery is chunked.
                     if current_turn:
+                        if current_turn not in completed and same_history and offset > boundary_offset:
+                            owned.add(current_turn)
                         completed.add(current_turn)
                     skipping = False
                     continue
@@ -286,6 +325,16 @@ def _scan(path: Path, session_id: str, cache_path: Path) -> _Scan | None:
                 if row.get("type") != "event_msg":
                     continue
                 turn_id = _identity(payload.get("turn_id"))
+                # Byte position is authoritative while the adopted prefix is intact.
+                # Delayed/replaced rollouts need a valid post-adoption timestamp.
+                timestamp = row.get("timestamp")
+                observed_after = (
+                    offset > boundary_offset
+                    if same_history
+                    else isinstance(timestamp, str) and handlers._iso_to_ms(timestamp) >= adoption["observed_at_ms"]
+                )
+                if turn_id and observed_after and payload.get("type") in {"task_started", "task_complete"}:
+                    owned.add(turn_id)
                 if payload.get("type") == "task_started" and turn_id:
                     started.add(turn_id)
                     current_turn = turn_id
@@ -298,13 +347,14 @@ def _scan(path: Path, session_id: str, cache_path: Path) -> _Scan | None:
                 "tail": tail,
                 "started": sorted(started),
                 "completed": sorted(completed),
+                "owned": sorted(owned),
                 "current_turn": current_turn,
                 "skipping": skipping,
             }
             if updated != cache:
                 _write(cache_path, updated)
             signature = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
-            return _Scan(started, completed, offset < stat.st_size or skipping, signature)
+            return _Scan(started, completed, offset < stat.st_size or skipping, signature, owned)
     except OSError:
         return None
 
@@ -371,13 +421,23 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
         raise ValueError("Invalid Codex home in lifecycle state")
     namespace = _key(codex_home + "\0" + session_id)
     with FileLock(root / "locks" / f"{namespace}.lock", timeout=_LOCK_SECONDS, break_on_timeout=False):
+        if "adoption" not in entry:
+            with _coordinator(root):
+                entry_path = root / "sessions" / f"{namespace}.json"
+                entry = _read(entry_path)
+                _ensure_adoption(root, namespace, entry)
+                _write(entry_path, entry)
         path_value = entry.get("rollout_path")
         path = (
             Path(path_value)
             if path_value
             else handlers._find_rollout_file(session_id, sessions_root=Path(codex_home) / "sessions")
         )
-        scan = _scan(path, session_id, root / "scans" / f"{namespace}.json") if path is not None else None
+        scan = (
+            _scan(path, session_id, root / "scans" / f"{namespace}.json", entry["adoption"])
+            if path is not None
+            else None
+        )
         started, completed = (scan.started, scan.completed) if scan is not None else (set(), set())
         requested = set(entry.get("turn_ids", []))
         outbox_directory = root / "turns" / namespace
@@ -386,7 +446,7 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
             if saved_turn:
                 requested.add(saved_turn)
         if entry.get("scan_session"):
-            requested.update(started | completed)
+            requested.update(scan.owned if scan is not None else set())
         unresolved = scan.pending if scan is not None else True
         # Persist the last attempted turn under this session's lock. A failed
         # prefix must not consume every later pass's export allowance.
@@ -450,7 +510,7 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
                     _write(outbox_path, {"status": "sent", "turn_id": turn_id})
                 else:
                     unresolved = True
-        return unresolved or (entry.get("scan_session", False) and not requested)
+        return unresolved
 
 
 def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float = _WORKER_SECONDS) -> None:

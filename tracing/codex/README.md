@@ -117,6 +117,8 @@ Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true
 
 The lifecycle runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and durably queues reconciliation. The bounded detached worker exports the root LLM span and TOOL children only after the matching complete `task_complete` rollout record.
 
+The first lifecycle hook records a fixed ownership boundary for each session. Resuming a session does not import earlier notify-era turns. Explicit lifecycle turn hints and queued outbox work remain recoverable. A turn active at adoption is eligible when its terminal record arrives later. When the rollout is unavailable or replaced, automatic discovery requires a valid record timestamp at or after adoption. Use a turn-specific lifecycle hint to recover a turn with an older or missing timestamp.
+
 Run `arize-harness hook codex reconcile` to retry pending work. Retry payloads retain their span IDs. A lost acknowledgement can cause another send after backend acceptance. Recovery after a process kill requires a later invocation or an external scheduler. Setup in this change still registers the existing notify exporter. Lifecycle registration and Codex hook approval are separate steps.
 
 ## Troubleshooting

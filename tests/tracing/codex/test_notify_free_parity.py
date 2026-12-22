@@ -245,6 +245,167 @@ def test_session_scan_recovers_missing_stop_and_duplicate_hints(runtime):
     )
 
 
+def test_adoption_excludes_notify_history_and_recovers_new_unhinted_turn(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records("old"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    assert sent == []
+    with path.open("a") as stream:
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    # A resumed session must retain its original boundary.
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    assert "new" in json.dumps(spans(sent[0])[0])
+    receipts = [json.loads(file.read_text()) for file in (state / "turns").rglob("*.json")]
+    assert receipts == [{"status": "sent", "turn_id": "new"}]
+
+
+@pytest.mark.parametrize("first_event", ["SessionStart", "SessionEnd", "Stop"])
+def test_adoption_keeps_explicit_current_turn_and_out_of_order_hints(runtime, first_event):
+    state, path, sent = runtime
+    write_rollout(path, [*turn_records("old"), *turn_records("current")])
+    lifecycle.handle_lifecycle_event(hint(path, first_event, turn_id="current"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    assert len(sent) == 1
+    assert "current" in json.dumps(sent)
+    assert not any(json.loads(file.read_text())["turn_id"] == "old" for file in (state / "turns").rglob("*.json"))
+
+
+def test_adoption_boundary_survives_bounded_scans_and_partial_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 1024)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    history = [row for index in range(10) for row in turn_records(f"old-{index}")]
+    rows = [*history, *turn_records("active")]
+    write_rollout(path, rows, newline=False)
+    # Adoption in the middle of the active terminal's final line.
+    terminal = json.dumps(rows[-1])
+    data = path.read_text()
+    path.write_text(data[: -len(terminal)] + terminal[:30])
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    with path.open("a") as stream:
+        stream.write(terminal[30:] + "\n")
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    for _ in range(60):
+        reconcile(state)
+    assert len(sent) == 2
+    receipts = {json.loads(file.read_text())["turn_id"] for file in (state / "turns").rglob("*.json")}
+    assert receipts == {"active", "new"}
+
+
+def test_delayed_rollout_adoption_uses_timestamp_without_importing_history(runtime, monkeypatch):
+    state, path, sent = runtime
+    adoption = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: adoption)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    old = turn_records("old")
+    new = turn_records("new")
+    for row in new:
+        row["timestamp"] = "2026-12-21T00:00:11.000Z"
+    write_rollout(path, [*old, *new])
+    reconcile(state)
+    assert len(sent) == 1
+    assert "new" in json.dumps(sent)
+
+
+def test_legacy_lifecycle_outbox_and_hints_survive_new_adoption_boundary(runtime, monkeypatch):
+    state, path, sent = runtime
+    write_rollout(path, [*turn_records("queued"), *turn_records("other-history")])
+    lifecycle.handle_lifecycle_event(hint(path, turn_id="queued"))
+    monkeypatch.setattr(lifecycle, "send_span_to_backend", lambda payload: False)
+    reconcile(state)
+    entry_path = next((state / "sessions").glob("*.json"))
+    entry = json.loads(entry_path.read_text())
+    entry.pop("adoption", None)
+    lifecycle._write(entry_path, entry)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    monkeypatch.setattr(lifecycle, "send_span_to_backend", lambda payload: sent.append(payload) or True)
+    path.unlink()
+    reconcile(state)
+    assert len(sent) == 1
+    assert "queued" in json.dumps(sent)
+
+
+def test_adoption_recovers_active_turn_with_oversized_post_boundary_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("active", terminal=False)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    terminal = turn_records("active")[-1]
+    terminal["payload"]["last_agent_message"] = "large-response" * 500
+    with path.open("a") as stream:
+        stream.write(json.dumps(terminal) + "\n")
+    for _ in range(10):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-response" in json.dumps(sent)
+
+
+@pytest.mark.parametrize("replacement", ["rotate", "truncate"])
+def test_adoption_replaced_rollout_excludes_old_timestamps_but_keeps_new_turns(runtime, monkeypatch, replacement):
+    state, path, sent = runtime
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    write_rollout(path, [*turn_records("old"), *turn_records("older-padding")])
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    new = turn_records("new")
+    for row in new:
+        row["timestamp"] = "2026-12-21T00:00:11.000Z"
+    if replacement == "rotate":
+        alternate = path.with_suffix(".replacement")
+        write_rollout(alternate, [*turn_records("old"), *new])
+        alternate.replace(path)
+    else:
+        write_rollout(path, [*turn_records("old"), *new])
+    reconcile(state)
+    assert len(sent) == 1
+    assert "new" in json.dumps(sent)
+    reconcile(state)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-20T00:00:00.000Z"])
+def test_delayed_history_without_new_timestamp_needs_explicit_turn_hint(runtime, timestamp):
+    state, path, sent = runtime
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("old")
+    for row in rows:
+        if timestamp is None:
+            row.pop("timestamp")
+        else:
+            row["timestamp"] = timestamp
+    write_rollout(path, rows)
+    reconcile(state)
+    assert sent == []
+    lifecycle.handle_lifecycle_event(hint(path, "Stop", turn_id="old"))
+    reconcile(state)
+    assert len(sent) == 1
+
+
+def test_adoption_recovers_previously_scanned_legacy_lifecycle_turn(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records("queued"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    entry_path = next((state / "sessions").glob("*.json"))
+    entry = json.loads(entry_path.read_text())
+    entry.pop("adoption")
+    lifecycle._write(entry_path, entry)
+    namespace = entry_path.stem
+    lifecycle._write(state / "scans" / f"{namespace}.json", {"started": ["queued"], "completed": ["queued"]})
+    reconcile(state)
+    assert len(sent) == 1
+    assert "queued" in json.dumps(sent)
+
+
 @pytest.mark.parametrize("logging", ["true", "false"])
 def test_terminal_gated_payload_matches_notify_span_contract(runtime, monkeypatch, logging):
     state, path, sent = runtime
@@ -626,8 +787,9 @@ def test_scan_cursor_recovers_after_rotation_and_truncation(runtime):
 
 def test_worker_checks_deadline_between_exports(runtime, monkeypatch):
     state, path, sent = runtime
-    write_rollout(path, [*turn_records("t1"), *turn_records("t2")])
+    write_rollout(path, [])
     lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    write_rollout(path, [*turn_records("t1"), *turn_records("t2")])
     clock = [0.0]
     monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
 
@@ -646,8 +808,9 @@ def test_worker_checks_deadline_between_exports(runtime, monkeypatch):
 def test_single_pass_caps_export_work_without_dropping_pending(runtime, monkeypatch):
     state, path, sent = runtime
     monkeypatch.setattr(lifecycle, "_MAX_EXPORTS_PER_PASS", 2)
-    write_rollout(path, [row for index in range(5) for row in turn_records(f"t{index}")])
+    write_rollout(path, [])
     lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    write_rollout(path, [row for index in range(5) for row in turn_records(f"t{index}")])
     reconcile(state)
     assert len(sent) == 2
     reconcile(state)
