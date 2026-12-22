@@ -30,8 +30,8 @@ POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="needs bash and a POSIX 
 
 ARIZE_CREDS = "ARIZE_API_KEY=test-key\nARIZE_SPACE_ID=test-space\n"
 # Answers for a fresh interactive install: backend menu, API key, space ID,
-# OTLP endpoint, user ID, project name, then three content-logging questions.
-INTERACTIVE_ARIZE = "2\ntest-key\ntest-space\n\n\n\n\n\n\n"
+# OTLP endpoint, user ID, project name, then five content-logging questions.
+INTERACTIVE_ARIZE = "2\ntest-key\ntest-space\n\n\n\n\n\n\n\n\n"
 # The same answers with --backend given, which skips the menu.
 INTERACTIVE_ARIZE_NO_MENU = INTERACTIVE_ARIZE[2:]
 BACKEND_MENU = "Which backend do you want to use?"

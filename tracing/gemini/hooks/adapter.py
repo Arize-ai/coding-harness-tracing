@@ -12,7 +12,15 @@ import platform
 import subprocess
 import time
 
-from core.common import StateManager, env, generate_trace_id, get_timestamp_ms, log, redirect_stderr_to_log_file
+from core.common import (
+    StateManager,
+    apply_harness_env,
+    env,
+    generate_trace_id,
+    get_timestamp_ms,
+    log,
+    redirect_stderr_to_log_file,
+)
 from core.constants import HARNESSES, STATE_BASE_DIR
 
 # --- Module-level constants derived from HARNESSES ---
@@ -94,6 +102,7 @@ def _is_pid_alive(pid: int) -> bool:
 
 def check_requirements() -> bool:
     """Return True if env.trace_enabled(SERVICE_NAME) is True. Create STATE_DIR if so."""
+    apply_harness_env(SERVICE_NAME)
     if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
