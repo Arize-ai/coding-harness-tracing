@@ -147,25 +147,6 @@ cd /Users/<user> && sudo -u <user> -H /usr/local/bin/arize-harness status --json
 | 1 | Nothing configured. |
 | 2 | Hooks missing for at least one harness, the config can't be read, or managed setup failed. Check `~/.arize/harness/logs/mdm.log`. |
 
-## Dry-run check
-
-Before assigning the Blueprint widely, test on one pilot Mac:
-
-1. Check the install run exits 0 and prints `device ready`.
-2. Log in as a user, wait for the first sync, and check [status](#reading-status)
-   exits 0.
-3. As that user, run a harness with spans built but not sent. For Claude Code:
-
-   ```bash
-   ARIZE_DRY_RUN=true ARIZE_VERBOSE=true claude
-   ```
-
-   Send one prompt, quit, then:
-
-   ```bash
-   grep '\[dry-run\] would send span' ~/.arize/harness/logs/claude-code.log
-   ```
-
 ## Upgrade
 
 With `PACKAGE_VERSION="latest"`, each scheduled run installs a newer stable
