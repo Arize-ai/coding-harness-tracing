@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Literal, Optional, TextIO, TypedDict
+from typing import IO, TYPE_CHECKING, Iterable, Literal, Optional, TextIO, TypedDict
 
 from core.otlp_proto import otlp_json_to_protobuf
 
@@ -1437,6 +1437,24 @@ class StateManager:
                 self._write(data)
         except Exception as e:
             error(f"set_state failed for key={key}: {e}")
+
+    def get_all(self) -> dict:
+        """Return a copy of the whole state in one read. Doesn't lock, like get()."""
+        return dict(self._read_safe())
+
+    def update(self, values: "dict[str, str]", remove: Iterable[str] = ()) -> None:
+        """Set *values* and remove *remove* keys in one locked read-modify-write."""
+        if self.state_file is None:
+            return
+        try:
+            with self._lock():
+                data = self._read_safe()
+                for key in remove:
+                    data.pop(key, None)
+                data.update({key: str(value) for key, value in values.items()})
+                self._write(data)
+        except Exception as e:
+            error(f"update_state failed: {e}")
 
     def delete(self, key: str) -> None:
         """Remove a key. No-op if missing. Acquires lock."""

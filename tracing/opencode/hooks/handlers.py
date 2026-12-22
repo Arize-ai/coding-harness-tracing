@@ -46,6 +46,7 @@ from tracing.opencode.constants import HARNESS_NAME
 from tracing.opencode.hooks.adapter import (
     SCOPE_NAME,
     SERVICE_NAME,
+    STATE_DIR,
     check_requirements,
     ensure_session_initialized,
     resolve_session,
@@ -242,6 +243,20 @@ def _agent_span_id(state: StateManager, session_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_CURRENT_TURN_KEYS = (
+    "current_trace_id",
+    "current_trace_span_id",
+    "current_trace_start_time",
+    "current_trace_prompt",
+    "current_user_message_id",
+)
+
+
+def _clear_current_turn(state: StateManager) -> None:
+    for key in _CURRENT_TURN_KEYS:
+        state.delete(key)
+
+
 def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile fail-safe)") -> None:
     """Emit a CHAIN root for any pending turn, then clear trace state.
 
@@ -288,11 +303,7 @@ def _close_pending_turn(state: StateManager, reason: str = "(closed by reconcile
     if pending_uid:
         state.set(f"closed_user_{pending_uid}", "1")
 
-    state.delete("current_trace_id")
-    state.delete("current_trace_span_id")
-    state.delete("current_trace_start_time")
-    state.delete("current_trace_prompt")
-    state.delete("current_user_message_id")
+    _clear_current_turn(state)
 
 
 def _open_turn_if_new(state: StateManager, user_info: dict, user_parts: list) -> None:
@@ -778,6 +789,140 @@ def _reconcile_child_sessions(state: StateManager, child_sessions: list, *, fina
 
 
 # ---------------------------------------------------------------------------
+# Tracing-off bookkeeping
+# ---------------------------------------------------------------------------
+
+
+_OFF_WATERMARK = "tracing_off_seen_ms"
+
+
+def _add_marker(existing: dict, updates: dict, key: str) -> None:
+    if key not in existing:
+        updates[key] = "1"
+
+
+def _mark_message(existing: dict, updates: dict, message: dict) -> None:
+    """Queue markers for one message and its tool parts, finished or not.
+
+    A user message not already closed also gets ``off_user_<id>``: its turn was closed while tracing was off.
+    """
+    info = message.get("info") or {}
+    message_id = info.get("id")
+    role = info.get("role")
+    if role == "user" and f"closed_user_{message_id}" not in existing:
+        updates[f"closed_user_{message_id}"] = "1"
+        updates[f"off_user_{message_id}"] = "1"
+    elif role == "assistant":
+        _add_marker(existing, updates, f"emitted_msg_{message_id}")
+    for tool_part in _tool_parts(message.get("parts") or []):
+        call_id = tool_part.get("callID")
+        if isinstance(call_id, str) and call_id:
+            _add_marker(existing, updates, f"emitted_tool_{call_id}")
+
+
+def _created_at_or_before(info: Any, watermark: Optional[int]) -> bool:
+    """True only when ``info.time.created`` is valid and not after *watermark*."""
+    if watermark is None or not isinstance(info, dict) or not isinstance(info.get("time") or {}, dict):
+        return False
+    created = _timestamp_value((info.get("time") or {}).get("created"))
+    return created is not None and created <= watermark
+
+
+def _child_session_id(child: Any) -> str:
+    if not isinstance(child, dict):
+        return ""
+    child_id = child.get("sessionID")
+    return child_id if isinstance(child_id, str) else ""
+
+
+def _child_list(children: Any) -> list:
+    return children if isinstance(children, list) else []
+
+
+def _handle_tracing_off(input_json: dict, off_seen_ms: int) -> None:
+    """Mark the snapshot as handled without sending, so re-enabling tracing never replays it.
+
+    *off_seen_ms* is when tracing was read as off, before waiting for the handler lock.
+    """
+    state = resolve_session(input_json)
+    existing = state.get_all()
+    prior = _timestamp_value(existing.get(_OFF_WATERMARK))
+    # The watermark and the open turn's cancellation go in one write before the walk, so a walk
+    # or batch write that fails below never leaves the watermark with an open turn.
+    first = {_OFF_WATERMARK: str(off_seen_ms if prior is None else max(prior, off_seen_ms))}
+    pending_uid = existing.get("current_user_message_id")
+    if pending_uid:
+        _mark_message(existing, first, {"info": {"id": pending_uid, "role": "user"}})
+    state.update(first, remove=_CURRENT_TURN_KEYS)
+    existing.update(first)
+
+    updates: dict[str, str] = {}
+    messages = _validated_messages(input_json.get("messages"), input_json.get("sessionID") or "")
+    for message in messages or []:
+        _mark_message(existing, updates, message)
+
+    for child in _child_list(input_json.get("childSessions")):
+        child_id = _child_session_id(child)
+        if not child_id:
+            continue
+        _add_marker(existing, updates, f"emitted_agent_{child_id}")
+        for message in _validated_messages(child.get("messages"), child_id) or []:
+            _mark_message(existing, updates, message)
+    for child_id in _pending_child_finalizers(state):
+        _add_marker(existing, updates, f"emitted_agent_{child_id}")
+
+    state.update(updates, remove=(_PENDING_CHILD_FINALIZERS,))
+
+
+def _skip_off_period(state: StateManager, messages: list, children: Any) -> None:
+    """Mark unmarked off-period items so they're never sent.
+
+    Off-period means created at or before the watermark, or an assistant reply to a turn closed while off.
+    """
+    existing = state.get_all()
+    if _OFF_WATERMARK not in existing:
+        return
+    watermark = _timestamp_value(existing.get(_OFF_WATERMARK))
+    updates: dict[str, str] = {}
+
+    def skip(info: Any) -> bool:
+        if _created_at_or_before(info, watermark):
+            return True
+        if not isinstance(info, dict) or info.get("role") != "assistant":
+            return False
+        key = f"off_user_{info.get('parentID')}"
+        return key in existing or key in updates
+
+    for message in messages:
+        if skip(message.get("info")):
+            _mark_message(existing, updates, message)
+
+    forget = set()
+    for child in _child_list(children):
+        child_id = _child_session_id(child)
+        if not child_id:
+            continue
+        if _created_at_or_before(child.get("info"), watermark):
+            _add_marker(existing, updates, f"emitted_agent_{child_id}")
+            forget.add(child_id)
+        for message in _validated_messages(child.get("messages"), child_id) or []:
+            if skip(message.get("info")):
+                _mark_message(existing, updates, message)
+
+    remove: list[str] = []
+    pending = _pending_child_finalizers(state)
+    if forget & pending.keys():
+        for child_id in forget:
+            pending.pop(child_id, None)
+        if pending:
+            updates[_PENDING_CHILD_FINALIZERS] = json.dumps(pending, separators=(",", ":"), sort_keys=True)
+        else:
+            remove.append(_PENDING_CHILD_FINALIZERS)
+    if updates or remove:
+        state.update(updates, remove=remove)
+
+
+# ---------------------------------------------------------------------------
 # Core reconcile walk
 # ---------------------------------------------------------------------------
 
@@ -834,6 +979,7 @@ def _handle_reconcile(input_json: dict) -> None:
     messages = _validated_messages(input_json.get("messages"), snapshot_session_id)
     if messages is None:
         return
+    _skip_off_period(state, messages, input_json.get("childSessions"))
     _reconcile_messages(state, messages)
     _reconcile_child_sessions(state, input_json.get("childSessions") or [])
 
@@ -848,6 +994,7 @@ def _handle_close(input_json: dict) -> None:
     messages = _validated_messages(input_json.get("messages"), snapshot_session_id)
     if messages is None:
         return
+    _skip_off_period(state, messages, input_json.get("childSessions"))
     final = _reconcile_messages(state, messages)
     _reconcile_child_sessions(state, input_json.get("childSessions") or [], finalize_agents=True)
 
@@ -891,11 +1038,7 @@ def _handle_close(input_json: dict) -> None:
     if pending_uid:
         state.set(f"closed_user_{pending_uid}", "1")
 
-    state.delete("current_trace_id")
-    state.delete("current_trace_span_id")
-    state.delete("current_trace_start_time")
-    state.delete("current_trace_prompt")
-    state.delete("current_user_message_id")
+    _clear_current_turn(state)
 
 
 # ---------------------------------------------------------------------------
@@ -906,8 +1049,10 @@ def _handle_close(input_json: dict) -> None:
 def main() -> None:
     """Hook entry point. NEVER raises — always returns even on internal error."""
     try:
-        if not check_requirements():
-            return
+        observed_ms = get_timestamp_ms()
+        tracing_on = check_requirements()
+        if not tracing_on:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
         input_json = _read_stdin()
         if not isinstance(input_json, dict) or not input_json:
             return
@@ -919,7 +1064,12 @@ def main() -> None:
         with FileLock(handler_lock, timeout=30.0, break_on_timeout=False):
             lock_state.init_state()
             kind = input_json.get("type")
-            if kind == "reconcile":
+            if kind in ("reconcile", "close") and not tracing_on:
+                try:
+                    _handle_tracing_off(input_json, observed_ms)
+                except Exception as exc:  # noqa: BLE001
+                    error(f"opencode tracing-off pass failed: {exc!r}")
+            elif kind == "reconcile":
                 try:
                     _handle_reconcile(input_json)
                 except Exception as exc:  # noqa: BLE001
