@@ -17,7 +17,7 @@ Use the lifecycle integration for Codex CLI 0.179.0. Register these observers in
 | Interrupt | `hook codex interrupt` |
 | SessionEnd | `hook codex session-end` |
 
-Each command uses the absolute path of the persistent `arize-harness` installation. The short observers record pending reconciliation. A bounded detached worker reads the session rollout and exports a root LLM span with TOOL children after the exact turn's durable `task_complete` record. Content, tools, timing, and token usage come from that completed turn. Stop can precede completion or request continuation, so it is not terminal proof.
+Each command uses the absolute path of the persistent `arize-harness` installation. The short observers start a bounded watcher for the current session. It reads that session's rollout and exports a root LLM span with TOOL children after the exact turn's newline-complete `task_complete` record. Content, tools, timing, and token usage come from that completed turn. Stop can precede completion or request continuation, so it is not terminal proof. Delivery is best effort.
 
 Preserve foreign `notify` argv exactly, including Computer Use callbacks. Use the installer to migrate recognized tracing-owned notify and legacy hook entries. Do not wrap or chain callbacks. This integration has no notify fallback.
 
@@ -89,11 +89,11 @@ Merge string values into the `env` block of `~/.arize/harness/settings/codex.jso
 
 Setup ignores runtime project overrides. Reinstall preserves the saved project unless the user enters a replacement. Consult the main environment-variable reference for other shared settings.
 
-## Recovery and troubleshooting
+## Completion and troubleshooting
 
-Check `~/.arize/harness/logs/codex.log` for errors and `~/.arize/harness/state/codex/lifecycle/` for pending work. Use a later trusted lifecycle event or run `arize-harness hook codex reconcile` to retry pending reconciliation. A bounded worker cannot guarantee delivery after a process kill with no later invocation. A lost export acknowledgement can cause a retry after server acceptance. Stable span IDs do not prove transport exactly-once delivery.
+Check `~/.arize/harness/logs/codex.log` for errors and `~/.arize/harness/state/codex/lifecycle/` for session metadata. A watcher polls for up to 30 seconds and exits after the requested completion is attempted. It records the attempt before sending. Failed exports are not queued for retry, and timeout or process failure can lose a turn. A later lifecycle event can start another watcher for the session.
 
-If registration is missing, rerun setup. If activation is unverified, inspect `/hooks` in Codex. If spans are missing, check the tracing toggle, backend endpoint, project, and authentication. Preserve pending state and worker locks during diagnosis.
+If registration is missing, rerun setup. If activation is unverified, inspect `/hooks` in Codex. If spans are missing, check the tracing toggle, backend endpoint, project, and authentication. Preserve session metadata and live locks during diagnosis.
 
 ## Uninstall
 
@@ -101,12 +101,8 @@ If registration is missing, rerun setup. If activation is unverified, inspect `/
 arize-harness uninstall codex
 ```
 
-Uninstall removes owned registration and backend entries. It preserves unrelated hooks, changed entries, foreign notify argv, pending state, and lock files.
+Uninstall removes owned registration and backend entries. It preserves unrelated hooks, changed entries, foreign notify argv, session metadata, and lock files.
 
-## Lifecycle watcher scope
+## Lifecycle scope
 
-Lifecycle observers start a bounded watcher for one main-thread session. The watcher waits for the exact matching, newline-complete `task_complete` rollout record before exporting the LLM span and TOOL children. Stop and Interrupt alone do not close a turn. Watchers stop after completion or a 30-second cooperative deadline. A delayed terminal with no later lifecycle event can be lost.
-
-Delivery is best effort. The attempt cursor advances before transport. Failed or interrupted sends are not replayed on later hooks or process restarts. There is no delivery queue or global recovery command. With tracing disabled, observers do not spawn watchers or record new observations. Watchers refresh tracing and privacy settings before sending.
-
-Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+The lifecycle watcher covers main-thread turns only. Codex subagents share the root session ID but use separate transcripts. Inputs with a nonempty `agent_id` are ignored before changing main-thread state, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
