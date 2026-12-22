@@ -7,7 +7,17 @@ import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from core.common import build_multi_span, build_span, env, generate_span_id, redact_content, skill_name_of
+from core.common import (
+    build_multi_span,
+    build_span,
+    env,
+    exported_skill_name,
+    generate_span_id,
+    is_skill_tool,
+    redact_content,
+    redact_skill_name,
+    skill_name_of,
+)
 from core.event_model import AgentEvent, BaseEvent, EventGraph, EventStatus, ModelCallEvent, ToolEvent, TurnEvent
 from tracing.claude_code.constants import HARNESS_NAME
 
@@ -159,10 +169,12 @@ def _span_fields(event: BaseEvent, model_call_number: int) -> tuple[str, str, di
         )
         if event.agent_id:
             attrs["subagent.id"] = event.agent_id
-        skill_name = skill_name_of(HARNESS_NAME, event.tool_name, event.input)
-        if skill_name:
-            attrs["skill.name"] = skill_name
-            _put_content(attrs, "input.value", event.input, env.log_skill_details)
+        if is_skill_tool(HARNESS_NAME, event.tool_name):
+            skill_name = exported_skill_name(skill_name_of(HARNESS_NAME, event.tool_name, event.input))
+            if skill_name:
+                attrs["skill.name"] = skill_name
+            tool_input = event.input if env.log_skill_names else redact_skill_name(HARNESS_NAME, event.input)
+            _put_content(attrs, "input.value", tool_input, env.log_skill_details)
             _put_content(attrs, "output.value", event.output, env.log_skill_details)
             _put_content(attrs, "error.message", event.error, env.log_skill_details)
             return event.tool_name or "Tool", "TOOL", attrs
@@ -239,7 +251,7 @@ def _content_string(value: Any) -> str:
 
 
 def _status(event: BaseEvent) -> tuple[int, str]:
-    if isinstance(event, ToolEvent) and skill_name_of(HARNESS_NAME, event.tool_name, event.input):
+    if isinstance(event, ToolEvent) and is_skill_tool(HARNESS_NAME, event.tool_name):
         allowed = env.log_skill_details
     elif isinstance(event, (AgentEvent, ToolEvent)):
         allowed = env.log_tool_content

@@ -1497,7 +1497,7 @@ class TestSpanServiceMetadata:
 
 
 # ---------------------------------------------------------------------------
-# Skill spans: skill.name always sent; content gated only on ARIZE_LOG_SKILL_DETAILS
+# Skill spans: content gated on ARIZE_LOG_SKILL_DETAILS, the name on ARIZE_LOG_SKILL_NAMES
 # ---------------------------------------------------------------------------
 
 _SKILL = "zq-skill-7731"
@@ -1506,8 +1506,8 @@ _SKILL_ERR = "ZQ_SKILL_ERROR_4410"
 _BASH_CMD = "echo ZQ_BASH_CMD_3307"
 
 
-def _skill_and_bash_payload(skill_error=False):
-    payload = _make_payload_with_tool("skill", {"name": _SKILL})
+def _skill_and_bash_payload(skill_error=False, skill_input=None):
+    payload = _make_payload_with_tool("skill", {"name": _SKILL} if skill_input is None else skill_input)
     parts = payload["messages"][1]["parts"]
     skill_state = parts[1]["state"]
     skill_state["title"] = f"Loaded skill: {_SKILL}"
@@ -1538,8 +1538,10 @@ class TestSkillDetails:
     @pytest.fixture(autouse=True)
     def _clear(self, monkeypatch):
         monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS", raising=False)
+        monkeypatch.delenv("ARIZE_LOG_SKILL_NAMES", raising=False)
 
-    def _flags(self, monkeypatch, skill_on, content, details):
+    def _flags(self, monkeypatch, skill_on, content, details, names=True):
+        monkeypatch.setenv("ARIZE_LOG_SKILL_NAMES", str(names).lower())
         monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", str(skill_on).lower())
         monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", str(content).lower())
         monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", str(details).lower())
@@ -1601,5 +1603,53 @@ class TestSkillDetails:
             env.__dict__.pop("_logging_config", None)
         skill, _ = self._tools(captured_spans)
         a = _get_attrs(skill)
-        assert a["skill.name"]["stringValue"] == _SKILL
+        assert a["skill.name"]["stringValue"] == f"<redacted ({len(_SKILL)} chars)>"
         assert _SKILL_BODY not in a["output.value"]["stringValue"]
+
+    @pytest.mark.parametrize("names", [True, False])
+    def test_names_flag(self, mock_resolve, mock_ensure, state, captured_spans, monkeypatch, names):
+        self._flags(monkeypatch, True, True, True, names=names)
+        _handle_close(_skill_and_bash_payload(skill_input={"name": _SKILL, "args": "ZQ_ARGS_1"}))
+        skill, _ = self._tools(captured_spans)
+        a = {k: v["stringValue"] for k, v in _get_attrs(skill).items() if "stringValue" in v}
+
+        assert a["skill.name"] == (_SKILL if names else f"<redacted ({len(_SKILL)} chars)>")
+        assert (_SKILL in a["input.value"]) is names
+        assert (_SKILL in a["tool.description"]) is names
+        assert "ZQ_ARGS_1" in a["input.value"]
+        assert _SKILL_BODY in a["output.value"]
+
+    @pytest.mark.parametrize("skill_error", [False, True])
+    def test_skill_without_name_still_redacted(
+        self, mock_resolve, mock_ensure, state, captured_spans, monkeypatch, skill_error
+    ):
+        self._flags(monkeypatch, False, True, True)
+        _handle_close(_skill_and_bash_payload(skill_error=skill_error, skill_input={"args": "ZQ_ARGS_2"}))
+        skill, _ = self._tools(captured_spans)
+        text = json.dumps(_get_span(skill))
+        assert "skill.name" not in text
+        for secret in ("ZQ_ARGS_2", _SKILL_BODY, _SKILL_ERR):
+            assert secret not in text
+
+    def test_per_harness_settings_override_global(self, tmp_path, monkeypatch):
+        from core import constants
+        from core.common import env
+        from tracing.opencode.hooks.adapter import check_requirements
+
+        monkeypatch.setattr(
+            "core.config.load_effective_config", lambda config_path=None: {"logging": {"skill_details": True}}
+        )
+        env.__dict__.pop("_logging_config", None)
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "true")
+        monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS")
+        settings = constants.SETTINGS_DIR / "opencode.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true", "ARIZE_LOG_SKILL_DETAILS": "false"}}))
+        monkeypatch.setattr("tracing.opencode.hooks.adapter.STATE_DIR", tmp_path / "state")
+        try:
+            assert env.log_skill_details is True
+            assert check_requirements() is True
+            assert env.log_skill_details is False
+        finally:
+            env.__dict__.pop("_logging_config", None)

@@ -265,6 +265,10 @@ class _Env:
     def log_skill_details(self) -> bool:
         return self._resolve_log_flag("ARIZE_LOG_SKILL_DETAILS", "skill_details", False)
 
+    @property
+    def log_skill_names(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_NAMES", "skill_names", False)
+
 
 env = _Env()
 
@@ -619,20 +623,54 @@ _SKILL_TOOLS: dict[str, tuple[str, str]] = {
 }
 
 
-def skill_name_of(harness: str, tool_name: Optional[str], tool_input: object) -> Optional[str]:
-    """Return the skill name if this tool call invokes a skill, else None. Accepts a dict or JSON string input."""
+def is_skill_tool(harness: str, tool_name: Optional[str]) -> bool:
+    """Return True if tool_name is this harness's skill tool, whatever its input."""
     entry = _SKILL_TOOLS.get(harness)
-    if entry is None or tool_name != entry[0]:
-        return None
+    return entry is not None and tool_name == entry[0]
+
+
+def _parse_tool_input(tool_input: object) -> object:
     if isinstance(tool_input, str):
         try:
-            tool_input = json.loads(tool_input)
+            return json.loads(tool_input)
         except ValueError:
             return None
-    if not isinstance(tool_input, dict):
+    return tool_input
+
+
+def skill_name_of(harness: str, tool_name: Optional[str], tool_input: object) -> Optional[str]:
+    """Return the skill name if this tool call invokes a skill, else None. Accepts a dict or JSON string input."""
+    if not is_skill_tool(harness, tool_name):
         return None
-    name = tool_input.get(entry[1])
+    parsed = _parse_tool_input(tool_input)
+    if not isinstance(parsed, dict):
+        return None
+    name = parsed.get(_SKILL_TOOLS[harness][1])
     return name if isinstance(name, str) and name else None
+
+
+def exported_skill_name(skill_name: Optional[str]) -> Optional[str]:
+    """Return the skill.name value to send: the name, or a redaction marker when names are off."""
+    if not skill_name:
+        return None
+    return redact_content(env.log_skill_names, skill_name)
+
+
+def redact_skill_name(harness: str, tool_input: object) -> object:
+    """Return tool_input with the skill-name value redacted, keeping its type (dict or JSON string)."""
+    parsed = _parse_tool_input(tool_input)
+    key = _SKILL_TOOLS[harness][1]
+    if not isinstance(parsed, dict) or not isinstance(parsed.get(key), str):
+        return tool_input
+    redacted = {**parsed, key: redact_content(False, parsed[key])}
+    return json.dumps(redacted) if isinstance(tool_input, str) else redacted
+
+
+def scrub_skill_name(text: str, skill_name: Optional[str]) -> str:
+    """Redact the skill name inside a short description string."""
+    if not skill_name or not text:
+        return text
+    return text.replace(skill_name, redact_content(False, skill_name))
 
 
 # ---------------------------------------------------------------------------

@@ -30,11 +30,15 @@ from core.common import (
     debug_dump,
     env,
     error,
+    exported_skill_name,
     generate_span_id,
     generate_trace_id,
     get_timestamp_ms,
+    is_skill_tool,
     log,
     redact_content,
+    redact_skill_name,
+    scrub_skill_name,
     send_span,
     skill_name_of,
 )
@@ -530,12 +534,18 @@ def _emit_tool_span(
         output_raw = _string_value(tstate.get("output"))
     title_raw = _string_value(tstate.get("title"))
 
+    is_skill = is_skill_tool(HARNESS_NAME, tool_name)
+    found_name = skill_name_of(HARNESS_NAME, tool_name, tool_input)
+    skill_name = exported_skill_name(found_name)
+    if is_skill and not env.log_skill_names:
+        tool_input = redact_skill_name(HARNESS_NAME, tool_input)
+        title_raw = scrub_skill_name(title_raw, found_name)
+
     input_json_str = json.dumps(tool_input) if isinstance(tool_input, (dict, list)) else str(tool_input)
 
     specialized = _per_tool_attrs(tool_name, tool_input if isinstance(tool_input, dict) else {})
-    skill_name = skill_name_of(HARNESS_NAME, tool_name, tool_input)
-    content_ok = env.log_skill_details if skill_name else env.log_tool_content
-    details_ok = env.log_skill_details if skill_name else env.log_tool_details
+    content_ok = env.log_skill_details if is_skill else env.log_tool_content
+    details_ok = env.log_skill_details if is_skill else env.log_tool_details
 
     attrs: dict[str, Any] = {
         "session.id": session_id,

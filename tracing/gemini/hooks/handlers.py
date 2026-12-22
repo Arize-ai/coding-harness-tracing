@@ -15,11 +15,14 @@ from core.common import (
     debug_dump,
     env,
     error,
+    exported_skill_name,
     generate_span_id,
     generate_trace_id,
     get_timestamp_ms,
+    is_skill_tool,
     log,
     redact_content,
+    redact_skill_name,
     send_span,
     skill_name_of,
 )
@@ -612,9 +615,13 @@ def _handle_after_tool(input_json: dict) -> None:
     end_time = str(get_timestamp_ms())
     state.delete(f"tool_{tool_id}_start")
 
-    skill_name = skill_name_of(SERVICE_NAME, tool_name, tool_args_raw)
-    content_ok = env.log_skill_details if skill_name else env.log_tool_content
-    details_ok = env.log_skill_details if skill_name else env.log_tool_details
+    is_skill = is_skill_tool(SERVICE_NAME, tool_name)
+    skill_name = exported_skill_name(skill_name_of(SERVICE_NAME, tool_name, tool_args_raw))
+    if is_skill and not env.log_skill_names:
+        tool_input = str(redact_skill_name(SERVICE_NAME, tool_input))
+        tool_description = tool_input[:200]
+    content_ok = env.log_skill_details if is_skill else env.log_tool_content
+    details_ok = env.log_skill_details if is_skill else env.log_tool_details
 
     tool_input = redact_content(content_ok, tool_input)
     tool_output = redact_content(content_ok, tool_output)

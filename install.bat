@@ -382,7 +382,7 @@ echo   Non-interactive install reads the environment: ARIZE_API_KEY and ARIZE_SP
 echo   PHOENIX_ENDPOINT and PHOENIX_API_KEY for Phoenix, plus optional
 echo   ARIZE_BACKEND, ARIZE_USER_ID, ARIZE_OTLP_ENDPOINT,
 echo   ARIZE_LOG_PROMPTS, ARIZE_LOG_TOOL_DETAILS, ARIZE_LOG_TOOL_CONTENT,
-echo   ARIZE_LOG_SKILL_DETAILS — all
+echo   ARIZE_LOG_SKILL_DETAILS, ARIZE_LOG_SKILL_NAMES — all
 echo   off unless set to true.
 echo.
 echo   Examples:

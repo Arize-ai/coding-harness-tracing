@@ -1691,8 +1691,10 @@ class TestSkillDetails:
         state.set("current_trace_id", "a" * 32)
         state.set("current_trace_span_id", "b" * 16)
         monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS", raising=False)
+        monkeypatch.delenv("ARIZE_LOG_SKILL_NAMES", raising=False)
 
-    def _flags(self, monkeypatch, skill_on, content, details):
+    def _flags(self, monkeypatch, skill_on, content, details, names=True):
+        monkeypatch.setenv("ARIZE_LOG_SKILL_NAMES", str(names).lower())
         monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", str(skill_on).lower())
         monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", str(content).lower())
         monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", str(details).lower())
@@ -1730,8 +1732,53 @@ class TestSkillDetails:
         finally:
             env.__dict__.pop("_logging_config", None)
         skill = _strings(captured_spans[0])
-        assert skill["skill.name"] == _SKILL
+        assert skill["skill.name"] == f"<redacted ({len(_SKILL)} chars)>"
         assert _SKILL_BODY not in skill["output.value"]
+
+    @pytest.mark.parametrize("names", [True, False])
+    def test_names_flag(self, mock_resolve, state, captured_spans, monkeypatch, names):
+        self._flags(monkeypatch, True, True, True, names=names)
+        inp = _skill_input()
+        inp["tool_input"] = {"name": _SKILL, "args": "ZQ_ARGS_1"}
+        _handle_after_tool(inp)
+        skill = _strings(captured_spans[0])
+
+        assert skill["skill.name"] == (_SKILL if names else f"<redacted ({len(_SKILL)} chars)>")
+        assert (_SKILL in skill["input.value"]) is names
+        assert (_SKILL in skill["tool.description"]) is names
+        assert "ZQ_ARGS_1" in skill["input.value"]
+
+    def test_skill_without_name_still_redacted(self, mock_resolve, state, captured_spans, monkeypatch):
+        self._flags(monkeypatch, False, True, True)
+        inp = _skill_input()
+        inp["tool_input"] = {"args": "ZQ_ARGS_2"}
+        _handle_after_tool(inp)
+        skill = _strings(captured_spans[0])
+        assert "skill.name" not in skill
+        assert all("ZQ_ARGS_2" not in v and _SKILL_BODY not in v for v in skill.values())
+
+    def test_per_harness_settings_override_global(self, tmp_path, monkeypatch):
+        from core import constants
+        from core.common import env
+        from tracing.gemini.hooks.adapter import check_requirements
+
+        monkeypatch.setattr(
+            "core.config.load_effective_config", lambda config_path=None: {"logging": {"skill_details": True}}
+        )
+        env.__dict__.pop("_logging_config", None)
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "true")
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "true")
+        monkeypatch.delenv("ARIZE_LOG_SKILL_DETAILS")
+        settings = constants.SETTINGS_DIR / "gemini.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true", "ARIZE_LOG_SKILL_DETAILS": "false"}}))
+        monkeypatch.setattr("tracing.gemini.hooks.adapter.STATE_DIR", tmp_path / "state")
+        try:
+            assert env.log_skill_details is True
+            assert check_requirements() is True
+            assert env.log_skill_details is False
+        finally:
+            env.__dict__.pop("_logging_config", None)
 
     def test_other_harness_skill_tool_name_not_matched(self, mock_resolve, state, captured_spans, monkeypatch):
         self._flags(monkeypatch, False, True, True)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 
-from core.common import StateManager, env, get_timestamp_ms, log, redirect_stderr_to_log_file
+from core.common import StateManager, apply_harness_env, env, get_timestamp_ms, log, redirect_stderr_to_log_file
 from core.constants import HARNESSES, STATE_BASE_DIR
 
 # --- Module-level constants derived from HARNESSES ---
@@ -26,6 +26,7 @@ redirect_stderr_to_log_file()
 
 def check_requirements() -> bool:
     """Return True if env.trace_enabled(SERVICE_NAME) is True. Create STATE_DIR if so."""
+    apply_harness_env(SERVICE_NAME)
     if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
