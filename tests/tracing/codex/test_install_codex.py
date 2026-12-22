@@ -1636,17 +1636,17 @@ class TestLifecycleInstallation:
             getattr(codex_install, final_operation)()
         assert_registration((final_operation or operations[0]) == "install")
 
-    def test_uninstall_keeps_pending_state_and_lock_inodes(self, fake_home, mock_prompts):
+    def test_uninstall_keeps_legacy_state_and_lock_inodes(self, fake_home, mock_prompts):
         codex_install.install()
         state = fake_home / ".arize/harness/state/codex/lifecycle"
         state.mkdir(parents=True, exist_ok=True)
-        pending = state / "pending.json"
-        pending.write_text('{"pending": true}')
+        legacy_state = state / "pending.json"
+        legacy_state.write_text('{"pending": true}')
         lock = state / "worker.lock"
         lock.touch()
         inode = lock.stat().st_ino
         codex_install.uninstall()
-        assert pending.read_text() == '{"pending": true}'
+        assert legacy_state.read_text() == '{"pending": true}'
         assert lock.stat().st_ino == inode
 
     def test_failed_setup_rollback_preserves_concurrent_other_harness(self, fake_home, mock_prompts, monkeypatch):
