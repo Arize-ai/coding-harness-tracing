@@ -35,6 +35,7 @@ _SCAN_BYTES = 4 * 1024 * 1024
 _SCAN_LINE_BYTES = 64 * 1024
 _MAX_EXPORTS_PER_PASS = 8
 _MAX_SESSIONS_PER_PASS = 32
+_MAX_INTAKE_PER_PASS = 32
 
 
 def _state_root() -> Path:
@@ -228,29 +229,43 @@ def handle_lifecycle_event(input_json: dict) -> None:
         error("Codex lifecycle hint retained; reconciliation deferred")
 
 
-def _drain_intake(root: Path) -> None:
-    """Merge published metadata under coordinator, safely replaying after a crash."""
-    for pending in sorted((root / "intake").glob("*.json")):
-        hint = _read(pending)
-        namespace = _key(hint["codex_home"] + "\0" + hint["session_id"])
-        path = root / "sessions" / f"{namespace}.json"
-        entry = _read(path)
-        if not entry:
-            entry = hint
-        else:
-            entry["turn_ids"] = sorted(set(entry.get("turn_ids", [])) | set(hint["turn_ids"]))
-            entry["scan_session"] = entry.get("scan_session", False) or hint["scan_session"]
-            if hint.get("rollout_path"):
-                entry["rollout_path"] = hint["rollout_path"]
-            if "adoption" not in entry:
-                _ensure_adoption(root, namespace, entry)
-            if hint["adoption"]["observed_at_ms"] < entry["adoption"]["observed_at_ms"]:
-                entry["adoption"] = hint["adoption"]
-        _write(path, entry)
-        control = _read(root / "control.json")
-        control["generation"] = int(control.get("generation", 0)) + 1
-        _write(root / "control.json", control)
-        pending.unlink()
+def _has_intake(root: Path) -> bool:
+    with os.scandir(root / "intake") as entries:
+        return any(entry.name.endswith(".json") for entry in entries)
+
+
+def _drain_intake(root: Path, *, deadline: float | None = None) -> None:
+    """Merge one bounded metadata batch under coordinator, retaining replayable work."""
+    with os.scandir(root / "intake") as entries:
+        pending = (Path(entry.path) for entry in entries if entry.name.endswith(".json"))
+        for index, path in enumerate(pending):
+            if index >= _MAX_INTAKE_PER_PASS or (deadline is not None and time.monotonic() >= deadline):
+                break
+            _merge_intake(root, path)
+
+
+def _merge_intake(root: Path, pending: Path) -> None:
+    """Commit one hint before removal, safely replaying either write after a crash."""
+    hint = _read(pending)
+    namespace = _key(hint["codex_home"] + "\0" + hint["session_id"])
+    path = root / "sessions" / f"{namespace}.json"
+    entry = _read(path)
+    if not entry:
+        entry = hint
+    else:
+        entry["turn_ids"] = sorted(set(entry.get("turn_ids", [])) | set(hint["turn_ids"]))
+        entry["scan_session"] = entry.get("scan_session", False) or hint["scan_session"]
+        if hint.get("rollout_path"):
+            entry["rollout_path"] = hint["rollout_path"]
+        if "adoption" not in entry:
+            _ensure_adoption(root, namespace, entry)
+        if hint["adoption"]["observed_at_ms"] < entry["adoption"]["observed_at_ms"]:
+            entry["adoption"] = hint["adoption"]
+    _write(path, entry)
+    control = _read(root / "control.json")
+    control["generation"] = int(control.get("generation", 0)) + 1
+    _write(root / "control.json", control)
+    pending.unlink()
 
 
 class _Environment:
@@ -649,6 +664,7 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
 
 def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float = _WORKER_SECONDS) -> None:
     """Run at most one bounded reconciler. Timeout retains pending hints and outbox."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
     root = state_root if state_root is not None else _state_root()
     _prepare(root)
     lifetime = _lifetime(root)
@@ -659,7 +675,6 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
             return
         covered_generation = _generation(root)
     environment = _Environment()
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
     released = False
     cycle_generation: int | None = None
     remaining: deque[Path] = deque()
@@ -671,7 +686,7 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                 _tighten_pending_privacy(root)
                 return
             with _coordinator(root):
-                _drain_intake(root)
+                _drain_intake(root, deadline=deadline if timeout_seconds > 0 else None)
                 generation = _generation(root)
                 if cycle_generation != generation or not remaining:
                     cycle_generation = generation
@@ -697,7 +712,7 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                     error("Codex reconciliation deferred: state or rollout unavailable")
                     unresolved = True
             with _coordinator(root):
-                _drain_intake(root)
+                intake_pending = _has_intake(root)
                 if last_entry is not None:
                     control = _read(root / "control.json")
                     control["session_cursor"] = last_entry
@@ -708,12 +723,17 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                     covered_generation = current_generation
                 expired = time.monotonic() >= deadline
                 disabled = not _read(root / "control.json").get("installation_enabled", True)
-                if expired or disabled or (cycle_complete and not unresolved):
+                if expired or disabled or (cycle_complete and not unresolved and not intake_pending):
                     # Keep final generation check, lifetime release and any handoff
                     # atomic against enqueue. Visited retries do not chain workers.
                     lifetime.__exit__(None, None, None)
                     released = True
-                    if expired and not disabled and current_generation != covered_generation and _tracing_enabled():
+                    if (
+                        expired
+                        and not disabled
+                        and (intake_pending or current_generation != covered_generation)
+                        and _tracing_enabled()
+                    ):
                         # Do not make transient settings overrides the next worker's
                         # inherited defaults when the settings are later removed.
                         environment.restore()

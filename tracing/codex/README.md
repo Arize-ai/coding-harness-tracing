@@ -119,6 +119,8 @@ The lifecycle runtime supports `arize-harness hook codex session-start`, `user-p
 
 Hints contain only session and turn identities, the rollout path, and ownership metadata. The runtime writes each hint before requesting the coordinator lock. If that lock times out, the hint is retained for an active worker, a later hook, or explicit reconciliation. A retained hint does not guarantee a worker is running. A failed intake write logs that the hint could not be queued.
 
+Each hook invocation and worker pass merges at most 32 retained hints. A worker checks its time budget before each merge and retains the rest. If intake is pending at worker expiry, it requests a successor. Incomplete turns that were already visited do not by themselves start a successor.
+
 With `ARIZE_TRACE_ENABLED=false`, hooks retain metadata but do not start workers. An existing worker refreshes settings and exits without polling rollouts, after applying stricter privacy settings to pending payloads. Re-enable tracing and run reconciliation to recover retained work. Installed Python workers use isolated startup, so the project directory and `PYTHONPATH` do not affect worker imports.
 
 Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before queuing work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.

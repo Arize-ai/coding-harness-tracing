@@ -220,6 +220,66 @@ def test_out_of_order_intake_preserves_earliest_boundary_and_new_turn_ownership(
     assert attributes["codex.turn_id"] == {"stringValue": "new"}
 
 
+def test_worker_does_not_exit_quietly_before_retained_earlier_adoption_is_merged(runtime, monkeypatch):
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    state, path, sent = runtime
+    write_rollout(path, turn_records("historical"))
+    lifecycle._prepare(state)
+    monkeypatch.setattr(lifecycle, "_LOCK_SECONDS", 0)
+    with lifecycle._coordinator(state):
+        lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=None))
+    early = next((state / "intake").glob("*.json"))
+    adoption = json.loads(early.read_text())["adoption"]
+    with path.open("a") as stream:
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    with lifecycle._coordinator(state):
+        for _ in range(2):
+            lifecycle.handle_lifecycle_event(hint(path, "SessionEnd", turn_id=None))
+    original_scandir = os.scandir
+    closed = []
+
+    @contextmanager
+    def earlier_hint_last(directory):
+        if Path(directory) != state / "intake":
+            with original_scandir(directory) as entries:
+                yield entries
+            return
+        with original_scandir(directory) as entries:
+            ordered = sorted(entries, key=lambda entry: Path(entry.path) == early)
+        try:
+            yield iter(ordered)
+        finally:
+            closed.append(True)
+
+    clock = [0.0]
+    passes = []
+
+    def next_pass(seconds):
+        if not passes:
+            assert early.exists()
+            assert sent == []
+        passes.append(True)
+        clock[0] += seconds
+
+    monkeypatch.setattr(lifecycle, "_MAX_INTAKE_PER_PASS", 1)
+    monkeypatch.setattr(lifecycle.os, "scandir", earlier_hint_last)
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", next_pass)
+    lifecycle.reconcile_pending(state_root=state, timeout_seconds=5)
+    assert passes
+    assert len(sent) == 1
+    assert len(spans(sent[0])) == 2
+    entry = json.loads(next((state / "sessions").glob("*.json")).read_text())
+    assert entry["adoption"] == adoption
+    attributes = {item["key"]: item["value"] for item in spans(sent[0])[0]["attributes"]}
+    assert attributes["codex.turn_id"] == {"stringValue": "new"}
+    assert not early.exists()
+    assert closed
+
+
 @pytest.mark.parametrize("terminal_before_tail", [False, True])
 def test_strict_extraction_ignores_split_utf8_tail_then_recovers(runtime, terminal_before_tail):
     state, path, sent = runtime
