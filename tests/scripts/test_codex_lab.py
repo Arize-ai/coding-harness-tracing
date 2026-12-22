@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -45,7 +46,8 @@ def test_recorder_concurrent_and_malformed_input(tmp_path):
     path = tmp_path / "events.jsonl"
     with ThreadPoolExecutor(max_workers=12) as pool:
         list(pool.map(lambda n: recorder.record({"turn_id": str(n)}, path), range(100)))
-    assert {json.loads(line)["turn_id"] for line in path.read_text().splitlines()} == {str(n) for n in range(100)}
+    recorded_ids = [json.loads(line)["turn_id"] for line in path.read_text().splitlines()]
+    assert Counter(recorded_ids) == Counter({str(n): 1 for n in range(100)})
     result = subprocess.run(
         [sys.executable, str(LAB / "record.py")], input="bad secret", text=True, capture_output=True
     )
@@ -322,35 +324,71 @@ def test_thread_rollout_preferred_over_parent_session(tmp_path, monkeypatch):
     assert json.loads(path.read_text())["transcript"]["bytes"] == 0
 
 
-def test_smoke_checks_newest_unique_session_and_probes_sandbox(monkeypatch):
+@pytest.mark.parametrize(
+    "session_batches,completes",
+    [
+        pytest.param([("stale",), ("stale", "current")], True, id="stale-then-current"),
+        pytest.param([("stale",)], False, id="stale-only"),
+        pytest.param([("current", "current")], False, id="duplicate-current"),
+    ],
+)
+def test_smoke_checks_newest_unique_session_and_probes_sandbox(monkeypatch, session_batches, completes):
     inside = load("inside")
     monkeypatch.setattr(inside, "ready", lambda: None)
+    clock = [0.0]
+    monkeypatch.setattr(inside.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(inside.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     commands = []
-    monkeypatch.setattr(inside.subprocess, "run", lambda args, **kwargs: commands.append(args))
+    notifications = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        if args[:2] == ["python3", "/opt/lab/notify.py"]:
+            notifications.append(json.loads(args[-1]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(inside.subprocess, "run", run)
     queries = []
 
+    def project(name, sessions):
+        return {
+            "node": {
+                "name": name,
+                "spans": {
+                    "edges": [
+                        {"node": {"attributes": json.dumps({"session": {"id": session}})}} for session in sessions
+                    ]
+                },
+            }
+        }
+
     def query(text):
+        batch = session_batches[min(len(queries), len(session_batches) - 1)]
         queries.append(text)
         assert "sort: {col: startTime, dir: desc}" in text
-        session = json.loads(commands[1][-1])["thread-id"]
-        attributes = json.dumps({"session": {"id": session}})
+        assert len(notifications) == 1
+        session = notifications[0]["thread-id"]
+        sessions = [session if marker == "current" else "old-smoke-session" for marker in batch]
+        clock[0] += 1  # Service time also bounds the loop if polling does not sleep.
         return {
             "projects": {
                 "edges": [
-                    {
-                        "node": {
-                            "name": "codex-lifecycle-lab",
-                            "spans": {"edges": [{"node": {"attributes": attributes}}]},
-                        }
-                    }
+                    project("unrelated-project", [session]),
+                    project("codex-lifecycle-lab", sessions),
                 ]
             }
         }
 
     monkeypatch.setattr(inside, "graphql", query)
-    inside.smoke()
+    if completes:
+        inside.smoke()
+        assert clock[0] < 30
+    else:
+        with pytest.raises(RuntimeError):
+            inside.smoke()
+        assert clock[0] >= 30
+    assert len(queries) >= 2
     assert any(command[:2] == ["codex", "sandbox"] for command in commands)
-    assert "sort: {col: startTime, dir: desc}" in queries[0]
 
 
 def test_malformed_hook_sibling_rejected(tmp_path, monkeypatch):
