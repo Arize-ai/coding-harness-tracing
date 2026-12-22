@@ -573,6 +573,9 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                     lifetime.__exit__(None, None, None)
                     released = True
                     if expired and not disabled and current_generation != covered_generation:
+                        # Do not make transient settings overrides the next worker's
+                        # inherited defaults when the settings are later removed.
+                        environment.restore()
                         _start_worker(root)
                     return
             time.sleep(min(_POLL_SECONDS, max(0.0, deadline - time.monotonic())))

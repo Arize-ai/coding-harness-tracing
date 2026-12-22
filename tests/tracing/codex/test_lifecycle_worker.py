@@ -180,3 +180,35 @@ def test_failed_existing_work_does_not_chain_workers(worker, monkeypatch):
     monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
     lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
     assert requested == []
+
+
+@pytest.mark.parametrize("next_setting", [None, "false"])
+def test_deadline_successor_does_not_inherit_removed_privacy_overrides(worker, monkeypatch, next_setting):
+    root, clock = worker
+    settings = {"ARIZE_LOG_PROMPTS": "true"}
+    successor_values = []
+    monkeypatch.setenv("ARIZE_LOG_PROMPTS", "false")
+    monkeypatch.setattr(lifecycle, "harness_env", lambda harness: (dict(settings), None, None))
+    monkeypatch.setattr(lifecycle, "apply_harness_env", lambda harness: lifecycle.os.environ.update(settings))
+
+    def reconcile(root, entry, environment, budget):
+        environment.refresh()
+        assert lifecycle.os.environ["ARIZE_LOG_PROMPTS"] == "true"
+        settings.clear()
+        if next_setting is not None:
+            settings["ARIZE_LOG_PROMPTS"] = next_setting
+        with lifecycle._coordinator(root):
+            lifecycle._write(root / "control.json", {"generation": 1})
+        clock[0] = 2
+        return True
+
+    def successor(root):
+        child_environment = lifecycle._Environment()
+        child_environment.refresh()
+        successor_values.append(lifecycle.os.environ["ARIZE_LOG_PROMPTS"])
+
+    monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
+    monkeypatch.setattr(lifecycle, "_start_worker", successor)
+    lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
+    assert successor_values == ["false"]
+    assert lifecycle.os.environ["ARIZE_LOG_PROMPTS"] == "false"
