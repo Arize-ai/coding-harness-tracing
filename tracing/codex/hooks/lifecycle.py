@@ -20,10 +20,10 @@ from pathlib import Path
 
 from core.common import FileLock, apply_harness_env, env, error, harness_env, redact_content
 from core.common import send_span as send_span_to_backend
-from tracing.codex.constants import get_codex_home
+from tracing.codex.constants import LIFECYCLE_EVENTS, get_codex_home
 from tracing.codex.hooks import handlers
 
-_EVENTS = frozenset({"SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"})
+_EVENTS = frozenset(LIFECYCLE_EVENTS)
 _SESSION_EVENTS = frozenset({"SessionStart", "SessionEnd"})
 _STATE_ENV = "ARIZE_CODEX_LIFECYCLE_STATE"
 _WORKER_SECONDS = 30.0

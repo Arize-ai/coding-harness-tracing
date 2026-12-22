@@ -116,6 +116,19 @@ def reconcile(state):
     lifecycle.reconcile_pending(state_root=state, timeout_seconds=0)
 
 
+def test_lifecycle_event_mapping_is_shared():
+    from tracing.codex.constants import LIFECYCLE_EVENTS
+
+    assert LIFECYCLE_EVENTS == {
+        "SessionStart": "session-start",
+        "UserPromptSubmit": "user-prompt-submit",
+        "Stop": "stop",
+        "Interrupt": "interrupt",
+        "SessionEnd": "session-end",
+    }
+    assert lifecycle._EVENTS == frozenset(LIFECYCLE_EVENTS)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_installation_boundary_repeated_state_preserves_control_file(runtime, enabled):
     state, _, _ = runtime
