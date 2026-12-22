@@ -56,7 +56,23 @@ work="$(mktemp -d)"
 checks="$(mktemp -d /tmp/smoke-mdm-checks.XXXXXX)"
 LOG="$work/mdm.log"
 PROFILE="$work/profile.plist"  # absent until the "no email source" check has run
-trap 'rm -rf "$work" "$checks"' EXIT
+gui_path=""
+gui_path_present=0
+gui_path_changed=0
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$gui_path_changed" == 1 ]]; then
+        if [[ "$gui_path_present" == 1 ]]; then
+            launchctl setenv PATH "$gui_path" || rc=1
+        else
+            launchctl unsetenv PATH || rc=1
+        fi
+    fi
+    rm -rf "$work" "$checks" || rc=1
+    exit "$rc"
+}
+trap cleanup EXIT
 mkdir "$work/links"
 cp "$WHEEL" "$work/links/"
 
@@ -89,7 +105,8 @@ add_user() {
 as_user() {
     local user="$1"
     shift
-    sudo -H -u "$user" /bin/sh -c 'cd "$HOME" && exec "$@"' sh "$@"
+    sudo -H -u "$user" /usr/bin/env PATH="$checks/clients:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        /bin/sh -c 'cd "$HOME" && exec "$@"' sh "$@"
 }
 check_as() { local user="$1"; shift; as_user "$user" "$PY" -I -B "$checks/scripts/smoke_wheel_check.py" "$@"; }
 # system_value KEY: KEY (a plutil key path) in the system config.
@@ -173,6 +190,28 @@ snapshot() {
 
 cp -R "$ROOT/core" "$ROOT/tracing" "$ROOT/scripts" "$checks/"
 chmod -R a+rX "$checks"
+
+# Setup probes Codex compatibility, but this test does not run model tasks.
+# Share a version-only client with the GUI agent and future test accounts.
+mkdir "$checks/clients" || die "could not create fake client directory"
+printf '#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = --version ] || exit 2\nprintf "codex-cli 0.179.0\\n"\n' \
+    >"$checks/clients/codex" || die "could not write fake Codex client"
+chmod a+rx "$checks/clients" "$checks/clients/codex" || die "could not make fake Codex executable"
+export PATH="$checks/clients:$PATH"
+# getenv succeeds even when a variable is absent. Check only the domain's own
+# environment block, not environment entries inside individual services.
+gui_path_present="$(launchctl print "gui/$runner_uid" | awk '
+    /^\tenvironment = \{$/ { inside = 1; seen = 1; next }
+    inside && /^\t}$/ { inside = 0 }
+    inside && /^\t\tPATH =>/ { found = 1 }
+    END { if (!seen) exit 1; print found ? 1 : 0 }
+')" || die "could not read the GUI environment"
+if [[ "$gui_path_present" == 1 ]]; then
+    gui_path="$(launchctl getenv PATH)" || die "could not read the GUI search path"
+fi
+gui_path_changed=1
+launchctl setenv PATH "$checks/clients:${gui_path:-/usr/bin:/bin:/usr/sbin:/sbin}" ||
+    die "could not expose the fake Codex client to the GUI agent"
 
 step "uninstall.sh uses install.sh's paths"
 paths() { sed -n -E 's/ *#.*$//; /^(ARIZE_DIR|TOOL_DIR|PYTHON_DIR|CACHE_DIR|BIN_DIR|HARNESS_BIN)=/p' "$1" | sort; }
