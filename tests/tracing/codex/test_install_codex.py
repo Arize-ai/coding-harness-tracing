@@ -1569,9 +1569,21 @@ class TestLifecycleInstallation:
             },
         }
 
-    @pytest.mark.parametrize("operations", [["install"] * 4, ["uninstall"] * 4, ["install", "uninstall"] * 3])
-    def test_concurrent_operations_preserve_registration_and_user_entries(self, fake_home, mock_prompts, operations):
+    @pytest.mark.parametrize(
+        ("operations", "final_operation"),
+        [
+            pytest.param(["install"] * 4, None, id="all-install"),
+            pytest.param(["uninstall"] * 4, None, id="all-uninstall"),
+            pytest.param(["install", "uninstall"] * 3, "install", id="mixed-final-install"),
+            pytest.param(["install", "uninstall"] * 3, "uninstall", id="mixed-final-uninstall"),
+        ],
+    )
+    def test_concurrent_operations_preserve_registration_and_user_entries(
+        self, fake_home, mock_prompts, operations, final_operation
+    ):
         import multiprocessing
+
+        from core.setup.runner import hook_command
 
         if "fork" not in multiprocessing.get_all_start_methods():
             pytest.skip("fork-based fixture isolation requires POSIX")
@@ -1579,15 +1591,37 @@ class TestLifecycleInstallation:
         home.mkdir()
         (home / "config.toml").write_text('notify = ["computer-use", "--user-arg"]\n')
         user = {"type": "command", "command": "echo user-hook"}
-        (home / "hooks.json").write_text(json.dumps({"custom": True, "hooks": {"Stop": [{"hooks": [user]}]}}))
-        codex_install.CONFIG_FILE.write_text(
-            json.dumps(
-                {
-                    "unrelated": True,
-                    "harnesses": {"cursor": {"target": "phoenix", "endpoint": "http://keep", "project_name": "keep"}},
-                }
-            )
-        )
+        user_hooks = {
+            "Stop": [{"hooks": [user]}],
+            "FutureEvent": [{"matcher": "custom", "hooks": [user]}],
+        }
+        (home / "hooks.json").write_text(json.dumps({"custom": True, "hooks": user_hooks}))
+        cursor = {"target": "phoenix", "endpoint": "http://keep", "project_name": "keep"}
+        codex_install.CONFIG_FILE.write_text(json.dumps({"unrelated": True, "harnesses": {"cursor": cursor}}))
+
+        def assert_registration(installed):
+            config = json.loads(codex_install.CONFIG_FILE.read_text())
+            assert config["unrelated"] is True
+            assert config["harnesses"]["cursor"] == cursor
+            expected_hooks = {event: list(groups) for event, groups in user_hooks.items()}
+            if installed:
+                codex = config["harnesses"]["codex"]
+                assert codex["target"] == "phoenix"
+                assert codex["endpoint"] == "http://localhost:6006"
+                assert codex["project_name"] == "codex"
+                cli_events = ("session-start", "user-prompt-submit", "stop", "interrupt", "session-end")
+                for event, cli_event in zip(self.EVENTS, cli_events, strict=True):
+                    expected_hooks.setdefault(event, []).append(
+                        {"hooks": [{"type": "command", "command": hook_command("codex", cli_event)}]}
+                    )
+            else:
+                assert "codex" not in config["harnesses"]
+            assert json.loads((home / "hooks.json").read_text()) == {"custom": True, "hooks": expected_hooks}
+            assert codex_toml._toml_load_strict(home / "config.toml")["notify"] == ["computer-use", "--user-arg"]
+
+        if operations == ["uninstall"] * len(operations):
+            codex_install.install()
+            assert_registration(True)
         context = multiprocessing.get_context("fork")
         processes = [context.Process(target=getattr(codex_install, op)) for op in operations]
         for process in processes:
@@ -1598,16 +1632,9 @@ class TestLifecycleInstallation:
                 process.terminate()
                 process.join(5)
             assert process.exitcode == 0
-        data = json.loads((home / "hooks.json").read_text())
-        config = json.loads(codex_install.CONFIG_FILE.read_text())
-        assert data["custom"] is True
-        assert {"hooks": [user]} in data["hooks"]["Stop"]
-        assert config["unrelated"] is True
-        assert config["harnesses"]["cursor"]["endpoint"] == "http://keep"
-        assert codex_toml._toml_load_strict(home / "config.toml")["notify"] == ["computer-use", "--user-arg"]
-        for event in self.EVENTS:
-            actual = len(_hook_commands(data, event)) - (event == "Stop")
-            assert actual == int("codex" in config.get("harnesses", {}))
+        if final_operation is not None:
+            getattr(codex_install, final_operation)()
+        assert_registration((final_operation or operations[0]) == "install")
 
     def test_uninstall_keeps_pending_state_and_lock_inodes(self, fake_home, mock_prompts):
         codex_install.install()
