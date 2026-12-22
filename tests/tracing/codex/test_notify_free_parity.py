@@ -491,6 +491,47 @@ def test_terminal_gated_payload_matches_notify_span_contract(runtime, monkeypatc
     reconcile(state)
     assert len(sent) == len(baseline) == 1
     assert canonical(sent[0]) == canonical(baseline[0])
+    # Both paths share a builder, so parity alone cannot establish the span contract.
+    parent, tool = spans(sent[0])
+    attrs = {item["key"]: item["value"] for item in parent["attributes"]}
+    tool_attrs = {item["key"]: item["value"] for item in tool["attributes"]}
+    prompt, response, arguments, output = (
+        (
+            "distinctive-private-prompt",
+            "distinctive-private-response",
+            "distinctive-private-args",
+            "distinctive-private-tool-output",
+        )
+        if logging == "true"
+        else ("<redacted (26 chars)>", "<redacted (28 chars)>", "<redacted (24 chars)>", "<redacted (31 chars)>")
+    )
+    assert parent["name"] == "Turn 1"
+    assert attrs["openinference.span.kind"] == {"stringValue": "LLM"}
+    assert attrs["session.id"] == attrs["codex.thread_id"] == {"stringValue": "s1"}
+    assert attrs["codex.turn_id"] == {"stringValue": "t1"}
+    assert attrs["trace.number"] == {"stringValue": "1"}
+    assert attrs["llm.model_name"] == {"stringValue": "gpt-6-luna"}
+    assert attrs["input.value"] == {"stringValue": prompt}
+    assert attrs["output.value"] == {"stringValue": response}
+    assert attrs["llm.token_count.prompt"] == {"intValue": 10}
+    assert attrs["llm.token_count.completion"] == {"intValue": 3}
+    assert attrs["llm.token_count.total"] == {"intValue": 13}
+    assert tool["name"] == "exec_command"
+    assert tool_attrs["openinference.span.kind"] == {"stringValue": "TOOL"}
+    assert tool_attrs["tool.name"] == {"stringValue": "exec_command"}
+    assert tool_attrs["tool.id"] == tool_attrs["codex.tool.call_id"] == {"stringValue": "c1"}
+    assert tool_attrs["session.id"] == {"stringValue": "s1"}
+    assert tool_attrs["input.value"] == {"stringValue": arguments}
+    assert tool_attrs["output.value"] == {"stringValue": output}
+    assert not parent.get("parentSpanId")
+    assert tool["parentSpanId"] == parent["spanId"]
+    assert tool["traceId"] == parent["traceId"]
+    assert parent["spanId"] != tool["spanId"]
+    assert len(parent["traceId"]) == 32 and int(parent["traceId"], 16) != 0
+    for span in (parent, tool):
+        assert len(span["spanId"]) == 16 and int(span["spanId"], 16) != 0
+    if logging == "false":
+        assert "distinctive-private" not in json.dumps(sent[0])
 
 
 @pytest.mark.parametrize("logging", [False, True])

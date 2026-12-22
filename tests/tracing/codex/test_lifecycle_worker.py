@@ -131,25 +131,39 @@ def test_deadline_does_not_chain_preexisting_pending_or_disabled_work(worker, mo
     assert requested == []
 
 
-def test_new_generation_fully_visited_but_pending_does_not_chain(worker, monkeypatch):
+@pytest.mark.parametrize("fully_visited", [False, True])
+def test_deadline_handoff_tracks_new_generation_session_coverage(worker, monkeypatch, fully_visited):
     root, clock = worker
     requested = []
-    visited = []
+    sessions = {str(index) for index in range(65)}
+    visited = {0: [], 1: []}
+
+    def between_pages(seconds):
+        # Enqueue after the old page, before the next generation's snapshot.
+        with lifecycle._coordinator(root):
+            lifecycle._write(root / "control.json", {**lifecycle._read(root / "control.json"), "generation": 1})
+        clock[0] += 0.001  # Bound a broken worker without depending on its page size.
 
     def reconcile(root, entry, environment, budget):
-        visited.append(entry["session_id"])
-        if len(visited) == 1:
-            with lifecycle._coordinator(root):
-                lifecycle._write(root / "control.json", {"generation": 1})
-        if len(visited) == 97:  # First page, then all 65 at the new generation.
+        generation = lifecycle._generation(root)
+        visited[generation].append(entry["session_id"])
+        if generation == 1 and (not fully_visited or set(visited[1]) == sessions):
             clock[0] = 2
-        return True
+        return True  # Every visited session still needs a retry.
 
+    monkeypatch.setattr(lifecycle.time, "sleep", between_pages)
     monkeypatch.setattr(lifecycle, "_reconcile_session", reconcile)
     monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(True))
     lifecycle.reconcile_pending(state_root=root, timeout_seconds=1)
-    assert len(visited) == 97
-    assert requested == []
+    assert visited[0]
+    assert clock[0] == 2
+    if fully_visited:
+        assert Counter(visited[1]) == Counter(sessions)
+        assert requested == []
+    else:
+        assert len(visited[1]) == 1
+        assert set(visited[1]) < sessions
+        assert requested == [True]
 
 
 def test_disabled_concurrent_generation_has_no_successor(worker, monkeypatch):
