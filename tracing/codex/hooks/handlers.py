@@ -230,9 +230,9 @@ def _extract_turn_from_rollout(
             ownership_prefix_matches = _matches_ownership_prefix(f, ownership_boundary)
             for raw_line in f:
                 line_end_offset += len(raw_line)
-                line = raw_line.decode("utf-8")
-                if completed_only and not line.endswith("\n"):
+                if completed_only and not raw_line.endswith(b"\n"):
                     break
+                line = raw_line.decode("utf-8")
                 line = line.strip()
                 if not line:
                     continue

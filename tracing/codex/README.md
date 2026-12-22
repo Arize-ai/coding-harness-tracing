@@ -117,6 +117,10 @@ Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true
 
 The lifecycle runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and durably queues reconciliation. The bounded detached worker exports the root LLM span and TOOL children only after the matching complete `task_complete` rollout record.
 
+Hints contain only session and turn identities, the rollout path, and ownership metadata. The runtime writes each hint before requesting the coordinator lock. If that lock times out, the hint is retained for an active worker, a later hook, or explicit reconciliation. A retained hint does not guarantee a worker is running. A failed intake write logs that the hint could not be queued.
+
+With `ARIZE_TRACE_ENABLED=false`, hooks retain metadata but do not start workers. An existing worker refreshes settings and exits without polling rollouts, after applying stricter privacy settings to pending payloads. Re-enable tracing and run reconciliation to recover retained work. Installed Python workers use isolated startup, so the project directory and `PYTHONPATH` do not affect worker imports.
+
 Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before queuing work, so child events cannot change the main thread's transcript or turn ownership. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
 
 The first lifecycle hook records a fixed ownership boundary for each session. Resuming a session does not import earlier notify-era turns. Explicit lifecycle turn hints and queued outbox work remain recoverable. A turn active at adoption is eligible when its terminal record arrives later. When the rollout is unavailable or replaced, automatic discovery requires a valid record timestamp at or after adoption. Use a turn-specific lifecycle hint to recover a turn with an older or missing timestamp.

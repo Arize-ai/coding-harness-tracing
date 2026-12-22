@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,7 +55,7 @@ def _key(value: str) -> str:
 
 def _prepare(root: Path) -> None:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name in ("sessions", "turns", "locks", "scans"):
+    for name in ("sessions", "turns", "locks", "scans", "intake"):
         (root / name).mkdir(mode=0o700, exist_ok=True)
 
 
@@ -128,7 +129,9 @@ def set_enabled(enabled: bool) -> bool:
 def _worker_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "hook", "codex", "worker"]
-    return [sys.executable, "-m", "tracing.codex.hooks.lifecycle", "--worker"]
+    # Isolated mode includes safe-path (-P on Python 3.11+) and ignores explicit
+    # PYTHONPATH/PYTHONHOME, so project packages cannot replace installed modules.
+    return [sys.executable, "-I", "-m", "tracing.codex.hooks.lifecycle", "--worker"]
 
 
 def _start_worker(root: Path) -> None:
@@ -200,25 +203,54 @@ def handle_lifecycle_event(input_json: dict) -> None:
     if transcript is not None and not isinstance(transcript, str):
         return
     codex_home = str(get_codex_home().resolve())
-    namespace = _key(codex_home + "\0" + session_id)
     root = _state_root()
     _prepare(root)
-    with _coordinator(root):
+    rollout_path = transcript if transcript and Path(transcript).is_absolute() else None
+    intake = {
+        "codex_home": codex_home,
+        "session_id": session_id,
+        "turn_ids": [turn_id] if turn_id else [],
+        "scan_session": event_name in _SESSION_EVENTS,
+        "adoption": _adoption_boundary(Path(rollout_path) if rollout_path else None),
+    }
+    if rollout_path:
+        intake["rollout_path"] = rollout_path
+    # Independent immutable records do not need the contended coordinator. Only
+    # publish complete records, and retain them until the merged state is durable.
+    _write(root / "intake" / f"{time.time_ns():020d}-{uuid.uuid4().hex}.json", intake)
+    try:
+        with _coordinator(root):
+            _drain_intake(root)
+            control = _read(root / "control.json")
+            if control.get("installation_enabled", True) and _tracing_enabled():
+                _start_worker(root)
+    except TimeoutError:
+        error("Codex lifecycle hint retained; reconciliation deferred")
+
+
+def _drain_intake(root: Path) -> None:
+    """Merge published metadata under coordinator, safely replaying after a crash."""
+    for pending in sorted((root / "intake").glob("*.json")):
+        hint = _read(pending)
+        namespace = _key(hint["codex_home"] + "\0" + hint["session_id"])
         path = root / "sessions" / f"{namespace}.json"
-        entry = _read(path, {"codex_home": codex_home, "session_id": session_id, "turn_ids": [], "scan_session": False})
-        if transcript and Path(transcript).is_absolute():
-            entry["rollout_path"] = transcript
-        _ensure_adoption(root, namespace, entry)
-        if event_name in _SESSION_EVENTS:
-            entry["scan_session"] = True
-        if turn_id and turn_id not in entry["turn_ids"]:
-            entry["turn_ids"].append(turn_id)
+        entry = _read(path)
+        if not entry:
+            entry = hint
+        else:
+            entry["turn_ids"] = sorted(set(entry.get("turn_ids", [])) | set(hint["turn_ids"]))
+            entry["scan_session"] = entry.get("scan_session", False) or hint["scan_session"]
+            if hint.get("rollout_path"):
+                entry["rollout_path"] = hint["rollout_path"]
+            if "adoption" not in entry:
+                _ensure_adoption(root, namespace, entry)
+            if hint["adoption"]["observed_at_ms"] < entry["adoption"]["observed_at_ms"]:
+                entry["adoption"] = hint["adoption"]
         _write(path, entry)
         control = _read(root / "control.json")
         control["generation"] = int(control.get("generation", 0)) + 1
         _write(root / "control.json", control)
-        if control.get("installation_enabled", True):
-            _start_worker(root)
+        pending.unlink()
 
 
 class _Environment:
@@ -248,6 +280,24 @@ class _Environment:
         env.invalidate_caches()
 
 
+def _tracing_enabled() -> bool:
+    """Read current settings without passing temporary overrides to a child."""
+    environment = _Environment()
+    try:
+        environment.refresh()
+        return env.trace_enabled("codex")
+    finally:
+        environment.restore()
+
+
+def _tighten_pending_privacy(root: Path) -> None:
+    """Scrub captured payloads once before a tracing-disabled worker exits."""
+    for path in (root / "turns").glob("*/*.json"):
+        outbox = _read(path)
+        if outbox.get("status") == "pending":
+            _persist_outbox_policy(path, outbox)
+
+
 @dataclass(frozen=True)
 class _Scan:
     started: set[str]
@@ -274,6 +324,8 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
             stat = os.fstat(stream.fileno())
             identity = [stat.st_dev, stat.st_ino]
             cache = _read(cache_path)
+            if cache.get("adoption") != adoption:
+                cache = {}
             owned = set(cache.get("owned", [])) | set(adoption.get("turn_ids", []))
             boundary_offset = int(adoption.get("offset", 0))
             same_history = (
@@ -349,6 +401,7 @@ def _scan(path: Path, session_id: str, cache_path: Path, adoption: dict) -> _Sca
                     completed.add(turn_id)
             tail = _tail_digest(stream, offset)
             updated = {
+                "adoption": adoption,
                 "identity": identity,
                 "offset": offset,
                 "tail": tail,
@@ -536,7 +589,9 @@ def _prepare_outbox(
     return _PreparedOutbox(outbox)
 
 
-def _deliver_outbox(root: Path, outbox_path: Path, outbox: dict, cursor_path: Path, budget: _PassBudget) -> bool:
+def _deliver_outbox(
+    root: Path, outbox_path: Path, outbox: dict, cursor_path: Path, budget: _PassBudget, environment: _Environment
+) -> bool:
     """Return whether delivery remains unresolved, retaining IDs until acknowledged."""
     if not budget.claim_export():
         return True
@@ -545,6 +600,10 @@ def _deliver_outbox(root: Path, outbox_path: Path, outbox: dict, cursor_path: Pa
     turn_id = outbox["turn_id"]
     _write(cursor_path, {"turn_id": turn_id})
     with _transport(root):
+        environment.refresh()
+        _persist_outbox_policy(outbox_path, outbox)
+        if not env.trace_enabled("codex"):
+            return True
         with _coordinator(root):
             installation_enabled = _read(root / "control.json").get("installation_enabled", True)
         if installation_enabled and send_span_to_backend(outbox["payload"]):
@@ -582,7 +641,9 @@ def _reconcile_session(root: Path, entry: dict, environment: _Environment, budge
             prepared = _prepare_outbox(outbox_path, turn_id, selection, environment)
             unresolved = prepared.unresolved or unresolved
             if prepared.outbox is not None:
-                unresolved = _deliver_outbox(root, outbox_path, prepared.outbox, cursor_path, budget) or unresolved
+                unresolved = (
+                    _deliver_outbox(root, outbox_path, prepared.outbox, cursor_path, budget, environment) or unresolved
+                )
         return unresolved
 
 
@@ -605,7 +666,12 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
     unresolved = False
     try:
         while True:
+            environment.refresh()
+            if not env.trace_enabled("codex"):
+                _tighten_pending_privacy(root)
+                return
             with _coordinator(root):
+                _drain_intake(root)
                 generation = _generation(root)
                 if cycle_generation != generation or not remaining:
                     cycle_generation = generation
@@ -624,11 +690,14 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                 entry_path = remaining.popleft()
                 last_entry = entry_path.name
                 try:
-                    unresolved = _reconcile_session(root, _read(entry_path), environment, budget) or unresolved
+                    with _coordinator(root):
+                        entry = _read(entry_path)
+                    unresolved = _reconcile_session(root, entry, environment, budget) or unresolved
                 except (OSError, ValueError, TimeoutError):
                     error("Codex reconciliation deferred: state or rollout unavailable")
                     unresolved = True
             with _coordinator(root):
+                _drain_intake(root)
                 if last_entry is not None:
                     control = _read(root / "control.json")
                     control["session_cursor"] = last_entry
@@ -644,7 +713,7 @@ def reconcile_pending(*, state_root: Path | None = None, timeout_seconds: float 
                     # atomic against enqueue. Visited retries do not chain workers.
                     lifetime.__exit__(None, None, None)
                     released = True
-                    if expired and not disabled and current_generation != covered_generation:
+                    if expired and not disabled and current_generation != covered_generation and _tracing_enabled():
                         # Do not make transient settings overrides the next worker's
                         # inherited defaults when the settings are later removed.
                         environment.restore()
@@ -663,7 +732,7 @@ def main() -> None:
     try:
         handle_lifecycle_event(json.load(sys.stdin))
     except (OSError, ValueError, TypeError, TimeoutError):
-        error("Codex lifecycle hint could not be queued; retry with codex reconcile")
+        error("Codex lifecycle hint could not be queued")
 
 
 def worker_main() -> None:

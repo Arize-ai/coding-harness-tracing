@@ -116,6 +116,301 @@ def reconcile(state):
     lifecycle.reconcile_pending(state_root=state, timeout_seconds=0)
 
 
+def test_first_hints_survive_coordinator_timeout_and_reconcile_without_another_event(runtime, monkeypatch):
+    state, path, sent = runtime
+    turns = ["t1", "t2", "t3", "t4"]
+    write_rollout(path, [row for turn in turns for row in turn_records(turn)])
+    lifecycle._prepare(state)
+    monkeypatch.setattr(lifecycle, "_LOCK_SECONDS", 0.02)
+    failures = []
+
+    def enqueue(turn):
+        try:
+            lifecycle.handle_lifecycle_event(hint(path, turn_id=turn))
+        except Exception as exc:
+            failures.append(exc)
+
+    with lifecycle._coordinator(state):
+        threads = [threading.Thread(target=enqueue, args=(turn,)) for turn in turns]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert not failures
+        assert not list((state / "sessions").glob("*.json"))
+        durable = "".join(file.read_text() for file in state.rglob("*.json"))
+        assert "queue-must-not-retain" not in durable
+        assert "distinctive-private" not in durable
+        assert all(turn in durable for turn in turns)
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 4
+    assert len({spans(payload)[0]["spanId"] for payload in sent}) == 4
+    assert all(len(spans(payload)) == 2 for payload in sent)
+    assert not list((state / "intake").glob("*.json"))
+
+
+@pytest.mark.parametrize("failure_stage", ["session", "generation", "unlink"])
+def test_intake_replay_after_partial_merge_keeps_one_terminal_identity(runtime, monkeypatch, failure_stage):
+    from pathlib import Path
+
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    original_write = lifecycle._write
+    original_unlink = Path.unlink
+    injected = []
+
+    def fail_write(file, data):
+        original_write(file, data)
+        stage = (
+            "session" if file.parent == state / "sessions" else "generation" if file == state / "control.json" else ""
+        )
+        if stage == failure_stage and not injected:
+            injected.append(stage)
+            raise OSError("simulated crash after durable write")
+
+    def fail_unlink(file, *args, **kwargs):
+        if failure_stage == "unlink" and file.parent == state / "intake" and file.suffix == ".json" and not injected:
+            injected.append("unlink")
+            raise OSError("simulated crash before intake removal")
+        return original_unlink(file, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_write", fail_write)
+        patch.setattr(Path, "unlink", fail_unlink)
+        with pytest.raises(OSError):
+            lifecycle.handle_lifecycle_event(hint(path))
+    assert injected == [failure_stage]
+    assert len(list((state / "intake").glob("*.json"))) == 1
+    reconcile(state)
+    identity = spans(sent[0])[0]["spanId"]
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == 1
+    assert spans(sent[0])[0]["spanId"] == identity
+    assert not list((state / "intake").glob("*.json"))
+
+
+def test_out_of_order_intake_preserves_earliest_boundary_and_new_turn_ownership(runtime, monkeypatch):
+    state, path, sent = runtime
+    write_rollout(path, turn_records("historical"))
+    lifecycle._prepare(state)
+    monkeypatch.setattr(lifecycle, "_LOCK_SECONDS", 0)
+    with lifecycle._coordinator(state):
+        lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=None))
+    early = next((state / "intake").glob("*.json"))
+    earliest = json.loads(early.read_text())["adoption"]
+    hidden = early.with_suffix(".held")
+    early.rename(hidden)
+    with path.open("a") as stream:
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    # A later event is merged first and initially excludes both completed turns.
+    lifecycle.handle_lifecycle_event(hint(path, "SessionEnd", turn_id=None))
+    reconcile(state)
+    assert sent == []
+    hidden.rename(early)
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    entry = json.loads(next((state / "sessions").glob("*.json")).read_text())
+    assert entry["adoption"] == earliest
+    attributes = {item["key"]: item["value"] for item in spans(sent[0])[0]["attributes"]}
+    assert attributes["codex.turn_id"] == {"stringValue": "new"}
+
+
+@pytest.mark.parametrize("terminal_before_tail", [False, True])
+def test_strict_extraction_ignores_split_utf8_tail_then_recovers(runtime, terminal_before_tail):
+    state, path, sent = runtime
+    write_rollout(path, turn_records(terminal=terminal_before_tail))
+    tail = json.dumps(event("agent_message", 7, message="split-€"), ensure_ascii=False).encode()
+    split = tail.index("€".encode()) + 1
+    with path.open("ab") as stream:
+        stream.write(tail[:split])
+    # A complete earlier terminal stays usable even when the next record is partial.
+    turn = handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="s1")
+    assert (turn is not None) is terminal_before_tail
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == int(terminal_before_tail)
+    with path.open("ab") as stream:
+        stream.write(tail[split:] + b"\n")
+        if not terminal_before_tail:
+            stream.write(json.dumps(turn_records()[-1]).encode() + b"\n")
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    assert len(spans(sent[0])) == 2
+
+
+def test_disabled_tracing_queues_without_spawn_or_rollout_scan_then_recovers(runtime, monkeypatch):
+    from core.common import trace_settings_path
+
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    settings = trace_settings_path("codex")
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+    requested = []
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root: requested.append(root))
+    lifecycle.handle_lifecycle_event(hint(path))
+    assert requested == []
+    assert len(list((state / "sessions").glob("*.json"))) == 1
+    with mock.patch.object(lifecycle, "_scan", side_effect=AssertionError("disabled worker scanned rollout")):
+        reconcile(state)
+    assert sent == []
+    settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true"}}))
+    lifecycle.handle_lifecycle_event(hint(path))
+    assert requested == [state]
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    assert len(spans(sent[0])) == 2
+
+
+def test_worker_reads_session_snapshot_under_coordinator_but_reconciles_outside(runtime, monkeypatch):
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    lifecycle.handle_lifecycle_event(hint(path))
+    original_read = lifecycle._read
+    original_reconcile = lifecycle._reconcile_session
+
+    def guarded_read(file, default=None):
+        if file.parent == state / "sessions":
+            with pytest.raises(TimeoutError):
+                with lifecycle._coordinator(state):
+                    pass
+        return original_read(file, default)
+
+    def unlocked_reconcile(root, entry, environment, budget):
+        with lifecycle._coordinator(root):
+            pass
+        return original_reconcile(root, entry, environment, budget)
+
+    monkeypatch.setattr(lifecycle, "_read", guarded_read)
+    monkeypatch.setattr(lifecycle, "_reconcile_session", unlocked_reconcile)
+    reconcile(state)
+    assert len(sent) == 1
+
+
+def test_concurrent_hook_waits_until_worker_closes_session_snapshot(runtime, monkeypatch):
+    state, path, sent = runtime
+    write_rollout(path, [*turn_records("t1"), *turn_records("t2")])
+    lifecycle.handle_lifecycle_event(hint(path))
+    opened = threading.Event()
+    release = threading.Event()
+    writer_started = threading.Event()
+    writer_done = threading.Event()
+    failures = []
+    original_read = lifecycle._read
+    worker_thread = None
+
+    def read_with_open_handle(file, default=None):
+        if file.parent == state / "sessions" and threading.current_thread() is worker_thread and not opened.is_set():
+            with file.open(encoding="utf-8") as stream:
+                opened.set()
+                assert release.wait(5)
+                return json.load(stream)
+        return original_read(file, default)
+
+    def work():
+        try:
+            reconcile(state)
+        except Exception as exc:
+            failures.append(exc)
+
+    def enqueue():
+        writer_started.set()
+        try:
+            lifecycle.handle_lifecycle_event(hint(path, turn_id="t2"))
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            writer_done.set()
+
+    monkeypatch.setattr(lifecycle, "_read", read_with_open_handle)
+    worker_thread = threading.Thread(target=work)
+    writer = threading.Thread(target=enqueue)
+    worker_thread.start()
+    try:
+        assert opened.wait(5)
+        writer.start()
+        assert writer_started.wait(5)
+        # The hook cannot replace an open session snapshot, including on Windows.
+        assert not writer_done.wait(0.1)
+    finally:
+        release.set()
+        worker_thread.join(timeout=5)
+        if writer.ident is not None:
+            writer.join(timeout=5)
+    assert not failures
+    assert not worker_thread.is_alive() and not writer.is_alive()
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 2
+    assert len({spans(payload)[0]["spanId"] for payload in sent}) == 2
+
+
+def test_running_worker_stops_polling_when_tracing_is_disabled(runtime, monkeypatch):
+    from core.common import trace_settings_path
+
+    state, path, sent = runtime
+    write_rollout(path, turn_records(terminal=False))
+    lifecycle.handle_lifecycle_event(hint(path))
+    settings = trace_settings_path("codex")
+    settings.parent.mkdir(exist_ok=True)
+    sleeps = []
+
+    def disable_after_first_pass(seconds):
+        sleeps.append(seconds)
+        settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+
+    monkeypatch.setattr(lifecycle.time, "sleep", disable_after_first_pass)
+    lifecycle.reconcile_pending(state_root=state, timeout_seconds=1)
+    assert len(sleeps) == 1
+    assert sent == []
+    assert len(list((state / "sessions").glob("*.json"))) == 1
+    with lifecycle._lifetime(state):
+        pass
+    with path.open("a") as stream:
+        stream.write(json.dumps(turn_records()[-1]) + "\n")
+    settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true"}}))
+    reconcile(state)
+    assert len(sent) == 1
+
+
+def test_trace_disable_at_transport_boundary_retains_ids_and_tightens_privacy(runtime, monkeypatch):
+    from contextlib import contextmanager
+
+    from core.common import trace_settings_path
+
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    lifecycle.handle_lifecycle_event(hint(path))
+    settings = trace_settings_path("codex")
+    settings.parent.mkdir(exist_ok=True)
+    original_transport = lifecycle._transport
+
+    @contextmanager
+    def disable_before_send(root):
+        with original_transport(root):
+            settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false", "ARIZE_LOG_PROMPTS": "false"}}))
+            yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_transport", disable_before_send)
+        reconcile(state)
+    assert sent == []
+    outbox = json.loads(next((state / "turns").rglob("*.json")).read_text())
+    identity = spans(outbox["payload"])[0]["spanId"]
+    assert "distinctive-private-prompt" not in json.dumps(outbox)
+    settings.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "true"}}))
+    reconcile(state)
+    assert len(sent) == 1
+    assert spans(sent[0])[0]["spanId"] == identity
+
+
 def test_lifecycle_event_mapping_is_shared():
     from tracing.codex.constants import LIFECYCLE_EVENTS
 
@@ -1029,6 +1324,63 @@ def enqueue_process(start, path, *, event_name="Stop", turn_id="t1", crash=False
     stdout, stderr = child.communicate(timeout=5)
     assert child.returncode == (17 if crash else 0), stderr.decode()
     assert stdout == b""
+
+
+def test_real_first_hint_timeout_recovers_via_cli_without_another_hook(processes):
+    state, path, received, _, start = processes
+    write_rollout(path, turn_records())
+    lifecycle._prepare(state)
+    with lifecycle._coordinator(state):
+        child = start(
+            "-m",
+            "core.cli",
+            "hook",
+            "codex",
+            "stop",
+            "PRIVATE_UNKNOWN_ARG_SENTINEL",
+            stdin=json.dumps({**hint(path), "api_key": "PRIVATE_CREDENTIAL_SENTINEL"}),
+        )
+        stdout, stderr = child.communicate(timeout=5)
+        assert child.returncode == 0
+        assert stdout == b""
+        assert b"PRIVATE_" not in stderr
+        diagnostics = (state.parent / "hook.log").read_text()
+        assert "PRIVATE_" not in diagnostics
+        assert "queue-must-not-retain" not in diagnostics
+        assert not list((state / "sessions").glob("*.json"))
+        pending = list((state / "intake").glob("*.json"))
+        assert len(pending) == 1
+        assert "PRIVATE_" not in pending[0].read_text()
+    worker = start("-m", "core.cli", "hook", "codex", "reconcile")
+    assert received.get(timeout=5)
+    stdout, stderr = worker.communicate(timeout=5)
+    assert worker.returncode == 0, stderr.decode()
+    assert stdout == b""
+    again = start("-m", "core.cli", "hook", "codex", "reconcile")
+    assert again.wait(timeout=5) == 0
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+
+
+def test_real_invalid_lifecycle_input_has_private_diagnostic_and_no_state(processes):
+    state, _, received, _, start = processes
+    child = start(
+        "-m",
+        "core.cli",
+        "hook",
+        "codex",
+        "stop",
+        "PRIVATE_UNKNOWN_ARG_SENTINEL",
+        stdin='{"prompt":"PRIVATE_PROMPT_SENTINEL","api_key":"PRIVATE_CREDENTIAL_SENTINEL",BROKEN',
+    )
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == 0  # Lifecycle hooks fail open for the harness.
+    assert stdout == b""
+    assert b"PRIVATE_" not in stderr
+    assert "PRIVATE_" not in (state.parent / "hook.log").read_text()
+    assert not list(state.rglob("*.json"))
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
 
 
 def test_real_hook_detaches_and_waits_for_complete_delayed_terminal(processes):
