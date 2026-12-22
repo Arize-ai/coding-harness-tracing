@@ -117,6 +117,10 @@ podman machine start
 
 After a restart, run `podman machine start` again. If Podman is not installed, the helper falls back to any `docker` CLI, for example on [Colima](https://github.com/abiosoft/colima). Set `CONTAINER_ENGINE` to pick one yourself.
 
+### Investigate Codex lifecycle hooks
+
+Use the [Codex lifecycle lab](scripts/codex-lab/README.md) to run a pinned Codex CLI and Phoenix in an isolated Podman pod. Read the [source review and runtime test plan](scripts/codex-lab/RESEARCH.md) before changing the production tracing trigger.
+
 ## Versions
 
 The package version comes from git tags (setuptools-scm), so don't change a version in your PR. Untagged commits build as development versions like `0.2.1.dev3+g1a2b3c4`, and builds without `.git` report `0.0.0`. In code, read the version with `core.version()`; don't add another reader.
