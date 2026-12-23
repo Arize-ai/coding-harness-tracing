@@ -299,3 +299,11 @@ Common issues and fixes:
 | Stale state files | Run: `rm -rf ~/.arize/harness/state/codex/state_*.json ~/.arize/harness/state/codex/spans_*.jsonl` |
 | Flat spans only (no children) | The real hooks haven't been trusted yet. Run `codex` → `/hooks` and approve the `arize-harness hook codex` entries. |
 | User ID not appearing on spans | Set `ARIZE_USER_ID` in `~/.arize/harness/settings/codex.json` or export before running Codex |
+
+## Lifecycle watcher scope
+
+Lifecycle observers start a bounded watcher for one main-thread session. The watcher waits for the exact matching, newline-complete `task_complete` rollout record before exporting the LLM span and TOOL children. Stop and Interrupt alone do not close a turn. Watchers stop after completion or a 30-second cooperative deadline. A delayed terminal with no later lifecycle event can be lost.
+
+Delivery is best effort. The attempt cursor advances before transport. Failed or interrupted sends are not replayed on later hooks or process restarts. There is no delivery queue or global recovery command. With tracing disabled, observers do not spawn watchers or record new observations. Watchers refresh tracing and privacy settings before sending.
+
+Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.

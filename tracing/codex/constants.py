@@ -12,6 +12,15 @@ HARNESS_BIN = "codex"  # binary name for shutil.which() fallback
 
 NOTIFY_BIN_NAME = "arize-hook-codex-notify"
 
+# Native lifecycle event names and their CLI command suffixes.
+LIFECYCLE_EVENTS = {
+    "SessionStart": "session-start",
+    "UserPromptSubmit": "user-prompt-submit",
+    "Stop": "stop",
+    "Interrupt": "interrupt",
+    "SessionEnd": "session-end",
+}
+
 
 def get_codex_home() -> Path:
     """Return the active Codex home, matching Codex's ``CODEX_HOME`` rules.

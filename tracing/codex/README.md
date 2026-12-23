@@ -113,6 +113,20 @@ Then check:
 
 Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
 
+## Lifecycle watchers
+
+The runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and requests a detached watcher for that session only. The watcher exports the root LLM span and TOOL children only after the exact matching, newline-complete `task_complete` record. A Stop or Interrupt event alone does not close a turn.
+
+Each watcher runs for at most 30 seconds, with cooperative checks between rollout scans and exports. A current scan or transport call can exceed that budget. After the requested completed turn has been attempted and no newer hinted or observed turn needs attention, the watcher exits. There is no successor process. If the terminal record arrives after timeout, another lifecycle event is needed to start a watcher. With no later event, telemetry can be lost.
+
+Delivery is best effort. The runtime saves a session byte cursor and last attempted turn before transport. Failed sends and interrupted attempts are not retried on later hooks or process restarts. No payload outbox, hint queue, per-turn receipt collection, or global recovery command exists. Session metadata contains identities, paths and adoption/cursor information, not prompt or span content.
+
+With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers or save new observations. Running watchers refresh settings and stop before the next rollout scan. The runtime checks tracing and privacy settings again before building and sending spans. Installed Python watchers use isolated startup, so the project directory and `PYTHONPATH` cannot change worker imports.
+
+Coverage is main-thread only. Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+
+The first hook records an adoption boundary. A first Stop can capture its explicit current turn even when its terminal record is already on disk. Automatic discovery excludes earlier history and includes turns that complete after adoption. For a delayed rollout, discovery requires a terminal timestamp at or after adoption, unless the explicit current hint matches. Later hints do not rewind a cursor through rejected history. A changed or replaced rollout starts a fresh observation boundary and can lose uncertain intervening turns. Old scheduler metadata is preserved but not used for delivery.
+
 ## Troubleshooting
 
 **Hooks not firing.** Run `codex` → `/hooks` and confirm the `arize-harness hook codex` entries are listed and trusted. If they aren't listed at all, re-run the installer.

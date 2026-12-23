@@ -12,6 +12,7 @@ plus all TOOL child spans.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -137,9 +138,55 @@ def _user_message_item_text(item: dict) -> str:
     return "\n".join(parts)
 
 
-def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None":
-    """Walk the rollout JSONL and extract everything for one turn. Returns None if the
-    turn isn't found."""
+def _valid_rollout_record(value: object) -> bool:
+    """Validate nested containers used by the strict lifecycle parser at its edge."""
+    if not isinstance(value, dict) or not isinstance(value.get("payload"), dict):
+        return False
+    if not isinstance(value.get("timestamp", ""), str):
+        return False
+    payload = value["payload"]
+    kind = payload.get("type")
+    if value.get("type") == "turn_context":
+        return isinstance(payload.get("sandbox_policy") or {}, dict)
+    if kind == "token_count":
+        info = payload.get("info") or {}
+        return isinstance(info, dict) and all(
+            isinstance(info.get(key) or {}, dict) for key in ("last_token_usage", "total_token_usage")
+        )
+    if kind == "item_completed":
+        item = payload.get("item") or {}
+        return isinstance(item, dict) and isinstance(item.get("content") or [], list)
+    if kind == "web_search_call":
+        return isinstance(payload.get("action") or {}, dict)
+    if kind in {"user_message", "agent_message", "task_complete"}:
+        field = "last_agent_message" if kind == "task_complete" else "message"
+        return isinstance(payload.get(field) or "", str)
+    return True
+
+
+def _matches_ownership_prefix(stream, boundary: dict | None) -> bool:
+    """Check the adopted binary prefix on the same stream used for extraction."""
+    if boundary is None:
+        return False
+    stat = os.fstat(stream.fileno())
+    offset = int(boundary.get("offset", 0))
+    if boundary.get("identity") != [stat.st_dev, stat.st_ino] or offset > stat.st_size:
+        return False
+    stream.seek(max(0, offset - 256))
+    digest = hashlib.sha256(stream.read(min(offset, 256))).hexdigest()
+    stream.seek(0)
+    return boundary.get("tail") == digest
+
+
+def _extract_turn_from_rollout(
+    rollout_path: Path,
+    turn_id: str,
+    *,
+    completed_only: bool = False,
+    session_id: str | None = None,
+    ownership_boundary: dict | None = None,
+) -> "dict | None":
+    """Extract a turn, optionally requiring its validated, newline-complete terminal record."""
     if not turn_id or not rollout_path.is_file():
         return None
 
@@ -155,10 +202,15 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
     observed_fields: set = set()
     prev_total_token_usage: "dict | None" = None
 
+    session_matches = session_id is None
+    terminal_found = False
     in_turn = False
     trace_count = 0
     turn_start_ms = 0
     turn_end_ms = 0
+    terminal_event_ms: int | None = None
+    terminal_end_offset: int | None = None
+    line_end_offset = 0
     duration_ms: "int | None" = None
     user_prompt = ""
     assistant_output = ""
@@ -174,8 +226,13 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
     pending_search_end: "dict | None" = None  # most recent unmatched web_search_end
 
     try:
-        with open(rollout_path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(rollout_path, "rb") as f:
+            ownership_prefix_matches = _matches_ownership_prefix(f, ownership_boundary)
+            for raw_line in f:
+                line_end_offset += len(raw_line)
+                if completed_only and not raw_line.endswith(b"\n"):
+                    break
+                line = raw_line.decode("utf-8")
                 line = line.strip()
                 if not line:
                     continue
@@ -184,6 +241,8 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                 except json.JSONDecodeError:
                     continue
 
+                if completed_only and not _valid_rollout_record(obj):
+                    continue
                 outer = obj.get("type")
                 payload = obj.get("payload") or {}
                 ptype = payload.get("type") if isinstance(payload, dict) else None
@@ -194,6 +253,10 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                 # before any task_started, so it must be read outside the
                 # in_turn gate below.
                 if outer == "session_meta" and isinstance(payload, dict):
+                    if session_id is not None:
+                        if payload.get("id") != session_id:
+                            return None
+                        session_matches = True
                     model_provider = payload.get("model_provider")
                     continue
 
@@ -225,6 +288,10 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
 
                 # task_complete: final assistant message + accurate timing
                 if outer == "event_msg" and ptype == "task_complete":
+                    if completed_only and payload.get("turn_id") != turn_id:
+                        continue
+                    terminal_event_ms = ts_ms or None
+                    terminal_end_offset = line_end_offset
                     msg = payload.get("last_agent_message")
                     if msg:
                         assistant_output = msg
@@ -234,6 +301,9 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
                     d = payload.get("duration_ms")
                     if isinstance(d, int):
                         duration_ms = d
+                    if completed_only:
+                        terminal_found = True
+                        break
                     continue
 
                 # User prompt (legacy history mode: Codex < 0.148, or
@@ -371,7 +441,7 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
     except OSError:
         return None
 
-    if not in_turn:
+    if not in_turn or not session_matches or (completed_only and not terminal_found):
         return None
 
     if not turn_end_ms:
@@ -404,6 +474,9 @@ def _extract_turn_from_rollout(rollout_path: Path, turn_id: str) -> "dict | None
         "trace_count": trace_count,
         "turn_start_ms": turn_start_ms or _fallback_turn_start_ms(),
         "turn_end_ms": turn_end_ms or get_timestamp_ms(),
+        "terminal_event_ms": terminal_event_ms,
+        "terminal_end_offset": terminal_end_offset,
+        "ownership_prefix_matches": ownership_prefix_matches,
         "duration_ms": duration_ms,
         "user_prompt": user_prompt,
         "assistant_output": assistant_output,
@@ -476,8 +549,8 @@ def _put_indexed_message(attrs: dict, prefix: str, role: str, content: str) -> N
     attrs[f"{prefix}.0.message.content"] = content
 
 
-def _build_and_send_spans(thread_id: str, turn_id: str, turn: dict) -> None:
-    """Assemble the LLM + TOOL spans from an extracted turn and ship them."""
+def _build_turn_payload(thread_id: str, turn_id: str, turn: dict) -> dict:
+    """Build policy-redacted LLM and TOOL spans without transport or debug output."""
     project_name = env.project_name_for(SERVICE_NAME) or "codex"
     user_id = env.get_user_id(SERVICE_NAME) or ""
 
@@ -593,18 +666,19 @@ def _build_and_send_spans(thread_id: str, turn_id: str, turn: dict) -> None:
         SCOPE_NAME,
     )
 
-    debug_dump(f"notify_{thread_id}_parent_span", parent_span)
-
     if child_spans:
-        payload = build_multi_span([parent_span] + child_spans, SERVICE_NAME, SCOPE_NAME)
-        debug_dump(f"notify_{thread_id}_multi_span", payload)
-    else:
-        payload = parent_span
+        return build_multi_span([parent_span] + child_spans, SERVICE_NAME, SCOPE_NAME)
+    return parent_span
 
+
+def _build_and_send_spans(thread_id: str, turn_id: str, turn: dict) -> None:
+    """Assemble the LLM + TOOL spans from an extracted turn and ship them."""
+    payload = _build_turn_payload(thread_id, turn_id, turn)
+    debug_dump(f"notify_{thread_id}_multi_span", payload)
     if not send_span_to_backend(payload):
         error("Failed to send span to backend")
     else:
-        log(f"Turn sent (thread={thread_id}, turn={turn_id}, children={len(child_spans)})")
+        log(f"Turn sent (thread={thread_id}, turn={turn_id}, children={len(turn.get('tool_calls') or [])})")
 
 
 def _send_legacy_single_span(thread_id: str, turn_id: str, input_json: dict) -> None:

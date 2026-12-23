@@ -41,6 +41,12 @@ EVENT_HOOKS: Dict[str, Dict[str, str]] = {
     },
     "codex": {
         "notify": "tracing.codex.hooks.handlers:notify",
+        "session-start": "tracing.codex.hooks.lifecycle:main",
+        "user-prompt-submit": "tracing.codex.hooks.lifecycle:main",
+        "stop": "tracing.codex.hooks.lifecycle:main",
+        "interrupt": "tracing.codex.hooks.lifecycle:main",
+        "session-end": "tracing.codex.hooks.lifecycle:main",
+        "worker": "tracing.codex.hooks.lifecycle:worker_main",
     },
     "copilot": {
         "session-start": f"{_COPILOT}:session_start",

@@ -1,0 +1,1038 @@
+"""Notify-free terminal gating, best-effort watching and differential span parity."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import pytest
+
+from core.common import redact_content
+from tracing.codex.hooks import handlers, lifecycle
+
+
+def record(kind, payload, second=0):
+    return {"timestamp": f"2026-12-21T00:00:{second:02d}.000Z", "type": kind, "payload": payload}
+
+
+def event(kind, second=0, **fields):
+    return record("event_msg", {"type": kind, **fields}, second)
+
+
+def turn_records(turn_id="t1", *, terminal=True):
+    records = [
+        event("task_started", turn_id=turn_id),
+        record("turn_context", {"turn_id": turn_id, "model": "gpt-6-luna", "cwd": "/work/project"}),
+        event("user_message", 1, message="distinctive-private-prompt"),
+        record(
+            "response_item",
+            {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": "distinctive-private-args"},
+            2,
+        ),
+        record(
+            "response_item",
+            {"type": "function_call_output", "call_id": "c1", "output": "distinctive-private-tool-output"},
+            3,
+        ),
+        event("agent_message", 4, message="distinctive-private-response"),
+        event(
+            "token_count", 5, info={"last_token_usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}}
+        ),
+    ]
+    if terminal:
+        records.append(
+            event(
+                "task_complete",
+                6,
+                turn_id=turn_id,
+                completed_at=handlers._iso_to_ms("2026-12-21T00:00:06.000Z") // 1000,
+                last_agent_message="distinctive-private-response",
+            )
+        )
+    return records
+
+
+def write_rollout(path, records, *, session_id="s1", newline=True):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [record("session_meta", {"id": session_id, "model_provider": "openai"}), *records]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + ("\n" if newline else ""))
+    return path
+
+
+def hint(path, event_name="Stop", turn_id="t1", session_id="s1"):
+    return {
+        "hook_event_name": event_name,
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "transcript_path": str(path),
+        "prompt": "queue-must-not-retain-prompt",
+        "last_assistant_message": "queue-must-not-retain-response",
+    }
+
+
+def spans(payload):
+    return [
+        span for resource in payload["resourceSpans"] for scope in resource["scopeSpans"] for span in scope["spans"]
+    ]
+
+
+def canonical(payload):
+    result = copy.deepcopy(payload)
+    entries = spans(result)
+    root_id = entries[0]["spanId"]
+    for index, span in enumerate(entries):
+        span["traceId"] = "TRACE"
+        span["spanId"] = f"SPAN-{index}"
+        if span.get("parentSpanId") == root_id:
+            span["parentSpanId"] = "SPAN-0"
+    return result
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    state = tmp_path / "lifecycle"
+    rollout = tmp_path / "rollout-s1.jsonl"
+    sent = []
+    monkeypatch.setattr(lifecycle, "_state_root", lambda: state)
+    monkeypatch.setattr(lifecycle, "_start_worker", lambda root, namespace: None)
+    monkeypatch.setattr(lifecycle, "send_span_to_backend", lambda payload: sent.append(copy.deepcopy(payload)) or True)
+    monkeypatch.setattr(
+        handlers, "_find_rollout_file", lambda session_id, **kwargs: rollout if session_id == "s1" else None
+    )
+    monkeypatch.setenv("ARIZE_LOG_PROMPTS", "true")
+    monkeypatch.setenv("ARIZE_LOG_TOOL_DETAILS", "true")
+    monkeypatch.setenv("ARIZE_LOG_TOOL_CONTENT", "true")
+    return state, rollout, sent
+
+
+def reconcile(state):
+    for path in (state / "sessions").glob("*.watcher.json"):
+        lifecycle.watch_session(path.name.removesuffix(".watcher.json"), state_root=state, timeout_seconds=0.01)
+
+
+@pytest.mark.parametrize("terminal_before_tail", [False, True])
+def test_strict_extraction_ignores_split_utf8_tail_then_recovers(runtime, terminal_before_tail):
+    state, path, sent = runtime
+    write_rollout(path, turn_records(terminal=terminal_before_tail))
+    tail = json.dumps(event("agent_message", 7, message="split-€"), ensure_ascii=False).encode()
+    split = tail.index("€".encode()) + 1
+    with path.open("ab") as stream:
+        stream.write(tail[:split])
+    # A complete earlier terminal stays usable even when the next record is partial.
+    turn = handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="s1")
+    assert (turn is not None) is terminal_before_tail
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == int(terminal_before_tail)
+    with path.open("ab") as stream:
+        stream.write(tail[split:] + b"\n")
+        if not terminal_before_tail:
+            stream.write(json.dumps(turn_records()[-1]).encode() + b"\n")
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    assert len(spans(sent[0])) == 2
+
+
+def test_lifecycle_event_mapping_is_shared():
+    from tracing.codex.constants import LIFECYCLE_EVENTS
+
+    assert LIFECYCLE_EVENTS == {
+        "SessionStart": "session-start",
+        "UserPromptSubmit": "user-prompt-submit",
+        "Stop": "stop",
+        "Interrupt": "interrupt",
+        "SessionEnd": "session-end",
+    }
+    assert lifecycle._EVENTS == frozenset(LIFECYCLE_EVENTS)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_installation_boundary_repeated_state_preserves_control_file(runtime, enabled):
+    state, _, _ = runtime
+    assert lifecycle.set_installation_enabled(enabled) is True
+    control = state / "control.json"
+    before = control.stat()
+    contents = control.read_bytes()
+    assert lifecycle.set_installation_enabled(enabled) is enabled
+    after = control.stat()
+    assert (after.st_ino, after.st_mtime_ns, control.read_bytes()) == (before.st_ino, before.st_mtime_ns, contents)
+    assert lifecycle.set_installation_enabled(not enabled) is enabled
+    assert json.loads(control.read_text())["installation_enabled"] is not enabled
+
+
+def test_stop_is_hint_not_terminal_and_continuation_is_complete(runtime):
+    state, path, sent = runtime
+    rows = turn_records(terminal=False)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert sent == []
+    rows.extend(
+        [
+            event("agent_message", 7, message="continuation-final"),
+            event(
+                "token_count", 8, info={"last_token_usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}}
+            ),
+            event("task_complete", 9, turn_id="t1", last_agent_message="continuation-final"),
+        ]
+    )
+    write_rollout(path, rows)
+    reconcile(state)
+    assert len(sent) == 1
+    attributes = {attr["key"]: attr["value"] for attr in spans(sent[0])[0]["attributes"]}
+    assert attributes["output.value"] == {"stringValue": "continuation-final"}
+    assert attributes["llm.token_count.total"] == {"intValue": 19}
+    assert len(spans(sent[0])) == 2
+
+
+@pytest.mark.parametrize("root_marker", [{}, {"agent_id": None}, {"agent_id": ""}])
+@pytest.mark.parametrize("child_before_root", [False, True])
+def test_child_lifecycle_hints_cannot_take_main_thread_ownership(runtime, root_marker, child_before_root):
+    state, path, sent = runtime
+    child_path = write_rollout(
+        path.with_name("child.jsonl"),
+        [
+            event("task_started", turn_id="child-turn"),
+            record("turn_context", {"turn_id": "child-turn", "model": "gpt-6-luna"}),
+            event("user_message", 1, message="child-only-prompt"),
+            event("agent_message", 2, message="child-only-response"),
+            event(
+                "token_count",
+                3,
+                info={"last_token_usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}},
+            ),
+            event("task_complete", 4, turn_id="child-turn", last_agent_message="child-only-response"),
+        ],
+        session_id="child-agent",
+    )
+    child_prompt = {
+        **hint(child_path, "UserPromptSubmit", turn_id="child-turn"),
+        "agent_id": "child-agent",
+        "agent_type": "explorer",
+    }
+    if child_before_root:
+        lifecycle.handle_lifecycle_event(child_prompt)
+        assert not state.exists()
+        reconcile(state)
+        assert sent == []
+        assert not list(state.glob("sessions/*.json"))
+
+    rows = turn_records(terminal=False)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event({**hint(path, "SessionStart", turn_id=""), **root_marker})
+    lifecycle.handle_lifecycle_event({**hint(path, "UserPromptSubmit"), **root_marker})
+    reconcile(state)
+    assert sent == []
+    # The persisted queue is the worker's input. Child hints must not change its
+    # path, pending turn identities, adoption boundary, or generation.
+    before = {file.relative_to(state): file.read_bytes() for file in state.rglob("*.json")}
+    for name in ["SessionEnd", "UserPromptSubmit", "Interrupt", "UserPromptSubmit", "Stop", "SessionStart"]:
+        lifecycle.handle_lifecycle_event({**child_prompt, "hook_event_name": name})
+    assert {file.relative_to(state): file.read_bytes() for file in state.rglob("*.json")} == before
+    reconcile(state)
+    assert sent == []
+
+    rows.append(event("task_complete", 6, turn_id="t1", last_agent_message="distinctive-private-response"))
+    write_rollout(path, rows)
+    # No replacement root hint: reconciliation must retain the original owner.
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    parent, tool = spans(sent[0])
+    attrs = {attr["key"]: attr["value"] for attr in parent["attributes"]}
+    assert attrs["session.id"] == {"stringValue": "s1"}
+    assert attrs["input.value"] == {"stringValue": "distinctive-private-prompt"}
+    assert attrs["output.value"] == {"stringValue": "distinctive-private-response"}
+    assert attrs["llm.token_count.prompt"] == {"intValue": 10}
+    assert attrs["llm.token_count.completion"] == {"intValue": 3}
+    assert attrs["llm.token_count.total"] == {"intValue": 13}
+    assert not parent.get("parentSpanId")
+    assert tool["parentSpanId"] == parent["spanId"]
+    assert tool["traceId"] == parent["traceId"]
+    assert tool["spanId"] != parent["spanId"]
+    tool_attrs = {attr["key"]: attr["value"] for attr in tool["attributes"]}
+    assert tool_attrs["input.value"] == {"stringValue": "distinctive-private-args"}
+    assert tool_attrs["output.value"] == {"stringValue": "distinctive-private-tool-output"}
+    entry = json.loads(next((state / "sessions").glob("*.watcher.json")).read_text())
+    assert entry["last_attempt"] == "t1"
+
+
+@pytest.mark.parametrize("newline", [False, True])
+@pytest.mark.parametrize("session_id", ["s1", "other"])
+def test_requires_complete_terminal_line_and_matching_session(runtime, newline, session_id):
+    state, path, sent = runtime
+    write_rollout(path, turn_records(), session_id=session_id, newline=newline)
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == int(newline and session_id == "s1")
+
+
+def test_wrong_turn_and_missing_ids_do_not_export(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records("other"))
+    lifecycle.handle_lifecycle_event(hint(path, turn_id="missing"))
+    lifecycle.handle_lifecycle_event(hint(path, session_id=""))
+    lifecycle.handle_lifecycle_event(hint(path, turn_id=""))
+    reconcile(state)
+    assert sent == []
+
+
+def test_session_scan_recovers_missing_stop_and_duplicate_hints(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    for name in ["SessionEnd", "UserPromptSubmit", "Stop", "Stop", "SessionStart"]:
+        lifecycle.handle_lifecycle_event(hint(path, name))
+        reconcile(state)
+    assert len(sent) == 1
+    assert not any(
+        "distinctive-private" in file.read_text() or "queue-must" in file.read_text() for file in state.rglob("*.json")
+    )
+
+
+def test_adoption_excludes_notify_history_and_recovers_new_unhinted_turn(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records("old"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    assert sent == []
+    with path.open("a") as stream:
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    # A resumed session must retain its original boundary.
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == 1
+    assert "new" in json.dumps(spans(sent[0])[0])
+    assert not (state / "turns").exists()
+
+
+def test_adoption_boundary_survives_bounded_scans_and_partial_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 1024)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    history = [row for index in range(10) for row in turn_records(f"old-{index}")]
+    rows = [*history, *turn_records("active")]
+    write_rollout(path, rows, newline=False)
+    # Adoption in the middle of the active terminal's final line.
+    terminal = json.dumps(rows[-1])
+    data = path.read_text()
+    path.write_text(data[: -len(terminal)] + terminal[:30])
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    with path.open("a") as stream:
+        stream.write(terminal[30:] + "\n")
+        for row in turn_records("new"):
+            stream.write(json.dumps(row) + "\n")
+    for _ in range(60):
+        reconcile(state)
+    assert len(sent) == 2
+    assert all(turn in json.dumps(sent) for turn in ("active", "new"))
+
+
+def test_delayed_rollout_adoption_uses_timestamp_without_importing_history(runtime, monkeypatch):
+    state, path, sent = runtime
+    adoption = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: adoption)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    old = turn_records("old")
+    new = turn_records("new")
+    for row in new:
+        row["timestamp"] = "2026-12-21T00:00:11.000Z"
+    write_rollout(path, [*old, *new])
+    reconcile(state)
+    assert len(sent) == 1
+    assert "new" in json.dumps(sent)
+
+
+def test_adoption_recovers_active_turn_with_oversized_post_boundary_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("active", terminal=False)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    terminal = turn_records("active")[-1]
+    terminal["payload"]["last_agent_message"] = "large-response" * 500
+    with path.open("a") as stream:
+        stream.write(json.dumps(terminal) + "\n")
+    for _ in range(10):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-response" in json.dumps(sent)
+
+
+@pytest.mark.parametrize("replacement", ["rotate", "truncate"])
+def test_adoption_replaced_rollout_excludes_old_timestamps_but_keeps_new_turns(runtime, monkeypatch, replacement):
+    state, path, sent = runtime
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    write_rollout(path, [*turn_records("old"), *turn_records("older-padding")])
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    reconcile(state)
+    new = turn_records("new")
+    for row in new:
+        row["timestamp"] = "2026-12-21T00:00:11.000Z"
+    if replacement == "rotate":
+        alternate = path.with_suffix(".replacement")
+        write_rollout(alternate, [*turn_records("old"), *new])
+        alternate.replace(path)
+    else:
+        write_rollout(path, [*turn_records("old"), *new])
+    reconcile(state)
+    assert sent == []  # Replacement drops uncertain history.
+    with path.open("a") as stream:
+        for row in turn_records("after-replacement"):
+            stream.write(json.dumps(row) + "\n")
+    reconcile(state)
+    assert len(sent) == 1
+    assert "after-replacement" in json.dumps(sent)
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-20T00:00:00.000Z"])
+def test_later_explicit_hint_does_not_rewind_rejected_history(runtime, timestamp):
+    state, path, sent = runtime
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("old")
+    for row in rows:
+        if timestamp is None:
+            row.pop("timestamp")
+        else:
+            row["timestamp"] = timestamp
+    write_rollout(path, rows)
+    reconcile(state)
+    assert sent == []
+    lifecycle.handle_lifecycle_event(hint(path, "Stop", turn_id="old"))
+    reconcile(state)
+    assert sent == []
+
+
+@pytest.mark.parametrize("logging", ["true", "false"])
+def test_terminal_gated_payload_matches_notify_span_contract(runtime, monkeypatch, logging):
+    state, path, sent = runtime
+    for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT"):
+        monkeypatch.setenv(key, logging)
+    write_rollout(path, turn_records())
+    baseline = []
+    monkeypatch.setattr(handlers, "send_span_to_backend", lambda payload: baseline.append(payload) or True)
+    handlers._handle_notify({"type": "agent-turn-complete", "thread-id": "s1", "turn-id": "t1"})
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == len(baseline) == 1
+    assert canonical(sent[0]) == canonical(baseline[0])
+    # Both paths share a builder, so parity alone cannot establish the span contract.
+    parent, tool = spans(sent[0])
+    attrs = {item["key"]: item["value"] for item in parent["attributes"]}
+    tool_attrs = {item["key"]: item["value"] for item in tool["attributes"]}
+    prompt, response, arguments, output = (
+        (
+            "distinctive-private-prompt",
+            "distinctive-private-response",
+            "distinctive-private-args",
+            "distinctive-private-tool-output",
+        )
+        if logging == "true"
+        else ("<redacted (26 chars)>", "<redacted (28 chars)>", "<redacted (24 chars)>", "<redacted (31 chars)>")
+    )
+    assert parent["name"] == "Turn 1"
+    assert attrs["openinference.span.kind"] == {"stringValue": "LLM"}
+    assert attrs["session.id"] == attrs["codex.thread_id"] == {"stringValue": "s1"}
+    assert attrs["codex.turn_id"] == {"stringValue": "t1"}
+    assert attrs["trace.number"] == {"stringValue": "1"}
+    assert attrs["llm.model_name"] == {"stringValue": "gpt-6-luna"}
+    assert attrs["input.value"] == {"stringValue": prompt}
+    assert attrs["output.value"] == {"stringValue": response}
+    assert attrs["llm.token_count.prompt"] == {"intValue": 10}
+    assert attrs["llm.token_count.completion"] == {"intValue": 3}
+    assert attrs["llm.token_count.total"] == {"intValue": 13}
+    assert tool["name"] == "exec_command"
+    assert tool_attrs["openinference.span.kind"] == {"stringValue": "TOOL"}
+    assert tool_attrs["tool.name"] == {"stringValue": "exec_command"}
+    assert tool_attrs["tool.id"] == tool_attrs["codex.tool.call_id"] == {"stringValue": "c1"}
+    assert tool_attrs["session.id"] == {"stringValue": "s1"}
+    assert tool_attrs["input.value"] == {"stringValue": arguments}
+    assert tool_attrs["output.value"] == {"stringValue": output}
+    assert not parent.get("parentSpanId")
+    assert tool["parentSpanId"] == parent["spanId"]
+    assert tool["traceId"] == parent["traceId"]
+    assert parent["spanId"] != tool["spanId"]
+    assert len(parent["traceId"]) == 32 and int(parent["traceId"], 16) != 0
+    for span in (parent, tool):
+        assert len(span["spanId"]) == 16 and int(span["spanId"], 16) != 0
+    if logging == "false":
+        assert "distinctive-private" not in json.dumps(sent[0])
+
+
+@pytest.mark.parametrize("logging", [False, True])
+@pytest.mark.parametrize("action_type", ["search", "open_page"])
+@pytest.mark.parametrize("completed_at", ["missing", "integer", "invalid"])
+def test_web_search_completed_rollout_matches_notify(runtime, monkeypatch, logging, action_type, completed_at):
+    state, path, sent = runtime
+    for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT"):
+        monkeypatch.setenv(key, str(logging).lower())
+    argument = "distinctive-web-query" if action_type == "search" else "https://example.com/distinctive-web-page"
+    action = {"type": action_type, "query" if action_type == "search" else "url": argument}
+    rows = [
+        event("task_started", turn_id="t1"),
+        event("user_message", 1, message="distinctive-private-prompt"),
+        event("web_search_end", 2, call_id="ws_exact", action=action),
+        record("response_item", {"type": "web_search_call", "status": "completed", "action": action}, 3),
+        event("agent_message", 4, message="distinctive-private-response"),
+        event(
+            "task_complete",
+            5,
+            turn_id="t1",
+            last_agent_message="distinctive-private-response",
+            completed_at=handlers._iso_to_ms("2026-12-21T00:00:05.000Z") // 1000,
+        ),
+    ]
+    if completed_at == "missing":
+        rows[-1]["payload"].pop("completed_at")
+    elif completed_at == "invalid":
+        rows[-1]["payload"]["completed_at"] = "invalid"
+    # Stop before task_complete cannot export the observed search prematurely.
+    write_rollout(path, rows[:-1])
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert sent == []
+    write_rollout(path, rows)
+    baseline = []
+    monkeypatch.setattr(handlers, "send_span_to_backend", lambda payload: baseline.append(payload) or True)
+    handlers._handle_notify({"type": "agent-turn-complete", "thread-id": "s1", "turn-id": "t1"})
+    reconcile(state)
+    reconcile(state)
+    assert len(sent) == len(baseline) == 1
+    assert canonical(sent[0]) == canonical(baseline[0])
+    parent, tool = spans(sent[0])
+    attrs = {item["key"]: item["value"] for item in tool["attributes"]}
+    name = "web_search" if action_type == "search" else "open_page"
+    assert tool["name"] == name
+    assert attrs["openinference.span.kind"] == {"stringValue": "TOOL"}
+    assert attrs["tool.name"] == {"stringValue": name}
+    assert attrs["tool.id"] == attrs["codex.tool.call_id"] == {"stringValue": "ws_exact"}
+    assert attrs["input.value"] == {"stringValue": redact_content(logging, argument)}
+    assert attrs["output.value"] == {"stringValue": redact_content(logging, "completed")}
+    assert tool["status"] == {"code": 1}
+    assert tool["parentSpanId"] == parent["spanId"]
+    assert tool["traceId"] == parent["traceId"]
+    assert tool["startTimeUnixNano"] == str(handlers._iso_to_ms(rows[2]["timestamp"]) * 1_000_000)
+    assert tool["endTimeUnixNano"] == str(handlers._iso_to_ms(rows[3]["timestamp"]) * 1_000_000)
+    if not logging:
+        assert argument not in json.dumps(sent[0])
+        assert "distinctive-private" not in json.dumps(sent[0])
+
+
+@pytest.mark.parametrize("completed_at", [None, "invalid", True])
+def test_no_tool_terminal_timing_matches_notify_fallback(runtime, monkeypatch, completed_at):
+    state, path, sent = runtime
+    terminal = event("task_complete", 5, turn_id="t1", last_agent_message="answer")
+    if completed_at is not None:
+        terminal["payload"]["completed_at"] = completed_at
+    write_rollout(path, [event("task_started", turn_id="t1"), event("agent_message", 4, message="answer"), terminal])
+    baseline = []
+    monkeypatch.setattr(handlers, "send_span_to_backend", lambda payload: baseline.append(payload) or True)
+    handlers._handle_notify({"type": "agent-turn-complete", "thread-id": "s1", "turn-id": "t1"})
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == len(baseline) == 1
+    assert canonical(sent[0]) == canonical(baseline[0])
+    (parent,) = spans(sent[0])
+    assert parent["endTimeUnixNano"] == parent["startTimeUnixNano"]
+
+
+def test_hook_metadata_contains_no_content_or_unknown_arguments(runtime):
+    state, path, _ = runtime
+    payload = hint(path)
+    payload["unknown"] = "distinctive-private-unknown"
+    payload["api_key"] = "distinctive-private-credential"
+    lifecycle.handle_lifecycle_event(payload)
+    assert "distinctive-private" not in "".join(file.read_text() for file in state.rglob("*.json"))
+    assert "queue-must" not in "".join(file.read_text() for file in state.rglob("*.json"))
+
+
+def test_hook_does_not_parse_or_export_synchronously(runtime, monkeypatch):
+    _, path, _ = runtime
+    with (
+        mock.patch.object(lifecycle, "watch_session", side_effect=AssertionError("must detach")),
+        mock.patch.object(handlers, "_extract_turn_from_rollout", side_effect=AssertionError("must not parse")),
+    ):
+        lifecycle.handle_lifecycle_event(hint(path))
+
+
+def test_builder_has_no_transport_or_raw_debug_dump(runtime, monkeypatch):
+    _, path, _ = runtime
+    write_rollout(path, turn_records())
+    turn = handlers._extract_turn_from_rollout(path, "t1")
+    with (
+        mock.patch.object(handlers, "send_span_to_backend", side_effect=AssertionError("pure builder")),
+        mock.patch.object(handlers, "debug_dump", side_effect=AssertionError("no raw debug")),
+    ):
+        assert len(spans(handlers._build_turn_payload("s1", "t1", turn))) == 2
+
+
+def test_strict_extractor_stops_exactly_at_terminal_and_checks_identity(runtime):
+    _, path, _ = runtime
+    write_rollout(
+        path,
+        [
+            *turn_records(),
+            event("agent_message", 7, message="must-not-replace-terminal"),
+            {"type": "response_item", "payload": "malformed-later-record"},
+        ],
+    )
+    turn = handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="s1")
+    assert turn["assistant_output"] == "distinctive-private-response"
+    assert handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="wrong") is None
+
+
+def test_null_path_resolves_only_matching_session(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    payload = hint(path)
+    payload["transcript_path"] = None
+    lifecycle.handle_lifecycle_event(payload)
+    reconcile(state)
+    assert len(sent) == 1
+
+
+def test_setting_removal_does_not_keep_old_logging_override(runtime, monkeypatch):
+    from core.common import trace_settings_path
+
+    state, path, sent = runtime
+    settings = trace_settings_path("codex")
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps({"env": {"ARIZE_LOG_PROMPTS": "false"}}))
+    monkeypatch.delenv("ARIZE_LOG_PROMPTS", raising=False)
+    write_rollout(path, turn_records())
+    environment = lifecycle._Environment()
+    try:
+        environment.refresh()
+        assert not lifecycle.env.log_prompts
+        settings.write_text(json.dumps({"env": {}}))
+        environment.refresh()
+        assert lifecycle.env.log_prompts
+    finally:
+        environment.restore()
+
+
+def test_same_session_and_turn_in_distinct_codex_homes_do_not_collide(runtime, tmp_path, monkeypatch):
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    homes = [tmp_path / "codex-a", tmp_path / "codex-b"]
+    for home in homes:
+        home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        lifecycle.handle_lifecycle_event(hint(path))
+        reconcile(state)
+    assert len(sent) == 2
+    assert spans(sent[0])[0]["spanId"] != spans(sent[1])[0]["spanId"]
+    assert len(list((state / "sessions").glob("*.json"))) == 2
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        [],
+        4,
+        None,
+        {"type": "response_item", "payload": "bad"},
+        {"type": "turn_context", "payload": {"turn_id": "t1", "sandbox_policy": "bad"}},
+        record("event_msg", {"type": "token_count", "info": "bad"}),
+    ],
+)
+def test_complete_malformed_records_do_not_prevent_terminal_export(runtime, malformed):
+    state, path, sent = runtime
+    rows = turn_records()
+    rows.insert(2, malformed)
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == 1
+
+
+def test_installation_tombstone_survives_hints_and_blocks_new_exports(runtime):
+    state, path, sent = runtime
+    write_rollout(path, turn_records())
+    assert lifecycle.set_installation_enabled(False) is True
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert sent == []
+    assert json.loads((state / "control.json").read_text())["installation_enabled"] is False
+    assert lifecycle.set_installation_enabled(True) is False
+    lifecycle.handle_lifecycle_event(hint(path))
+    reconcile(state)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("large_terminal", [False, True])
+def test_large_records_advance_bounded_metadata_cursor_without_losing_content(runtime, monkeypatch, large_terminal):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 64 * 1024)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 8192)
+    rows = turn_records()
+    large = "distinctive-private-large-" + "x" * (1024 * 1024 + 37)
+    if large_terminal:
+        rows[-1]["payload"]["last_agent_message"] = large
+    else:
+        rows[4]["payload"]["output"] = large
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path))
+    cursor = next((state / "sessions").glob("*.watcher.json"))
+    lifecycle.watch_session(cursor.name.removesuffix(".watcher.json"), state_root=state, timeout_seconds=0)
+    first_offset = json.loads(cursor.read_text())["cursor"]["offset"]
+    assert 0 < first_offset <= 64 * 1024
+    assert sent == []
+    for _ in range(25):
+        reconcile(state)
+        if sent:
+            break
+    assert len(sent) == 1
+    assert large in json.dumps(sent[0])
+    assert "distinctive-private" not in cursor.read_text()
+
+
+@pytest.fixture
+def processes(tmp_path):
+    """Actual hook/worker processes and a local OTLP server, isolated from user state."""
+    received = queue.Queue()
+    release = threading.Event()
+    release.set()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.put(self.rfile.read(int(self.headers["Content-Length"])))
+            release.wait(10)
+            try:
+                self.send_response(200)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    home = tmp_path / "home"
+    home.mkdir()
+    codex_home = home / ".codex"
+    codex_home.mkdir()
+    state = tmp_path / "state"
+    path = tmp_path / "rollout.jsonl"
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith(("ARIZE_", "PHOENIX_", "OTEL_"))
+    }
+    environment.update(
+        {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "CODEX_HOME": str(codex_home),
+            "ARIZE_CODEX_LIFECYCLE_STATE": str(state),
+            "PHOENIX_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+            "PHOENIX_PROJECT": "lifecycle-test",
+            "PHOENIX_API_KEY": "",
+            "ARIZE_TRACE_ENABLED": "true",
+            "ARIZE_LOG_PROMPTS": "true",
+            "ARIZE_LOG_TOOL_DETAILS": "true",
+            "ARIZE_LOG_TOOL_CONTENT": "true",
+            "ARIZE_LOG_FILE": str(tmp_path / "hook.log"),
+        }
+    )
+    children = []
+
+    def start(*arguments, stdin=None):
+        child = subprocess.Popen(
+            [sys.executable, *arguments],
+            env=environment,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        children.append(child)
+        if stdin is not None:
+            child.stdin.write(stdin.encode())
+            child.stdin.close()
+            child.stdin = None
+        return child
+
+    yield state, path, received, release, start
+    release.set()
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+    stop = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tracing.codex.hooks.lifecycle import set_installation_enabled; set_installation_enabled(False)",
+        ],
+        env=environment,
+        capture_output=True,
+        timeout=20,
+    )
+    assert stop.returncode == 0
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def enqueue_process(start, path, *, event_name="Stop", turn_id="t1", crash=False):
+    launch = "lambda root, namespace: __import__('os')._exit(17)" if crash else "lambda root, namespace: None"
+    child = start(
+        "-c",
+        f"from tracing.codex.hooks import lifecycle as l; l._start_worker = {launch}; l.main()",
+        stdin=json.dumps(hint(path, event_name, turn_id)),
+    )
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == (17 if crash else 0), stderr.decode()
+    assert stdout == b""
+
+
+def test_real_invalid_lifecycle_input_has_private_diagnostic_and_no_state(processes):
+    state, _, received, _, start = processes
+    child = start(
+        "-m",
+        "core.cli",
+        "hook",
+        "codex",
+        "stop",
+        "PRIVATE_UNKNOWN_ARG_SENTINEL",
+        stdin='{"prompt":"PRIVATE_PROMPT_SENTINEL","api_key":"PRIVATE_CREDENTIAL_SENTINEL",BROKEN',
+    )
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == 0  # Lifecycle hooks fail open for the harness.
+    assert stdout == b""
+    assert b"PRIVATE_" not in stderr
+    assert "PRIVATE_" not in (state.parent / "hook.log").read_text()
+    assert not list(state.rglob("*.json"))
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+
+
+def test_real_hook_detaches_and_waits_for_complete_delayed_terminal(processes):
+    state, path, received, _, start = processes
+    rows = turn_records(terminal=False)
+    write_rollout(path, rows)
+    child = start("-m", "tracing.codex.hooks.lifecycle", stdin=json.dumps(hint(path)))
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == 0
+    assert stdout == b""
+    assert b"distinctive-private" not in stderr
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+    terminal = json.dumps(turn_records()[-1])
+    with path.open("a") as stream:
+        stream.write(terminal)
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+    with path.open("a") as stream:
+        stream.write("\n")
+    assert received.get(timeout=5)
+    for _ in range(2):
+        child = start("-m", "tracing.codex.hooks.lifecycle", stdin=json.dumps(hint(path)))
+        assert child.wait(timeout=5) == 0
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.3)
+    assert not (state / "turns").exists()
+
+
+def test_real_concurrent_workers_export_one_terminal_batch(processes):
+    state, path, received, release, start = processes
+    write_rollout(path, turn_records())
+    enqueue_process(start, path)
+    release.clear()
+    workers = [
+        start(
+            "-m",
+            "tracing.codex.hooks.lifecycle",
+            "--worker",
+            next((state / "sessions").glob("*.watcher.json")).name.removesuffix(".watcher.json"),
+        )
+        for _ in range(8)
+    ]
+    assert received.get(timeout=5)
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+    release.set()
+    for worker in workers:
+        stdout, stderr = worker.communicate(timeout=5)
+        assert worker.returncode == 0, stderr.decode()
+        assert stdout == b""
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.2)
+
+
+def test_real_disable_waits_for_inflight_send_then_blocks_new_exports(processes):
+    state, path, received, release, start = processes
+    rows = turn_records()
+    write_rollout(path, rows)
+    enqueue_process(start, path)
+    release.clear()
+    worker = start(
+        "-m",
+        "tracing.codex.hooks.lifecycle",
+        "--worker",
+        next((state / "sessions").glob("*.watcher.json")).name.removesuffix(".watcher.json"),
+    )
+    assert received.get(timeout=5)
+    disable = start(
+        "-c", "from tracing.codex.hooks.lifecycle import set_installation_enabled; set_installation_enabled(False)"
+    )
+    time.sleep(0.2)
+    assert disable.poll() is None
+    release.set()
+    assert disable.wait(timeout=5) == 0
+    assert worker.wait(timeout=5) == 0
+    assert json.loads((state / "control.json").read_text())["installation_enabled"] is False
+    write_rollout(path, [*rows, *turn_records("t2")])
+    enqueue_process(start, path, turn_id="t2")
+    retry = start(
+        "-m",
+        "tracing.codex.hooks.lifecycle",
+        "--worker",
+        next((state / "sessions").glob("*.watcher.json")).name.removesuffix(".watcher.json"),
+    )
+    assert retry.wait(timeout=5) == 0
+    with pytest.raises(queue.Empty):
+        received.get(timeout=0.3)
+
+
+def test_real_hook_invalid_json_does_not_echo_sensitive_values(processes):
+    _, _, _, _, start = processes
+    secret = "distinctive-private-unknown-credential-prompt"
+    child = start("-m", "tracing.codex.hooks.lifecycle", stdin='{"' + secret)
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == 0
+    assert stdout == b""
+    assert secret.encode() not in stderr
+
+
+@pytest.mark.parametrize("source", ["delayed", "rotate", "truncate"])
+def test_oversized_active_terminal_uses_exact_timestamp_on_adoption_fallback(runtime, monkeypatch, source):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    if source != "delayed":
+        write_rollout(path, turn_records("pre-adoption-padding"))
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("active")
+    rows[-1]["timestamp"] = "2026-12-21T00:00:11.000Z"
+    rows[-1]["payload"]["last_agent_message"] = "large-response" * 500
+    if source == "rotate":
+        replacement = path.with_suffix(".replacement")
+        write_rollout(replacement, rows)
+        replacement.replace(path)
+    else:
+        write_rollout(path, rows)
+    for _ in range(10):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-response" in json.dumps(sent)
+    assert "terminal_event_ms" not in json.dumps(sent)
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-21T00:00:06.000Z"])
+def test_unrelated_oversized_fresh_record_cannot_claim_old_or_unknown_terminal(runtime, monkeypatch, timestamp):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    cutoff = handlers._iso_to_ms("2026-12-21T00:00:10.000Z") / 1000
+    monkeypatch.setattr(lifecycle.time, "time", lambda: cutoff)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    rows = turn_records("history")
+    # Deliberately make fallback completed_at fresh. It is not event evidence.
+    rows[-1]["payload"]["completed_at"] = int(cutoff + 1)
+    rows[-1]["payload"]["last_agent_message"] = "large-response" * 500
+    if timestamp is None:
+        rows[-1].pop("timestamp")
+    else:
+        rows[-1]["timestamp"] = timestamp
+    unrelated = event("agent_message", message="unrelated-large-message" * 500)
+    unrelated["timestamp"] = "2026-12-21T00:00:11.000Z"
+    write_rollout(path, [*rows, unrelated])
+    for _ in range(10):
+        reconcile(state)
+    assert sent == []
+    assert not list((state / "turns").rglob("*.json"))
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-12-21T00:00:11.000Z"])
+def test_extractor_keeps_terminal_event_timestamp_separate_from_span_fallback(runtime, timestamp):
+    _, path, _ = runtime
+    rows = turn_records()
+    if timestamp is None:
+        rows[-1].pop("timestamp")
+    else:
+        rows[-1]["timestamp"] = timestamp
+    write_rollout(path, rows)
+    turn = handlers._extract_turn_from_rollout(path, "t1", completed_only=True, session_id="s1")
+    assert turn is not None
+    assert turn["terminal_event_ms"] == (handlers._iso_to_ms(timestamp) or None)
+    assert turn["turn_end_ms"] > 0
+
+
+def test_pre_adoption_oversized_tool_output_does_not_hide_later_oversized_terminal(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("active", terminal=False)
+    rows[4]["payload"]["output"] = "large-tool-output" * 500
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    terminal = turn_records("active")[-1]
+    terminal["payload"]["last_agent_message"] = "large-final-response" * 500
+    with path.open("a") as stream:
+        stream.write(json.dumps(terminal) + "\n")
+    for _ in range(20):
+        reconcile(state)
+    assert len(sent) == 1
+    assert "large-final-response" in json.dumps(sent)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_terminal_ownership_offset_counts_binary_unicode_bytes(runtime, newline):
+    _, path, _ = runtime
+    rows = [record("session_meta", {"id": "s1"}), *turn_records()]
+    rows[3]["payload"]["message"] = "multibyte: 中文 😀"
+    initial = json.dumps(rows[0]).encode() + newline
+    path.write_bytes(initial)
+    boundary = lifecycle._adoption_boundary(path)
+    terminal_bytes = newline.join(json.dumps(row, ensure_ascii=False).encode() for row in rows) + newline
+    trailing = json.dumps(event("agent_message", message="unrelated trailing row")).encode() + newline
+    path.write_bytes(terminal_bytes + trailing)
+    turn = handlers._extract_turn_from_rollout(
+        path, "t1", completed_only=True, session_id="s1", ownership_boundary=boundary
+    )
+    assert turn["terminal_end_offset"] == len(terminal_bytes)
+    assert turn["ownership_prefix_matches"] is True
+    assert turn["terminal_end_offset"] > boundary["offset"]
+    assert len(terminal_bytes) > len(terminal_bytes.decode())
+
+
+def test_historical_oversized_terminal_and_later_unrelated_oversize_do_not_gain_ownership(runtime, monkeypatch):
+    state, path, sent = runtime
+    monkeypatch.setattr(lifecycle, "_SCAN_BYTES", 2048)
+    monkeypatch.setattr(lifecycle, "_SCAN_LINE_BYTES", 512)
+    rows = turn_records("history")
+    rows[-1]["payload"]["last_agent_message"] = "large-history-response" * 500
+    write_rollout(path, rows)
+    lifecycle.handle_lifecycle_event(hint(path, "SessionStart", turn_id=""))
+    with path.open("a") as stream:
+        stream.write(json.dumps(event("agent_message", message="unrelated" * 1000)) + "\n")
+    for _ in range(20):
+        reconcile(state)
+    assert sent == []
+    assert not list((state / "turns").rglob("*.json"))
