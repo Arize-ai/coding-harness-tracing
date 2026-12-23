@@ -136,6 +136,14 @@ unset CODEX_HOME DEVIN_PROJECT_DIR PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSE
 while IFS= read -r var; do unset "$var"; done < <(compgen -v | grep -E '^(ARIZE|PHOENIX|OTEL|PIP)_' || true)
 export PIP_CONFIG_FILE=/dev/null
 
+# Exercise installation without running model tasks or depending on a host Codex.
+if [[ "$HARNESS" == codex ]]; then
+    mkdir -p "$work/clients" || die "could not create fake client directory"
+    printf '#!/bin/sh\nprintf "codex-cli 0.179.0\\n"\n' > "$work/clients/codex" || die "could not write fake Codex client"
+    chmod +x "$work/clients/codex" || die "could not make fake Codex executable"
+    export PATH="$work/clients:$PATH"
+fi
+
 # setup refuses installs under the temp dir, so move the temp dir inside $work.
 mkdir -p "$work/tmp"
 export TMPDIR="$work/tmp" TEMP="$work/tmp" TMP="$work/tmp"

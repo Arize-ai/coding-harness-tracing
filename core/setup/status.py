@@ -27,7 +27,7 @@ import core.config as _config
 import core.setup as _setup
 from core.common import harness_settings, resolve_trace
 from core.config import load_config
-from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
+from core.setup import CONFIG_FILE, INSTALL_DIR, command_words, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
 
 # Where each harness registers itself, as (module, constant names). Every
@@ -204,6 +204,45 @@ def _our_commands(harness: str, path: Path) -> List[Tuple[Path, str]]:
     return found
 
 
+def _codex_lifecycle_registration(path: Path) -> tuple:
+    """Check all required command hooks without guessing Codex's trust decision."""
+    from tracing.codex.constants import LIFECYCLE_EVENTS
+    from tracing.codex.install import _hooks_load_strict
+
+    try:
+        data = _hooks_load_strict(path)
+    except (OSError, ValueError, RecursionError):
+        return (False, str(path), None)
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return (False, str(path), None)
+    for event, suffix in LIFECYCLE_EVENTS.items():
+        rules = hooks.get(event)
+        commands = []
+        if not isinstance(rules, list):
+            return (False, str(path), None)
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("matcher") or not isinstance(rule.get("hooks"), list):
+                continue
+            for hook in rule["hooks"]:
+                if not isinstance(hook, dict) or hook.get("type") != "command":
+                    continue
+                command = hook.get("command")
+                words = command_words(command)
+                if words and words[0] == "&":
+                    words = words[1:]
+                if is_our_hook_command(command, "codex") and words[1:] == ["hook", "codex", suffix]:
+                    executable = registered_command_path(command)
+                    if executable:
+                        commands.append(executable)
+        if not commands:
+            return (False, str(path), None)
+        for executable in commands:
+            if not Path(executable).exists():
+                return (False, str(path), executable)
+    return (True, str(path), None)
+
+
 def _registration_state(harness: str) -> tuple:
     """Return (registered, path, missing_command) for a harness.
 
@@ -216,6 +255,12 @@ def _registration_state(harness: str) -> tuple:
     paths = _registration_paths(harness)
     if not paths:
         return (None, None, None)
+
+    if harness == "codex":
+        for path in paths:
+            hooks = path / "hooks.json" if path.is_dir() else path
+            if hooks.name == "hooks.json" and hooks.exists():
+                return _codex_lifecycle_registration(hooks)
 
     existing = [path for path in paths if path.exists()]
     found = [entry for path in existing for entry in _our_commands(harness, path)]
@@ -269,6 +314,8 @@ def collect_status() -> dict:
             "unparsable_file": unparsable,
             "tracing": {**tracing, "enabled": None} if tracing["source"] == "unreadable" else tracing,
         }
+        if name == "codex" and path and Path(path).name == "hooks.json":
+            item["activation"] = {"state": "unverified", "reason": "codex-hook-trust"}
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
         entries.append(item)
@@ -360,6 +407,8 @@ def _format_human(status: dict) -> str:
             lines.append(f"    space:    {item['space_id']}")
         lines.append(f"    API key:  {'present' if item['api_key_present'] else 'MISSING'}")
         lines.append(f"    hooks:    {reg}" + (f" ({item['registration_path']})" if item["registration_path"] else ""))
+        if item.get("activation", {}).get("reason") == "codex-hook-trust":
+            lines.append("    trust:    unverified; approve the configured entries with Codex /hooks")
         tracing = item.get("tracing")
         if tracing:
             state = "on" if tracing["enabled"] else "off"

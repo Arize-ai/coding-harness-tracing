@@ -22,6 +22,7 @@ import pytest
 from core import cli, install_table, runtime
 from core.constants import HARNESSES
 from core.setup import commands, runner
+from tests._codex_client import fake_codex_client
 from tests._install_type import PERSISTENT_PYTHONPATH
 from tests._pyproject import REPO_ROOT
 
@@ -47,6 +48,7 @@ def _home(tmp_path: Path, name: str = "home") -> Path:
     home = tmp_path / name
     for sub in (".claude", ".codex"):
         (home / sub).mkdir(parents=True)
+    fake_codex_client(home / ".test-clients")
     return home
 
 
@@ -57,6 +59,8 @@ def _env(home: Path, **extra: str) -> Dict[str, str]:
         if not k.startswith(("ARIZE_", "PHOENIX_", "OTEL_", "PIP_"))
         and k not in ("CODEX_HOME", "DEVIN_PROJECT_DIR", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")
     }
+    client_bin = home / ".test-clients"
+    env["PATH"] = f"{client_bin}{os.pathsep}{env.get('PATH', '')}"
     env.update(
         {
             "HOME": str(home),
@@ -366,6 +370,7 @@ def fake_installers(monkeypatch, tmp_path):
     monkeypatch.setattr(commands, "migrate_yaml_config", lambda: False)
     monkeypatch.setattr(commands, "load_config", lambda: {})
     monkeypatch.setattr(commands, "preflight_backend_replacement", lambda key, quiet=False: None)
+    monkeypatch.setattr(commands, "_preflight_clients", lambda keys: True)
     return calls
 
 

@@ -3,7 +3,13 @@
 Automatic [OpenInference](https://github.com/Arize-ai/openinference) tracing for the OpenAI Codex CLI. Spans are exported to [Arize AX](https://arize.com) or [Phoenix](https://github.com/Arize-ai/phoenix).
 
 ## Setup
-The installer prompts for your backend (Phoenix or Arize AX) and project name, writes credentials to `~/.arize/harness/config.json`, and registers the hook entries plus the `notify` token-usage backstop in `~/.codex/config.toml`. After installing, approve the hooks via Codex's `/hooks` command (one time per user account).
+Use Codex CLI 0.179.0 or later with lifecycle-hook support. Run `arize-harness setup codex` from a persistent installation. Choose Phoenix or Arize AX and a project name. Setup writes backend settings to `~/.arize/harness/config.json` and registers five lifecycle observers in `~/.codex/hooks.json`. If you set `CODEX_HOME`, setup uses that existing directory instead of `~/.codex`.
+
+Setup first runs `codex --version` with a five-second timeout. Older clients, missing clients, failed probes, and unknown or prerelease version formats cause a nonzero exit before configuration changes or removal of owned notify tracing. Upgrade with `npm install -g @openai/codex@latest`, check `codex --version`, then rerun setup. This check also applies to dry runs and managed per-user setup or sync. Root system-policy provisioning does not install local hooks and does not require a local Codex client.
+
+Setup preserves user hooks and foreign `notify` argv, including Computer Use callbacks. It does not wrap or chain notify programs. During an upgrade, setup removes only a recognized tracing-owned notify command and owned legacy hook entries from `config.toml`.
+
+After setup, start Codex, run `/hooks`, and approve the tracing entries. Setup does not grant trust. Changed commands or installations can require approval again.
 
 Pass `--with-skills` to also copy the `manage-codex-tracing` skill into the current directory's `.agents/skills/` so coding agents in this workspace can help manage Codex tracing configuration.
 
@@ -82,20 +88,38 @@ install.bat uninstall codex
 | Project name | `codex` |
 | Phoenix endpoint | `http://localhost:6006` |
 | Arize AX endpoint | `otlp.arize.com:443` |
-| Hook config file | `~/.codex/config.toml` |
-| Hook events handled | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop` (via real Codex hooks); `agent-turn-complete` (via `notify`) for token usage |
+| Hook config file | `~/.codex/hooks.json` or `$CODEX_HOME/hooks.json` |
+| Hook events | `SessionStart`, `UserPromptSubmit`, `Stop`, `Interrupt`, `SessionEnd` |
 | Env override file | `~/.arize/harness/settings/codex.json` (`env` block) |
-| State directory | `~/.arize/harness/state/codex/` (state files + tool span JSONLs) |
+| State directory | `~/.arize/harness/state/codex/lifecycle/` (session cursors and locks) |
 | Log file | `~/.arize/harness/logs/codex.log` |
 
 ## Trust prompt
 
-Codex requires explicit user trust for non-managed hooks before they fire. After install, run:
+Codex requires explicit user trust for non-managed hooks before execution:
 
-1. `codex` (start a session)
-2. Type `/hooks` and approve the `arize-harness hook codex` entries.
+1. Start `codex`.
+2. Run `/hooks` and approve the five `arize-harness hook codex` observers.
 
-Without this one-time approval, hooks won't fire and traces will be limited to the `notify`-based fallback (single LLM span per turn, no tool spans).
+Until approval, this installation does not collect lifecycle events. There is no notify fallback. `arize-harness status --json` can verify registration, but reports hook activation as unverified because it cannot prove Codex trust. Check trust inside Codex and verify a real exported turn.
+
+Arize managed setup can distribute and reconcile this registration. It does not make user hooks policy-trusted in Codex. Administrators must use the supported Codex managed-hook policy separately if they require that behavior.
+
+## Completion and delivery
+
+The hooks start a bounded watcher for the current Codex session. The watcher reads that session's rollout and builds the root LLM span plus TOOL children after the exact turn's newline-complete `task_complete` record. Stop can occur before that record and can request continuation, so Stop alone does not close the trace. Response, tools, token usage, and timing come from the completed rollout, not from a partial Stop payload.
+
+The polling deadline is 30 seconds. A scan or send already in progress can finish after that deadline. A later lifecycle event can start another watcher for the session. Session cursors and locks prevent overlapping exports. The watcher does not scan other sessions or start successor workers.
+
+Delivery is best effort. The watcher records an export attempt before sending through the shared OTLP transport. Failed exports are not queued for later retries. A timeout or process failure can lose a turn. Session metadata contains identities, the rollout location, and cursor positions, not saved span payloads.
+
+With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers. Running watchers refresh settings and stop before export when tracing is disabled. Installed Python watchers use isolated startup, so the project directory and `PYTHONPATH` do not affect their imports.
+
+Lifecycle coverage is main-thread only. Codex subagents share the root session ID but have separate transcripts. Lifecycle inputs with a nonempty `agent_id` are ignored before changing main-thread state. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
+
+The first lifecycle hook records where observation begins for the session. Resuming a session does not import earlier notify-era turns. A turn already in progress can be exported when it later completes. If the rollout is replaced, truncated, or rewritten, the watcher records a new observation boundary and can drop uncertain turns.
+
+Setup and uninstall serialize their complete configuration operations. Malformed `hooks.json` or `config.toml` stops the operation before configuration writes. A failed configuration update restores the prior registration and backend settings. Uninstall removes owned entries, preserves changed or unrelated entries, and leaves session metadata and lock files intact.
 
 ## Verifying tracing
 
@@ -108,24 +132,10 @@ codex exec "explain what this file does" path/to/file.py
 Then check:
 
 - Hook activity in `~/.arize/harness/logs/codex.log`.
-- Per-thread state files in `~/.arize/harness/state/codex/` show recent activity.
+- Session metadata in `~/.arize/harness/state/codex/lifecycle/`.
 - Spans appear in your configured project in Arize AX or Phoenix.
 
 Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true"` to the `env` block of `~/.arize/harness/settings/codex.json` (or export it in your shell) and re-run. See the [main README's Environment variables section](../../README.md#environment-variables) for the full list of runtime overrides (`ARIZE_TRACE_ENABLED`, `ARIZE_DRY_RUN`, `ARIZE_TRACE_DEBUG`, etc.).
-
-## Lifecycle watchers
-
-The runtime supports `arize-harness hook codex session-start`, `user-prompt-submit`, `stop`, `interrupt`, and `session-end`. Each observer accepts a Codex hook payload on stdin and requests a detached watcher for that session only. The watcher exports the root LLM span and TOOL children only after the exact matching, newline-complete `task_complete` record. A Stop or Interrupt event alone does not close a turn.
-
-Each watcher runs for at most 30 seconds, with cooperative checks between rollout scans and exports. A current scan or transport call can exceed that budget. After the requested completed turn has been attempted and no newer hinted or observed turn needs attention, the watcher exits. There is no successor process. If the terminal record arrives after timeout, another lifecycle event is needed to start a watcher. With no later event, telemetry can be lost.
-
-Delivery is best effort. The runtime saves a session byte cursor and last attempted turn before transport. Failed sends and interrupted attempts are not retried on later hooks or process restarts. No payload outbox, hint queue, per-turn receipt collection, or global recovery command exists. Session metadata contains identities, paths and adoption/cursor information, not prompt or span content.
-
-With `ARIZE_TRACE_ENABLED=false`, hooks do not start watchers or save new observations. Running watchers refresh settings and stop before the next rollout scan. The runtime checks tracing and privacy settings again before building and sending spans. Installed Python watchers use isolated startup, so the project directory and `PYTHONPATH` cannot change worker imports.
-
-Coverage is main-thread only. Inputs with a nonempty `agent_id` are ignored. Missing, null, or empty `agent_id` values use main-thread handling. Nested subagent spans are outside this runtime's scope.
-
-The first hook records an adoption boundary. A first Stop can capture its explicit current turn even when its terminal record is already on disk. Automatic discovery excludes earlier history and includes turns that complete after adoption. For a delayed rollout, discovery requires a terminal timestamp at or after adoption, unless the explicit current hint matches. Later hints do not rewind a cursor through rejected history. A changed or replaced rollout starts a fresh observation boundary and can lose uncertain intervening turns. Old scheduler metadata is preserved but not used for delivery.
 
 ## Troubleshooting
 
@@ -133,4 +143,4 @@ The first hook records an adoption boundary. A first Stop can capture its explic
 
 **No spans appear.** Check `arize-harness status` for the tracing line. Check `~/.arize/harness/logs/codex.log` for backend/auth errors. Confirm the hooks are trusted via `/hooks`.
 
-**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`; it applies from the next event. Full uninstall: `./install.sh uninstall codex`.
+**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`. Hooks and active watchers read this setting before export. Full uninstall: `./install.sh uninstall codex`.

@@ -142,8 +142,23 @@ def _prompt_harnesses(parser: argparse.ArgumentParser) -> List[str]:
     return keys
 
 
+def _preflight_clients(keys: list[str]) -> bool:
+    """Check local client support before personal or managed config migration."""
+    if "codex" in keys:
+        from tracing.codex.install import preflight_client_compatibility
+
+        try:
+            preflight_client_compatibility()
+        except NotRegistered as e:
+            err(str(e))
+            return False
+    return True
+
+
 def _setup_one(key: str, with_skills: bool, backend: Optional[str]) -> bool:
     """Set up one harness; returns False if its hooks could not be registered."""
+    if not _preflight_clients([key]):
+        return False
     header(f"Installing {key} tracing")
     if not uses_system_config():
         # Before the YAML migration below, which writes; the installer resolves it again, with output.
@@ -234,6 +249,8 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         set_config_scope("system")
 
     if args.sync:
+        if not _preflight_clients(_system_harnesses()):
+            return 1
         from core.setup.managed import synchronize
 
         return synchronize(lambda key: _setup_one(key, args.with_skills, args.backend))
@@ -248,6 +265,8 @@ def cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     else:
         keys = _prompt_harnesses(parser)
 
+    if not _preflight_clients(keys):
+        return 1
     from core.setup.managed import operation_lock
 
     with operation_lock() if uses_system_config() else nullcontext():

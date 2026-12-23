@@ -440,12 +440,6 @@ class TestDocumentationConsistency:
         assert "send_span()" in skill
         assert "hook-handler.sh" not in skill
 
-    def test_codex_skill_references_cli_entry_points(self):
-        """Codex SKILL.md should show the ``arize-harness hook codex notify`` argv."""
-        skill = (REPO_ROOT / "tracing" / "codex" / "skills" / "manage-codex-tracing" / "SKILL.md").read_text()
-        assert '"hook", "codex", "notify"]' in skill
-        assert "notify.sh" not in skill
-
     def test_claude_skill_references_cli_entry_points(self):
         """Claude SKILL.md should use CLI entry points."""
         skill = (
@@ -453,19 +447,6 @@ class TestDocumentationConsistency:
         ).read_text()
         assert "send_span()" in skill
         assert "collector_ctl.sh" not in skill
-
-
-# --- Codex config.toml pattern ---
-
-
-class TestCodexHookReference:
-    """Verify Codex docs reference the correct notify hook command."""
-
-    def test_codex_skill_notify_command(self):
-        """Codex SKILL.md shows notify as the argv setup writes."""
-        skill = (REPO_ROOT / "tracing" / "codex" / "skills" / "manage-codex-tracing" / "SKILL.md").read_text()
-        assert 'arize-harness", "hook", "codex", "notify"]' in skill
-        assert "venv/bin/arize-hook-codex-notify" not in skill
 
 
 # --- Cursor hooks.json pattern ---

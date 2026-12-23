@@ -79,6 +79,32 @@ def legacy_deployment(deployment):
     return home, system, yaml, plugin, executable
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_codex_policy_update_is_checked_before_any_personal_mutation(legacy_deployment, direct):
+    home, system, _, _, _ = legacy_deployment
+    # The first policy has no Codex. Replace it when synchronize admits its snapshot.
+    (home / ".test-clients/codex").write_text("#!/bin/sh\necho 'codex-cli 0.167.0'\n")
+    before = {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    inject = """
+import json
+from core import setup
+original_synchronize = managed.synchronize
+def changed_policy(install):
+    policy_path = Path(sys.argv[1])
+    policy = json.loads(policy_path.read_text())
+    policy["harnesses"] = {"codex": {}}
+    policy_path.write_text(json.dumps(policy))
+    return original_synchronize(install)
+managed.synchronize = changed_policy
+"""
+    if direct:
+        inject += "\nsetup.set_config_scope('system')\nraise SystemExit(managed.synchronize(lambda name: True))\n"
+    result = sync(home, system, inject=inject)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Upgrade Codex" in result.stderr
+    assert before == {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+
 def test_managed_setup_migrates_personal_yaml_once(legacy_deployment):
     home, system, yaml, _, executable = legacy_deployment
     original = yaml.read_bytes()
@@ -339,7 +365,7 @@ def test_full_managed_uninstall_cleans_personal_only_registrations(deployment, p
     result = _run(home, [sys.executable, "-c", _CLI, str(system), "dev", "uninstall", "--all", "--scope", "system"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert personal.read_bytes() == before
-    registration = home / (".claude/settings.json" if personal_harness == "claude-code" else ".codex/config.toml")
+    registration = home / (".claude/settings.json" if personal_harness == "claude-code" else ".codex/hooks.json")
     assert "arize-harness" not in registration.read_text()
     assert "claude_plugin" not in registration.read_text()
     assert not (home / ".arize/harness/claude_plugin").exists()

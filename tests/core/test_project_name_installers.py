@@ -11,7 +11,14 @@ INSTALLERS = (
     (
         "tracing.codex.install",
         "codex",
-        ("cleanup_legacy_install", "_toml_load_strict", "_write_env_file", "_codex_toml_apply"),
+        (
+            "cleanup_legacy_install",
+            "_toml_load_strict",
+            "_write_env_file",
+            "_codex_toml_apply",
+            "_codex_hooks_update",
+            "_set_lifecycle_enabled",
+        ),
         {},
     ),
     ("tracing.copilot.install", "copilot", ("_install_hooks",), {}),
@@ -58,11 +65,10 @@ def test_ax_project_default_is_persisted_and_reinstall_is_preserved(
     if hasattr(module, "INSTALL_DIR"):
         monkeypatch.setattr(module, "INSTALL_DIR", tmp_path / "install")
     if module_name == "tracing.codex.install":
+        monkeypatch.setattr(module, "preflight_client_compatibility", lambda: None)
         monkeypatch.setattr(module, "CONFIG_FILE", config_file)
         monkeypatch.setattr(module, "get_codex_home", lambda: tmp_path / ".codex")
-        monkeypatch.setattr(module, "hook_argv", lambda harness, event: ["/tmp/arize-harness", "hook", harness, event])
     for name in side_effects:
-        # True: _codex_toml_apply reports whether notify was registered.
         monkeypatch.setattr(module, name, lambda *args, **kwargs: True)
     monkeypatch.setenv("ARIZE_NONINTERACTIVE", "1")
     monkeypatch.setenv("ARIZE_PROJECT_NAME", "inherited-project")

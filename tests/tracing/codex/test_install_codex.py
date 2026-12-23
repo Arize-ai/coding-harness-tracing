@@ -12,7 +12,6 @@ import pytest
 import tracing.codex._toml as codex_toml
 import tracing.codex.install as codex_install
 from core.common import trace_settings_path
-from core.setup import NotRegistered
 from tracing.codex.constants import NOTIFY_BIN_NAME
 
 # ---------------------------------------------------------------------------
@@ -49,6 +48,7 @@ def fake_home(tmp_path, monkeypatch):
     monkeypatch.setattr("core.setup.RUN_DIR", install_dir / "run")
     monkeypatch.setattr("core.setup.LOG_DIR", install_dir / "logs")
     monkeypatch.setattr("core.setup.STATE_DIR", install_dir / "state")
+    monkeypatch.setattr("core.constants.STATE_BASE_DIR", install_dir / "state")
 
     monkeypatch.setattr("core.constants.CONFIG_FILE", config_file)
     monkeypatch.setattr("core.config.CONFIG_FILE", config_file)
@@ -68,6 +68,7 @@ def _stub_logging_prompts(monkeypatch):
         lambda: {"prompts": True, "tool_details": True, "tool_content": True},
     )
     monkeypatch.setattr(codex_install, "write_logging_config", lambda block, config_path=None: None)
+    monkeypatch.setattr(codex_install, "preflight_client_compatibility", lambda: None)
 
 
 @pytest.fixture()
@@ -245,7 +246,7 @@ class TestInstall:
 
         codex_install.install()
 
-        assert (custom_home / "config.toml").is_file()
+        assert (custom_home / "hooks.json").is_file()
         assert trace_settings_path("codex").is_file()
         assert not (fake_home / ".codex").exists()
 
@@ -259,7 +260,7 @@ class TestInstall:
 
         codex_install.install()
 
-        assert (default_home / "config.toml").is_file()
+        assert (default_home / "hooks.json").is_file()
         assert trace_settings_path("codex").is_file()
 
     def test_empty_codex_home_uses_default(self, fake_home, mock_prompts, monkeypatch):
@@ -267,35 +268,17 @@ class TestInstall:
 
         codex_install.install()
 
-        assert (fake_home / ".codex" / "config.toml").is_file()
+        assert (fake_home / ".codex" / "hooks.json").is_file()
         assert trace_settings_path("codex").is_file()
 
-    def test_install_writes_notify_only_layout(self, fake_home, mock_prompts):
-        """Fresh install writes one `notify = [...]` entry; no lifecycle hooks, no otel."""
+    def test_install_writes_lifecycle_layout(self, fake_home, mock_prompts):
         codex_install.install()
-
-        toml_path = fake_home / ".codex" / "config.toml"
-        assert toml_path.is_file()
-        data = codex_toml._toml_load_strict(toml_path)
-        # notify is exactly our argv; Codex appends the payload after it.
-        assert isinstance(data["notify"], list)
-        assert data["notify"] == _expected_notify_argv()
-
-        # No otel block (we ship spans directly from notify, not via OTLP exporter).
-        assert "otel" not in data
-
-        # No lifecycle hooks -- the rollout-driven notify path is the only signal.
-        assert "hooks" not in data or all(
-            not data["hooks"].get(e)
-            for e in (
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PermissionRequest",
-                "Stop",
-            )
-        )
+        home = fake_home / ".codex"
+        data = json.loads((home / "hooks.json").read_text())
+        assert set(data["hooks"]) == set(codex_install.LIFECYCLE_EVENTS)
+        for event in codex_install.LIFECYCLE_EVENTS:
+            assert len(_hook_commands(data, event)) == 1
+        assert codex_toml._toml_load_strict(home / "config.toml") == {}
 
     def test_install_writes_env_file(self, fake_home, mock_prompts):
         codex_install.install()
@@ -430,19 +413,17 @@ class TestInstall:
         assert codex_entry["space_id"] == "S-shared"
 
     def test_reinstall_is_idempotent(self, fake_home, mock_prompts):
-        """Running install twice produces the same TOML — no duplicates."""
+        """Reinstall preserves hooks bytes and does not duplicate registrations."""
         codex_install.install()
-        toml_path = fake_home / ".codex" / "config.toml"
-        first = toml_path.read_text()
-
+        hooks_path = fake_home / ".codex" / "hooks.json"
+        first = hooks_path.read_bytes()
+        first_stat = hooks_path.stat()
         codex_install.install()
-        second = toml_path.read_text()
-        assert first == second
-
-        # The notify-only layout writes no hooks.
-        data = codex_toml._toml_load_strict(toml_path)
-        assert data["notify"] == _expected_notify_argv()
-        assert "hooks" not in data
+        assert hooks_path.read_bytes() == first
+        assert hooks_path.stat().st_mtime_ns == first_stat.st_mtime_ns
+        data = json.loads(first)
+        for event in codex_install.LIFECYCLE_EVENTS:
+            assert len(_hook_commands(data, event)) == 1
 
     def test_install_with_user_id(self, fake_home, monkeypatch):
         monkeypatch.setattr("core.setup.prompt_project_name", lambda name, target, config, user_id="": name)
@@ -465,7 +446,7 @@ class TestInstall:
         """Install prints a brief success confirmation."""
         codex_install.install()
         out = capsys.readouterr().out
-        assert "Codex tracing installed" in out
+        assert "Codex tracing registered" in out
 
     def test_install_preserves_unrelated_toml_sections(self, fake_home, mock_prompts):
         """A pre-existing [model] block survives install."""
@@ -476,7 +457,7 @@ class TestInstall:
         codex_install.install()
         data = codex_toml._toml_load_strict(toml_path)
         assert data.get("model", {}).get("name") == "gpt-4"
-        assert "notify" in data
+        assert "notify" not in data
 
     def test_install_rejects_invalid_codex_home_without_touching_default(self, fake_home, mock_prompts, monkeypatch):
         default_home = fake_home / ".codex"
@@ -593,8 +574,7 @@ class TestUninstall:
         toml_path = fake_home / ".codex" / "config.toml"
         toml_path.parent.mkdir(parents=True, exist_ok=True)
         toml_path.write_text('notify = ["/usr/local/bin/my-custom-hook", "--flag"]\n')
-        with pytest.raises(NotRegistered, match="Codex runs one notify program"):
-            codex_install.install()
+        codex_install.install()
         assert trace_settings_path("codex").is_file()
         assert codex_toml._toml_load_strict(toml_path)["notify"] == ["/usr/local/bin/my-custom-hook", "--flag"]
 
@@ -603,14 +583,17 @@ class TestUninstall:
         remaining = codex_toml._toml_load_strict(toml_path)
         assert remaining["notify"] == ["/usr/local/bin/my-custom-hook", "--flag"]
 
-    def test_uninstall_removes_the_old_command_from_a_users_list(self, fake_home, mock_prompts):
+    def test_uninstall_preserves_old_command_argument_in_foreign_notify(self, fake_home, mock_prompts):
         toml_path = fake_home / ".codex" / "config.toml"
         toml_path.parent.mkdir(parents=True, exist_ok=True)
         toml_path.write_text(f'notify = ["/usr/local/bin/my-custom-hook", "{_expected_notify_cmd(fake_home)}"]\n')
 
         codex_install.uninstall()
 
-        assert codex_toml._toml_load_strict(toml_path)["notify"] == ["/usr/local/bin/my-custom-hook"]
+        assert codex_toml._toml_load_strict(toml_path)["notify"] == [
+            "/usr/local/bin/my-custom-hook",
+            _expected_notify_cmd(fake_home),
+        ]
 
     def test_uninstall_preserves_foreign_hook_entries(self, fake_home, mock_prompts):
         """A non-arize hook entry under [[hooks.PreToolUse]] survives uninstall."""
@@ -671,7 +654,7 @@ class TestDryRun:
     def test_dry_run_uninstall_preserves_files(self, fake_home, mock_prompts, monkeypatch):
         codex_install.install()
 
-        toml_path = fake_home / ".codex" / "config.toml"
+        toml_path = fake_home / ".codex" / "hooks.json"
         env_path = trace_settings_path("codex")
         assert toml_path.is_file()
         assert env_path.is_file()
@@ -1081,7 +1064,7 @@ class TestTomlApplyRemove:
         self._apply(p)
         first = p.read_text()
         data = codex_toml._toml_load_strict(p)
-        assert data["notify"] == OURS
+        assert "notify" not in data
         self._assert_only_users_hooks(data)
         self._apply(p)
         assert p.read_text() == first
@@ -1119,46 +1102,46 @@ class TestTomlApplyRemove:
     def _apply(self, p: Path, argv=OURS) -> bool:
         return codex_install._codex_toml_apply(p, argv)
 
-    def test_apply_to_empty_file(self, tmp_path):
+    def test_apply_to_absent_file(self, tmp_path):
         p = tmp_path / "config.toml"
         assert self._apply(p) is True
-        data = codex_toml._toml_load_strict(p)
-        assert data["notify"] == OURS
-        assert "hooks" not in data
+        assert not p.exists()
 
     def test_apply_idempotent(self, tmp_path):
         p = tmp_path / "config.toml"
+        p.write_text('notify = ["/x/arize-harness", "hook", "codex", "notify"]\n')
         self._apply(p)
         first = p.read_text()
         self._apply(p)
         assert p.read_text() == first
-        assert codex_toml._toml_load_strict(p)["notify"] == OURS
+        assert "notify" not in codex_toml._toml_load_strict(p)
 
     def test_apply_replaces_another_arize_harness(self, tmp_path):
         p = tmp_path / "config.toml"
         p.write_text('notify = ["/old/arize-harness", "hook", "codex", "notify"]\n')
         self._apply(p)
-        assert codex_toml._toml_load_strict(p)["notify"] == OURS
+        assert "notify" not in codex_toml._toml_load_strict(p)
 
     def test_apply_replaces_the_old_venv_command(self, fake_home):
         p = fake_home / ".codex" / "config.toml"
         p.parent.mkdir(parents=True)
         p.write_text(f'notify = ["{_expected_notify_cmd(fake_home)}"]\n')
         self._apply(p)
-        assert codex_toml._toml_load_strict(p)["notify"] == OURS
+        assert "notify" not in codex_toml._toml_load_strict(p)
 
-    def test_apply_drops_the_old_command_appended_to_a_users_list(self, fake_home):
+    def test_apply_preserves_old_command_argument_in_foreign_notify(self, fake_home):
         p = fake_home / ".codex" / "config.toml"
         p.parent.mkdir(parents=True)
         p.write_text(f'notify = ["/usr/bin/other-hook", "{_expected_notify_cmd(fake_home)}"]\n')
-        assert self._apply(p) is False
-        assert codex_toml._toml_load_strict(p)["notify"] == ["/usr/bin/other-hook"]
+        before = p.read_bytes()
+        assert self._apply(p) is True
+        assert p.read_bytes() == before
 
     def test_apply_leaves_a_users_notify_alone(self, tmp_path):
         p = tmp_path / "config.toml"
         p.write_text('notify = ["/usr/bin/other-hook"]\n')
         before = p.read_text()
-        assert self._apply(p) is False
+        assert self._apply(p) is True
         assert p.read_text() == before
 
     def test_apply_preserves_unrelated_sections(self, tmp_path):
@@ -1167,7 +1150,7 @@ class TestTomlApplyRemove:
         self._apply(p)
         data = codex_toml._toml_load_strict(p)
         assert data["model"]["name"] == "gpt-4"
-        assert data["notify"] == OURS
+        assert "notify" not in data
 
     def test_apply_removes_our_old_hook_entries_and_keeps_others(self, tmp_path, old_hook):
         """apply drops our legacy ``[[hooks.<Event>]]`` entries and keeps the user's."""
@@ -1178,7 +1161,7 @@ class TestTomlApplyRemove:
         )
         self._apply(p)
         data = codex_toml._toml_load_strict(p)
-        assert data["notify"] == OURS
+        assert "notify" not in data
         assert _hook_commands(data, "PreToolUse") == ["/usr/local/bin/their-hook"]
 
     def test_apply_with_a_users_notify_still_removes_our_old_hook_entries(self, tmp_path, old_hook):
@@ -1187,12 +1170,12 @@ class TestTomlApplyRemove:
             'notify = ["/usr/bin/other-hook"]\n'
             f"[[hooks.Stop]]\nhooks = [{{ type = 'command', command = '{old_hook('stop')}' }}]\n"
         )
-        assert self._apply(p) is False
+        assert self._apply(p) is True
         data = codex_toml._toml_load_strict(p)
         assert data == {"notify": ["/usr/bin/other-hook"]}
 
-    def test_old_install_ends_with_only_the_new_notify(self, fake_home):
-        """An old install's venv notify and lifecycle hooks become just the new notify."""
+    def test_old_install_retires_owned_notify_and_legacy_hooks(self, fake_home):
+        """Lifecycle registration replaces owned TOML callbacks, not foreign callbacks."""
         venv_bin = fake_home / ".arize" / "harness" / "venv" / "bin"
         p = fake_home / ".codex" / "config.toml"
         p.parent.mkdir(parents=True)
@@ -1205,7 +1188,7 @@ class TestTomlApplyRemove:
         )
         self._apply(p)
         first = p.read_text()
-        assert codex_toml._toml_load_strict(p) == {"model": "gpt-5", "notify": OURS}
+        assert codex_toml._toml_load_strict(p) == {"model": "gpt-5"}
         self._apply(p)
         assert p.read_text() == first
 
@@ -1250,7 +1233,7 @@ class TestTomlApplyRemove:
 
     def test_remove_dry_run_no_write(self, tmp_path, monkeypatch):
         p = tmp_path / "config.toml"
-        self._apply(p)
+        p.write_text('notify = ["/x/arize-harness", "hook", "codex", "notify"]\n')
         original = p.read_text()
         monkeypatch.setenv("ARIZE_DRY_RUN", "true")
         codex_install._codex_toml_remove(p)
@@ -1431,3 +1414,351 @@ class TestTomlQuoting:
         text = p.read_text()
         parsed = tomllib.loads(text)
         assert parsed == data
+
+
+class TestLifecycleInstallation:
+    EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd")
+
+    def test_installs_lifecycle_with_foreign_notify_unchanged(self, fake_home, mock_prompts):
+        home = fake_home / ".codex"
+        home.mkdir()
+        notify = ["computer-use", "--token", "private-placeholder", "/x/arize-harness", "hook", "codex", "notify"]
+        codex_toml._toml_write({"notify": notify, "model": "custom"}, home / "config.toml")
+        before = (home / "config.toml").read_bytes()
+        codex_install.install()
+        assert (home / "config.toml").read_bytes() == before
+        hooks = json.loads((home / "hooks.json").read_text())["hooks"]
+        from core.setup import command_words
+
+        for event in self.EVENTS:
+            commands = _hook_commands({"hooks": hooks}, event)
+            assert len(commands) == 1
+            assert command_words(commands[0])[1:] == [
+                "hook",
+                "codex",
+                "".join(("-" + c.lower()) if c.isupper() else c for c in event).lstrip("-"),
+            ]
+        codex_install.uninstall()
+        assert (home / "config.toml").read_bytes() == before
+
+    def test_upgrade_removes_only_owned_notify(self, fake_home, mock_prompts):
+        home = fake_home / ".codex"
+        home.mkdir()
+        codex_toml._toml_write({"notify": _expected_notify_argv(), "model": "custom"}, home / "config.toml")
+        codex_install.install()
+        assert codex_toml._toml_load_strict(home / "config.toml") == {"model": "custom"}
+        assert (home / "hooks.json").is_file()
+
+    @pytest.mark.parametrize("bad", ["{", "[]", '{"hooks": []}', '{"hooks": {"Stop": {}}}'])
+    def test_malformed_hooks_preflight_has_no_config_writes(self, fake_home, mock_prompts, bad):
+        home = fake_home / ".codex"
+        home.mkdir()
+        (home / "hooks.json").write_text(bad)
+        (home / "config.toml").write_text('notify = ["computer-use"]\n')
+        before = (home / "config.toml").read_bytes()
+        with patch.object(codex_install, "cleanup_legacy_install") as cleanup:
+            with pytest.raises(ValueError, match="hooks"):
+                codex_install.install()
+        cleanup.assert_not_called()
+        assert (home / "config.toml").read_bytes() == before
+        assert (home / "hooks.json").read_text() == bad
+        assert not codex_install.CONFIG_FILE.exists()
+        assert not trace_settings_path("codex").exists()
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            '{"hooks": {}, "hooks": {"Stop": []}}',
+            '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x", "timeout": "bad"}]}]}}',
+        ],
+    )
+    def test_rejects_invalid_schema_and_duplicate_keys(self, fake_home, mock_prompts, bad):
+        home = fake_home / ".codex"
+        home.mkdir()
+        (home / "hooks.json").write_text(bad)
+        with pytest.raises(ValueError, match="hooks"):
+            codex_install.install()
+        assert not codex_install.CONFIG_FILE.exists()
+        assert (home / "hooks.json").read_text() == bad
+
+    def test_preserves_user_modified_legacy_commands(self, fake_home, mock_prompts):
+        home = fake_home / ".codex"
+        home.mkdir()
+        value = {
+            "notify": ["/x/arize-harness", "hook", "codex", "notify", "--user-option"],
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "/x/arize-harness hook codex stop --user-option"}]}]
+            },
+        }
+        codex_toml._toml_write(value, home / "config.toml")
+        before = (home / "config.toml").read_bytes()
+        codex_install.install()
+        assert (home / "config.toml").read_bytes() == before
+        codex_install.uninstall()
+        assert (home / "config.toml").read_bytes() == before
+
+    @pytest.mark.parametrize("failure", ["hooks", "toml", "late"])
+    def test_failed_upgrade_restores_working_registration(self, fake_home, mock_prompts, monkeypatch, failure):
+        home = fake_home / ".codex"
+        home.mkdir()
+        codex_toml._toml_write({"notify": _expected_notify_argv(), "model": "custom"}, home / "config.toml")
+        codex_install.CONFIG_FILE.write_text(
+            json.dumps(
+                {
+                    "unrelated": True,
+                    "harnesses": {
+                        "codex": {"target": "phoenix", "endpoint": "http://old", "api_key": "", "project_name": "old"}
+                    },
+                }
+            )
+        )
+        settings = trace_settings_path("codex")
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text('{"env": {"ARIZE_TRACE_ENABLED": "false"}, "unrelated": 1}')
+        paths = [home / "config.toml", home / "hooks.json", codex_install.CONFIG_FILE, settings]
+        before = {p: p.read_bytes() if p.exists() else None for p in paths}
+        if failure == "hooks":
+            real_write = codex_install._atomic_write
+
+            def fail_hooks(path, *args):
+                if path.name == "hooks.json":
+                    raise OSError("injected hook replacement failure")
+                return real_write(path, *args)
+
+            monkeypatch.setattr(codex_install, "_atomic_write", fail_hooks)
+        elif failure == "toml":
+
+            def fail_toml(data, path):
+                path.write_text("partial")
+                raise OSError("injected TOML replacement failure")
+
+            monkeypatch.setattr(codex_install, "_toml_write", fail_toml)
+        else:
+
+            def fail_cleanup(path):
+                raise OSError("injected late failure")
+
+            monkeypatch.setattr(codex_install, "cleanup_legacy_install", fail_cleanup)
+        with pytest.raises(OSError, match="injected"):
+            codex_install.install()
+        assert {p: p.read_bytes() if p.exists() else None for p in paths} == before
+
+    def test_mixed_groups_and_changed_managed_entries(self, fake_home, mock_prompts):
+        from core.setup.runner import hook_command
+
+        home = fake_home / ".codex"
+        home.mkdir()
+        ours = {"type": "command", "command": hook_command("codex", "stop")}
+        changed = {**ours, "timeout": 7}
+        user = {"type": "command", "command": "computer-use --observe"}
+        original = {
+            "custom": True,
+            "hooks": {
+                "Stop": [{"matcher": "custom", "hooks": [ours, user]}, {"hooks": [changed]}],
+                "FutureEvent": [{"hooks": [user]}],
+            },
+        }
+        (home / "hooks.json").write_text(json.dumps(original))
+        codex_install.install()
+        codex_install.uninstall()
+        assert json.loads((home / "hooks.json").read_text()) == {
+            **original,
+            "hooks": {
+                "Stop": [{"matcher": "custom", "hooks": [user]}, {"hooks": [changed]}],
+                "FutureEvent": [{"hooks": [user]}],
+            },
+        }
+
+    @pytest.mark.parametrize(
+        ("operations", "final_operation"),
+        [
+            pytest.param(["install"] * 4, None, id="all-install"),
+            pytest.param(["uninstall"] * 4, None, id="all-uninstall"),
+            pytest.param(["install", "uninstall"] * 3, "install", id="mixed-final-install"),
+            pytest.param(["install", "uninstall"] * 3, "uninstall", id="mixed-final-uninstall"),
+        ],
+    )
+    def test_concurrent_operations_preserve_registration_and_user_entries(
+        self, fake_home, mock_prompts, operations, final_operation
+    ):
+        import multiprocessing
+
+        from core.setup.runner import hook_command
+
+        if "fork" not in multiprocessing.get_all_start_methods():
+            pytest.skip("fork-based fixture isolation requires POSIX")
+        home = fake_home / ".codex"
+        home.mkdir()
+        (home / "config.toml").write_text('notify = ["computer-use", "--user-arg"]\n')
+        user = {"type": "command", "command": "echo user-hook"}
+        user_hooks = {
+            "Stop": [{"hooks": [user]}],
+            "FutureEvent": [{"matcher": "custom", "hooks": [user]}],
+        }
+        (home / "hooks.json").write_text(json.dumps({"custom": True, "hooks": user_hooks}))
+        cursor = {"target": "phoenix", "endpoint": "http://keep", "project_name": "keep"}
+        codex_install.CONFIG_FILE.write_text(json.dumps({"unrelated": True, "harnesses": {"cursor": cursor}}))
+
+        def assert_registration(installed):
+            config = json.loads(codex_install.CONFIG_FILE.read_text())
+            assert config["unrelated"] is True
+            assert config["harnesses"]["cursor"] == cursor
+            expected_hooks = {event: list(groups) for event, groups in user_hooks.items()}
+            if installed:
+                codex = config["harnesses"]["codex"]
+                assert codex["target"] == "phoenix"
+                assert codex["endpoint"] == "http://localhost:6006"
+                assert codex["project_name"] == "codex"
+                cli_events = ("session-start", "user-prompt-submit", "stop", "interrupt", "session-end")
+                for event, cli_event in zip(self.EVENTS, cli_events, strict=True):
+                    expected_hooks.setdefault(event, []).append(
+                        {"hooks": [{"type": "command", "command": hook_command("codex", cli_event)}]}
+                    )
+            else:
+                assert "codex" not in config["harnesses"]
+            assert json.loads((home / "hooks.json").read_text()) == {"custom": True, "hooks": expected_hooks}
+            assert codex_toml._toml_load_strict(home / "config.toml")["notify"] == ["computer-use", "--user-arg"]
+
+        if operations == ["uninstall"] * len(operations):
+            codex_install.install()
+            assert_registration(True)
+        context = multiprocessing.get_context("fork")
+        processes = [context.Process(target=getattr(codex_install, op)) for op in operations]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(20)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            assert process.exitcode == 0
+        if final_operation is not None:
+            getattr(codex_install, final_operation)()
+        assert_registration((final_operation or operations[0]) == "install")
+
+    def test_uninstall_keeps_legacy_state_and_lock_inodes(self, fake_home, mock_prompts):
+        codex_install.install()
+        state = fake_home / ".arize/harness/state/codex/lifecycle"
+        state.mkdir(parents=True, exist_ok=True)
+        legacy_state = state / "pending.json"
+        legacy_state.write_text('{"pending": true}')
+        lock = state / "worker.lock"
+        lock.touch()
+        inode = lock.stat().st_ino
+        codex_install.uninstall()
+        assert legacy_state.read_text() == '{"pending": true}'
+        assert lock.stat().st_ino == inode
+
+    def test_failed_setup_rollback_preserves_concurrent_other_harness(self, fake_home, mock_prompts, monkeypatch):
+        original = {"harnesses": {"codex": {"target": "phoenix", "endpoint": "http://old", "project_name": "old"}}}
+        codex_install.CONFIG_FILE.write_text(json.dumps(original))
+
+        def external_write_then_fail(path):
+            config = json.loads(codex_install.CONFIG_FILE.read_text())
+            config["harnesses"]["claude-code"] = {"target": "phoenix", "project_name": "concurrent"}
+            config["unrelated"] = "concurrent-value"
+            codex_install.CONFIG_FILE.write_text(json.dumps(config))
+            raise OSError("injected after concurrent writer")
+
+        monkeypatch.setattr(codex_install, "cleanup_legacy_install", external_write_then_fail)
+        with pytest.raises(OSError, match="injected"):
+            codex_install.install()
+        config = json.loads(codex_install.CONFIG_FILE.read_text())
+        assert config["harnesses"]["codex"] == original["harnesses"]["codex"]
+        assert config["harnesses"]["claude-code"]["project_name"] == "concurrent"
+        assert config["unrelated"] == "concurrent-value"
+
+    @pytest.mark.parametrize("existing_config", [False, True])
+    @pytest.mark.parametrize("foreign_write_before_checkpoint", [False, True])
+    def test_failed_setup_preserves_foreign_changes_in_checkpoint(
+        self, fake_home, mock_prompts, monkeypatch, existing_config, foreign_write_before_checkpoint
+    ):
+        original = {"harnesses": {"codex": {"target": "phoenix", "endpoint": "http://old", "project_name": "old"}}}
+        if existing_config:
+            codex_install.CONFIG_FILE.write_text(json.dumps(original))
+            codex_install.CONFIG_FILE.chmod(0o640)
+
+        def foreign_write():
+            config = json.loads(codex_install.CONFIG_FILE.read_text()) if codex_install.CONFIG_FILE.exists() else {}
+            config.setdefault("harnesses", {})["claude-code"] = {"target": "phoenix", "project_name": "concurrent"}
+            config["unrelated"] = {"preserve": ["foreign", 42]}
+            codex_install.CONFIG_FILE.write_text(json.dumps(config))
+
+        ensure_shared_runtime = codex_install.ensure_shared_runtime
+
+        def runtime_then_foreign_write():
+            ensure_shared_runtime()
+            foreign_write()
+
+        def fail_skills(harness):
+            if not foreign_write_before_checkpoint:
+                foreign_write()
+            raise OSError("injected skill installation failure")
+
+        if foreign_write_before_checkpoint:
+            monkeypatch.setattr(codex_install, "ensure_shared_runtime", runtime_then_foreign_write)
+        monkeypatch.setattr(codex_install, "install_skills", fail_skills)
+        with pytest.raises(OSError, match="injected skill installation failure"):
+            codex_install.install(with_skills=True)
+
+        config = json.loads(codex_install.CONFIG_FILE.read_text())
+        assert config["harnesses"]["claude-code"] == {"target": "phoenix", "project_name": "concurrent"}
+        assert config["unrelated"] == {"preserve": ["foreign", 42]}
+        if existing_config:
+            assert config["harnesses"]["codex"] == original["harnesses"]["codex"]
+            assert codex_install.CONFIG_FILE.stat().st_mode & 0o777 == 0o640
+        else:
+            assert "codex" not in config["harnesses"]
+
+    def test_modified_legacy_hook_metadata_is_preserved(self, fake_home, mock_prompts):
+        home = fake_home / ".codex"
+        home.mkdir()
+        value = {
+            "hooks": {
+                "Stop": [
+                    {
+                        "matcher": "custom",
+                        "hooks": [
+                            {"type": "command", "command": "/x/arize-harness hook codex stop", "timeout": 7},
+                            {"type": "command", "command": "echo user"},
+                        ],
+                    }
+                ]
+            }
+        }
+        codex_toml._toml_write(value, home / "config.toml")
+        before = (home / "config.toml").read_bytes()
+        codex_install.install()
+        codex_install.uninstall()
+        assert (home / "config.toml").read_bytes() == before
+
+    def test_installation_boundary_and_failed_reinstall(self, fake_home, mock_prompts, monkeypatch):
+        from tracing.codex.hooks import lifecycle
+
+        codex_install.install()
+        root = lifecycle._state_root()
+        assert json.loads((root / "control.json").read_text())["installation_enabled"] is True
+        codex_install.uninstall()
+        assert json.loads((root / "control.json").read_text())["installation_enabled"] is False
+
+        def fail(path):
+            raise OSError("injected failed reinstall")
+
+        monkeypatch.setattr(codex_install, "cleanup_legacy_install", fail)
+        with pytest.raises(OSError, match="injected"):
+            codex_install.install()
+        assert json.loads((root / "control.json").read_text())["installation_enabled"] is False
+
+    def test_failed_uninstall_restores_installation_boundary(self, fake_home, mock_prompts, monkeypatch):
+        from tracing.codex.hooks import lifecycle
+
+        codex_install.install()
+
+        def fail(checkpoint):
+            assert json.loads((lifecycle._state_root() / "control.json").read_text())["installation_enabled"] is False
+            raise OSError("injected failed uninstall")
+
+        monkeypatch.setattr(codex_install, "_uninstall", fail)
+        with pytest.raises(OSError, match="injected"):
+            codex_install.uninstall()
+        assert json.loads((lifecycle._state_root() / "control.json").read_text())["installation_enabled"] is True

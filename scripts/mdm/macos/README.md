@@ -117,9 +117,16 @@ harness installers to register or repair hooks, and removes registrations for
 previously managed harnesses that are now disabled. It writes only that user's
 files. Copilot remains unsupported because its hooks are per repository.
 
-Setup records each attempt before it changes hooks. A failure in one harness
-does not prevent the others from being attempted. Failed and partial work
-stays recorded for retry. A per-user lock serializes managed setup and removal.
+If policy includes Codex, install Codex 0.179.0 or newer and make `codex`
+available on the GUI session's `PATH`. The LaunchAgent does not load shell
+startup files. If setup cannot verify the client version, the entire per-user
+sync exits before changing user files. Fix the client and run the command above
+as that user to retry and see the error.
+
+After this compatibility check, setup records each attempt before it changes
+hooks. A failure in one harness does not prevent the others from being attempted.
+Failed and partial work stays recorded for retry. A per-user lock serializes
+managed setup and removal.
 The lock stays at `~/.arize/setup.lock` after uninstall so another process cannot
 start a second operation while removal is in progress.
 
