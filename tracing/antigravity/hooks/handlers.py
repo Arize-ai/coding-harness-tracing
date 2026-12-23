@@ -166,16 +166,27 @@ def _emit_turn_spans(turn: dict, session_id: str, project_name: str, user_id: st
     for idx, llm in enumerate(llm_steps):
         content = llm.get("content", "") or ""
         thinking = llm.get("thinking", "") or ""
+        step_model = llm.get("model") or model_name
 
-        span_name = f"LLM: {model_name}" if model_name else "LLM"
+        span_name = f"LLM: {step_model}" if step_model else "LLM"
         llm_attrs: dict = {
             "session.id": session_id,
             "project.name": project_name,
             "openinference.span.kind": "LLM",
-            "llm.model_name": model_name,
+            "llm.model_name": step_model,
             "input.value": redact_content(env.log_prompts, user_input) if idx == 0 else "",
             "output.value": redact_content(env.log_prompts, content),
         }
+        input_tokens = llm.get("input_tokens", 0)
+        output_tokens = llm.get("output_tokens", 0)
+        cache_read_tokens = llm.get("cache_read_tokens", 0)
+        if input_tokens or output_tokens or cache_read_tokens:
+            prompt_tokens = input_tokens + cache_read_tokens
+            llm_attrs["llm.token_count.prompt"] = prompt_tokens
+            llm_attrs["llm.token_count.completion"] = output_tokens
+            llm_attrs["llm.token_count.total"] = prompt_tokens + output_tokens
+            if cache_read_tokens:
+                llm_attrs["llm.token_count.prompt_details.cache_read"] = cache_read_tokens
         if thinking:
             llm_attrs["llm.reasoning"] = redact_content(env.log_prompts, thinking)
         if user_id:
