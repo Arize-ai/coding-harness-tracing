@@ -236,7 +236,7 @@ Each user then runs, for example:
 arize-harness setup claude
 ```
 
-`status` and `uninstall` act on that user's own files only. `uninstall --all` removes that user's hooks and `~/.arize/harness`. It leaves the system install and other users' files alone.
+`status` and `uninstall` act on that user's own files only. `uninstall --all` removes that user's hooks and `~/.arize/harness`. It leaves the system install and other users' files alone. With a [system config](#system-config-macos), it keeps the user's personal `config.json`.
 
 `arize-harness update` on a system install changes nothing. It prints the upgrade command with the install's own folders filled in, and exits non-zero. For the install above, the command is:
 
@@ -304,7 +304,7 @@ For automatic GUI login setup with MDM, see the
 |------|---------|
 | `0` | every configured harness is wired up |
 | `1` | nothing configured |
-| `2` | configured, but at least one harness's hooks are missing |
+| `2` | configured, but at least one harness's hooks are missing; or the config can't be read, or managed setup failed |
 
 The JSON payload carries the same verdict as `"healthy"`, plus `"unregistered"` listing any harness whose hooks are missing. It contains no secrets — an API key appears only as `"api_key_present": true` — so it is safe to paste into a bug report.
 
