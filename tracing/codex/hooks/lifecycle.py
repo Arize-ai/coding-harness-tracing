@@ -13,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 from core.common import FileLock, apply_harness_env, env, error, harness_env
 from core.common import send_span as send_span_to_backend
@@ -232,80 +234,97 @@ def _owned(turn: dict, turn_id: str, entry: dict) -> bool:
     return timestamp is not None and timestamp >= adoption["observed_at_ms"]
 
 
-def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
-    """Read a bounded slice and return at most one strictly validated turn.
-
-    Keep only byte offsets and the current turn identity. After the newline,
-    inspect an oversized record alone before full-turn extraction. Retain
-    partial lines for the next poll, including split UTF-8 sequences.
-    """
+def _scan_cursor(stream: BinaryIO, entry: dict) -> dict:
+    """Resume only while the file identity, length and consumed prefix match."""
     cursor = dict(entry.get("cursor", {}))
-    with path.open("rb") as stream:
-        stat = os.fstat(stream.fileno())
-        identity = [stat.st_dev, stat.st_ino]
-        offset = int(cursor.get("offset", 0))
-        if (
-            cursor.get("identity") != identity
-            or offset > stat.st_size
-            or cursor.get("tail") != _tail_digest(stream, offset)
-        ):
-            cursor = {"offset": 0}
-            offset = 0
-        same_history = handlers._matches_ownership_prefix(stream, entry["adoption"])
-        stream.seek(offset)
-        consumed = 0
-        while consumed < _SCAN_BYTES:
-            start = stream.tell()
-            limit = min(_SCAN_LINE_BYTES, _SCAN_BYTES - consumed)
-            line = stream.readline(limit)
-            if not line:
+    stat = os.fstat(stream.fileno())
+    identity = [stat.st_dev, stat.st_ino]
+    offset = int(cursor.get("offset", 0))
+    if (
+        cursor.get("identity") != identity
+        or offset > stat.st_size
+        or cursor.get("tail") != _tail_digest(stream, offset)
+    ):
+        cursor = {"offset": 0}
+    cursor["identity"] = identity
+    return cursor
+
+
+def _read_records(stream: BinaryIO, cursor: dict) -> Iterator[tuple[int, bytes]]:
+    """Frame complete records within the scan budget, retaining partial bytes.
+
+    Reassemble an oversized record only after its newline. Older skipping
+    cursors without a record start must drop that record rather than replay it.
+    """
+    stream.seek(int(cursor.get("offset", 0)))
+    consumed = 0
+    while consumed < _SCAN_BYTES:
+        start = stream.tell()
+        limit = min(_SCAN_LINE_BYTES, _SCAN_BYTES - consumed)
+        line = stream.readline(limit)
+        if not line:
+            break
+        consumed += len(line)
+        if not line.endswith(b"\n"):
+            if not cursor.get("skipping") and (len(line) < limit or limit < _SCAN_LINE_BYTES):
                 break
-            consumed += len(line)
-            if not line.endswith(b"\n"):
-                if not cursor.get("skipping") and (len(line) < limit or limit < _SCAN_LINE_BYTES):
-                    break
-                if not cursor.get("skipping"):
-                    cursor["record_start"] = start
-                cursor.update(offset=stream.tell(), skipping=True)
+            if not cursor.get("skipping"):
+                cursor["record_start"] = start
+            cursor.update(offset=stream.tell(), skipping=True)
+            continue
+        if cursor.get("skipping"):
+            record_start = cursor.pop("record_start", None)
+            cursor.update(offset=stream.tell(), skipping=False)
+            if record_start is None:
                 continue
-            if cursor.get("skipping"):
-                record_start = cursor.pop("record_start", None)
-                cursor.update(offset=stream.tell(), skipping=False)
-                if record_start is None:
-                    # Older cursors lack the start of this partly consumed record.
-                    # Drop it without replaying history or guessing a terminal.
-                    continue
-                end = stream.tell()
-                stream.seek(record_start)
-                line = stream.read(end - record_start)
-            candidate = ""
-            timestamp = None
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeDecodeError):
-                row = {}
-            payload = row.get("payload") if isinstance(row, dict) else None
-            if isinstance(payload, dict):
-                if row.get("type") == "session_meta" and payload.get("id") != entry["session_id"]:
-                    return entry.get("cursor", {}), None
-                turn_id = _identity(payload.get("turn_id"))
-                if row.get("type") == "event_msg" and turn_id:
-                    if payload.get("type") == "task_started":
-                        cursor["current_turn"] = turn_id
-                    elif payload.get("type") == "task_complete":
-                        candidate = turn_id
-                        timestamp = row.get("timestamp")
-            cursor["offset"] = stream.tell()
-            if candidate == entry.get("last_attempt"):
-                continue
-            if candidate != entry.get("turn_id"):
-                if same_history and cursor["offset"] <= entry["adoption"]["offset"]:
-                    continue
-                if not same_history and (
-                    not isinstance(timestamp, str)
-                    or handlers._iso_to_ms(timestamp) < entry["adoption"]["observed_at_ms"]
-                ):
-                    continue
+            end = stream.tell()
+            stream.seek(record_start)
+            line = stream.read(end - record_start)
+        cursor["offset"] = stream.tell()
+        yield start, line
+
+
+def _decode_record(line: bytes) -> dict:
+    """Ignore malformed records and records without an object payload."""
+    try:
+        row = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return row if isinstance(row, dict) and isinstance(row.get("payload"), dict) else {}
+
+
+def _candidate_turn(row: dict, cursor: dict, entry: dict, same_history: bool) -> str:
+    """Track turn starts and filter terminals before full-turn extraction."""
+    payload = row.get("payload", {})
+    turn_id = _identity(payload.get("turn_id"))
+    if row.get("type") != "event_msg" or not turn_id:
+        return ""
+    if payload.get("type") == "task_started":
+        cursor["current_turn"] = turn_id
+    if payload.get("type") != "task_complete" or turn_id == entry.get("last_attempt"):
+        return ""
+    if turn_id != entry.get("turn_id"):
+        if same_history and cursor["offset"] <= entry["adoption"]["offset"]:
+            return ""
+        timestamp = row.get("timestamp")
+        if not same_history and (
+            not isinstance(timestamp, str) or handlers._iso_to_ms(timestamp) < entry["adoption"]["observed_at_ms"]
+        ):
+            return ""
+    return turn_id
+
+
+def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
+    """Scan a bounded slice and select at most one strictly validated turn."""
+    selected = None
+    with path.open("rb") as stream:
+        cursor = _scan_cursor(stream, entry)
+        same_history = handlers._matches_ownership_prefix(stream, entry["adoption"])
+        for start, line in _read_records(stream, cursor):
+            row = _decode_record(line)
+            if row.get("type") == "session_meta" and row["payload"].get("id") != entry["session_id"]:
+                return entry.get("cursor", {}), None
+            candidate = _candidate_turn(row, cursor, entry, same_history)
             if not candidate:
                 continue
             turn = handlers._extract_turn_from_rollout(
@@ -316,70 +335,157 @@ def _scan(path: Path, entry: dict) -> tuple[dict, tuple[str, dict] | None]:
                 ownership_boundary=entry["adoption"],
             )
             if turn is None:
-                # Keep forward progress past a rejected complete record. Partial
-                # lines are retained above, before extraction. Return to the
-                # watcher deadline check before validating another candidate.
+                # Retain progress past this rejected record, but check the
+                # watcher deadline before validating another candidate.
                 break
             if turn["terminal_end_offset"] <= start or not _owned(turn, candidate, entry):
                 continue
             cursor.update(offset=turn["terminal_end_offset"], skipping=False, current_turn="")
-            cursor["identity"] = identity
-            cursor["tail"] = _tail_digest(stream, cursor["offset"])
-            return cursor, (candidate, turn)
-        cursor["identity"] = identity
+            selected = (candidate, turn)
+            break
         cursor["tail"] = _tail_digest(stream, int(cursor.get("offset", 0)))
-    return cursor, None
+    return cursor, selected
+
+
+def _rollout_path(entry: dict) -> Path | None:
+    """Resolve this session's rollout from its hint or Codex session directory."""
+    value = entry.get("rollout_path")
+    path = (
+        Path(value)
+        if value
+        else handlers._find_rollout_file(entry["session_id"], sessions_root=Path(entry["codex_home"]) / "sessions")
+    )
+    return path if path is not None and path.is_file() else None
+
+
+def _refresh_adoption(root: Path, namespace: str, path: Path, entry: dict) -> dict:
+    """Treat replacement as a new observation, not permission to replay history."""
+    if not entry.get("cursor"):
+        return entry
+    with path.open("rb") as stream:
+        if handlers._matches_ownership_prefix(stream, entry["cursor"]):
+            return entry
+    entry = dict(entry, adoption=_adoption_boundary(path), cursor={}, turn_id="")
+    state_path = root / "sessions" / f"{namespace}.watcher.json"
+    with _coordinator(root, namespace):
+        current = _read(state_path)
+        current.update(adoption=entry["adoption"], cursor={}, turn_id="")
+        _write(state_path, current)
+    return entry
+
+
+def _commit_scan(root: Path, namespace: str, path: Path, entry: dict, cursor: dict, attempt: str) -> bool:
+    """Commit progress before transport, unless a newer hint changed the path."""
+    state_path = root / "sessions" / f"{namespace}.watcher.json"
+    with _coordinator(root, namespace):
+        current = _read(state_path)
+        if current.get("rollout_path") != entry.get("rollout_path"):
+            return False
+        current.setdefault("rollout_path", str(path))
+        current["cursor"] = cursor
+        if attempt:
+            current["last_attempt"] = attempt
+        if current != entry:
+            _write(state_path, current)
+    return True
+
+
+def _attempt_delivery(root: Path, environment: _Environment, session_id: str, turn_id: str, turn: dict) -> bool:
+    """Attempt one send. Return false only when transport is disabled."""
+    with _transport(root):
+        environment.refresh()
+        if not _read(root / "control.json").get("installation_enabled", True) or not env.trace_enabled("codex"):
+            return False
+        payload = handlers._build_turn_payload(session_id, turn_id, turn)
+        try:
+            if not send_span_to_backend(payload):
+                error("Codex turn delivery failed; attempt will not be retried")
+        except (OSError, ValueError, TimeoutError):
+            error("Codex turn delivery failed; attempt will not be retried")
+    return True
 
 
 def _watch_pass(root: Path, namespace: str, environment: _Environment) -> bool:
     """Parse outside state locks, then commit the attempt before transport."""
-    state_path = root / "sessions" / f"{namespace}.watcher.json"
     with _coordinator(root, namespace):
-        entry = _read(state_path)
+        entry = _read(root / "sessions" / f"{namespace}.watcher.json")
     if not entry:
         return False
-    path_value = entry.get("rollout_path")
-    path = (
-        Path(path_value)
-        if path_value
-        else handlers._find_rollout_file(entry["session_id"], sessions_root=Path(entry["codex_home"]) / "sessions")
-    )
-    if path is None or not path.is_file():
+    path = _rollout_path(entry)
+    if path is None:
         return False
-    if entry.get("cursor"):
-        with path.open("rb") as stream:
-            intact = handlers._matches_ownership_prefix(stream, entry["cursor"])
-        if not intact:
-            # Replacement is a new observation, not permission to replay history.
-            entry = dict(entry, adoption=_adoption_boundary(path), cursor={}, turn_id="")
-            with _coordinator(root, namespace):
-                current = _read(state_path)
-                current.update(adoption=entry["adoption"], cursor={}, turn_id="")
-                _write(state_path, current)
+    entry = _refresh_adoption(root, namespace, path, entry)
     cursor, selected = _scan(path, entry)
-    with _coordinator(root, namespace):
-        current = _read(state_path)
-        if current.get("rollout_path") != entry.get("rollout_path"):
-            return True
-        current.setdefault("rollout_path", str(path))
-        current["cursor"] = cursor
-        if selected:
-            current["last_attempt"] = selected[0]
-        if current != entry:
-            _write(state_path, current)
-    if selected:
-        turn_id, turn = selected
-        with _transport(root):
-            environment.refresh()
-            if not _read(root / "control.json").get("installation_enabled", True) or not env.trace_enabled("codex"):
-                return False
-            payload = handlers._build_turn_payload(entry["session_id"], turn_id, turn)
-            try:
-                if not send_span_to_backend(payload):
-                    error("Codex turn delivery failed; attempt will not be retried")
-            except (OSError, ValueError, TimeoutError):
-                error("Codex turn delivery failed; attempt will not be retried")
+    if not _commit_scan(root, namespace, path, entry, cursor, selected[0] if selected else ""):
+        return True
+    if selected and not _attempt_delivery(root, environment, entry["session_id"], *selected):
+        return False
     return cursor != entry.get("cursor", {})
+
+
+def _acquire_watcher(root: Path, namespace: str) -> FileLock | None:
+    """Acquire worker ownership under the same state lock used by hook intake."""
+    lifetime = _lifetime(root, namespace)
+    with _coordinator(root, namespace):
+        try:
+            lifetime.__enter__()
+        except TimeoutError:
+            return None
+    return lifetime
+
+
+def _release_watcher(root: Path, namespace: str, lifetime: FileLock) -> None:
+    """Release worker ownership even if the state lock is unavailable."""
+    try:
+        with _coordinator(root, namespace):
+            lifetime.__exit__(None, None, None)
+    except TimeoutError:
+        lifetime.__exit__(None, None, None)
+
+
+def _session_quiet(entry: dict) -> bool:
+    """Require an attempted requested turn, no active turn and rollout EOF."""
+    cursor = entry.get("cursor", {})
+    value = entry.get("rollout_path")
+    return bool(
+        entry.get("last_attempt")
+        and entry.get("turn_id", "") in {"", entry["last_attempt"]}
+        and not cursor.get("current_turn")
+        and value
+        and Path(value).is_file()
+        and cursor.get("offset", 0) == Path(value).stat().st_size
+    )
+
+
+def _release_if_quiet(root: Path, namespace: str, lifetime: FileLock) -> bool:
+    """Check for newer hints and release ownership within one state lock."""
+    with _coordinator(root, namespace):
+        current = _read(root / "sessions" / f"{namespace}.watcher.json")
+        if not _session_quiet(current):
+            return False
+        lifetime.__exit__(None, None, None)
+        return True
+
+
+def _watch_until_idle(
+    root: Path, namespace: str, environment: _Environment, lifetime: FileLock, deadline: float
+) -> bool:
+    """Poll until quiet, disabled or expired. Report a quiet ownership release."""
+    while True:
+        environment.refresh()
+        if not env.trace_enabled("codex") or not _read(root / "control.json").get("installation_enabled", True):
+            return False
+        try:
+            progress = _watch_pass(root, namespace, environment)
+        except (OSError, ValueError, TimeoutError):
+            error("Codex session watcher could not read rollout or state")
+            progress = False
+        if _release_if_quiet(root, namespace, lifetime):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        if not progress:
+            time.sleep(min(_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
 
 def watch_session(namespace: str, *, state_root: Path | None = None, timeout_seconds: float = _WORKER_SECONDS) -> None:
@@ -388,53 +494,18 @@ def watch_session(namespace: str, *, state_root: Path | None = None, timeout_sec
         raise ValueError("Invalid Codex session key")
     root = state_root or _state_root()
     _prepare(root)
-    lifetime = _lifetime(root, namespace)
-    with _coordinator(root, namespace):
-        try:
-            lifetime.__enter__()
-        except TimeoutError:
-            return
+    lifetime = _acquire_watcher(root, namespace)
+    if lifetime is None:
+        return
     environment = _Environment()
     deadline = time.monotonic() + max(0, timeout_seconds)
     released = False
     try:
-        while True:
-            environment.refresh()
-            if not env.trace_enabled("codex") or not _read(root / "control.json").get("installation_enabled", True):
-                return
-            try:
-                progress = _watch_pass(root, namespace, environment)
-            except (OSError, ValueError, TimeoutError):
-                error("Codex session watcher could not read rollout or state")
-                progress = False
-            with _coordinator(root, namespace):
-                current = _read(root / "sessions" / f"{namespace}.watcher.json")
-                cursor = current.get("cursor", {})
-                value = current.get("rollout_path")
-                quiet = (
-                    current.get("last_attempt")
-                    and current.get("turn_id", "") in {"", current["last_attempt"]}
-                    and not cursor.get("current_turn")
-                    and value
-                    and Path(value).is_file()
-                    and cursor.get("offset", 0) == Path(value).stat().st_size
-                )
-                if quiet:
-                    lifetime.__exit__(None, None, None)
-                    released = True
-                    return
-            if time.monotonic() >= deadline:
-                return
-            if not progress:
-                time.sleep(min(_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+        released = _watch_until_idle(root, namespace, environment, lifetime, deadline)
     finally:
         environment.restore()
         if not released:
-            try:
-                with _coordinator(root, namespace):
-                    lifetime.__exit__(None, None, None)
-            except TimeoutError:
-                lifetime.__exit__(None, None, None)
+            _release_watcher(root, namespace, lifetime)
 
 
 def main() -> None:
