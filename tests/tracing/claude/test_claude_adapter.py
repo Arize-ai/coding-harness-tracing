@@ -198,6 +198,57 @@ class TestEnsureSessionInitialized:
         assert sm.get("trace_count") == "0"
         assert sm.get("tool_count") == "0"
 
+    @staticmethod
+    def _write_transcript(path, records):
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def test_resumed_session_continues_turn_numbering(self, claude_state_dir, disable_env_vars, tmp_path):
+        """A resumed session counts the prompts already in its transcript, so the
+        next turn is not numbered Turn 1 again. Tool results share their prompt's
+        promptId, and subagent (sidechain) records are not counted."""
+        transcript = self._write_transcript(
+            tmp_path / "resumed.jsonl",
+            [
+                {"type": "user", "isSidechain": False, "promptId": "p1", "message": {"content": "first"}},
+                {"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "ok"}]}},
+                {
+                    "type": "user",
+                    "isSidechain": False,
+                    "promptId": "p1",
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+                },
+                {"type": "user", "isSidechain": True, "promptId": "p-sub", "message": {"content": "subagent task"}},
+                {"type": "user", "isSidechain": False, "promptId": "p2", "message": {"content": "second"}},
+            ],
+        )
+        sm = self._make_state(claude_state_dir, "resumed")
+        adapter.ensure_session_initialized(sm, {"session_id": "sid-resumed", "transcript_path": str(transcript)})
+        assert sm.get("trace_count") == "2"
+        assert sm.get("tool_count") == "0"
+
+    def test_transcript_without_prompt_ids_starts_at_zero(self, claude_state_dir, disable_env_vars, tmp_path):
+        """Transcripts from versions that don't record promptId keep the old start of 0."""
+        transcript = self._write_transcript(
+            tmp_path / "old.jsonl",
+            [{"type": "user", "isSidechain": False, "message": {"content": "first"}}],
+        )
+        sm = self._make_state(claude_state_dir, "no-prompt-ids")
+        adapter.ensure_session_initialized(sm, {"session_id": "sid-old", "transcript_path": str(transcript)})
+        assert sm.get("trace_count") == "0"
+
+    def test_unreadable_transcript_lines_are_skipped(self, claude_state_dir, disable_env_vars, tmp_path):
+        """A truncated or malformed line doesn't stop the count."""
+        transcript = tmp_path / "partial.jsonl"
+        transcript.write_text(
+            json.dumps({"type": "user", "isSidechain": False, "promptId": "p1", "message": {"content": "first"}})
+            + '\n{"type": "user", "promptId": "p2", "message": {"content": "cut off\n',
+            encoding="utf-8",
+        )
+        sm = self._make_state(claude_state_dir, "partial")
+        adapter.ensure_session_initialized(sm, {"session_id": "sid-partial", "transcript_path": str(transcript)})
+        assert sm.get("trace_count") == "1"
+
 
 # ── gc_stale_state_files tests ───────────────────────────────────────────────
 
