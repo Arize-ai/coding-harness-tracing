@@ -72,6 +72,7 @@ SINGLE_HOOKS: Dict[str, str] = {
     "cursor": "tracing.cursor.hooks.handlers:main",
     "kiro": "tracing.kiro.hooks.handlers:main",
     "opencode": "tracing.opencode.hooks.handlers:main",
+    "opencode2": "tracing.opencode2.hooks.handlers:main",
     "omp": "tracing.omp.hooks.handlers:main",
     "devin": "tracing.devin.hooks.handlers:main",
 }

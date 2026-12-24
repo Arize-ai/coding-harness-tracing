@@ -1505,6 +1505,219 @@ class TestSpanServiceMetadata:
 
 
 # ---------------------------------------------------------------------------
+# Rich V2 snapshot fields
+# ---------------------------------------------------------------------------
+
+
+class TestRichSnapshotFields:
+    def test_reasoning_attachments_and_message_error(self, mock_resolve, mock_ensure, state, captured_spans):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {
+                        "id": "msg_user_v2",
+                        "sessionID": "ses_test",
+                        "role": "user",
+                        "time": {"created": 1000},
+                        "files": [{"name": "notes.md", "mime": "text/markdown", "source_type": "inline", "bytes": 42}],
+                        "agents": [{"name": "build"}],
+                        "skills": [{"id": "s1", "name": "review"}],
+                    },
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "inspect this"}],
+                },
+                {
+                    "info": {
+                        "id": "msg_assistant_v2",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "msg_user_v2",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "deepseek-ai/DeepSeek-V4.1-Flash-fast",
+                        "providerID": "lithosai",
+                        "cost": 0.01,
+                        "tokens": {"input": 10, "output": 5, "reasoning": 3, "cache": {"read": 0, "write": 0}},
+                        "error": {"type": "provider-error", "message": "upstream failed"},
+                    },
+                    "parts": [
+                        {"type": "reasoning", "sessionID": "ses_test", "text": "private thought"},
+                        {"type": "text", "sessionID": "ses_test", "text": "final answer"},
+                    ],
+                },
+            ],
+            "childSessions": [],
+        }
+        _handle_close(payload)
+        llm = _by_kind(captured_spans, "LLM")[0]
+        attrs = _get_attrs(llm)
+        assert attrs["llm.reasoning"]["stringValue"] == "private thought"
+        assert attrs["output.value"]["stringValue"] == "final answer"
+        assert json.loads(attrs["llm.output_messages"]["stringValue"]) == [
+            {"message.role": "assistant", "message.content": "final answer"}
+        ]
+        assert "llm.error" not in attrs
+        assert llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["code"] == 2
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        turn_attrs = _get_attrs(turn)
+        attachments = json.loads(turn_attrs["input.attachments"]["stringValue"])
+        assert attachments["files"][0]["name"] == "notes.md"
+        assert attachments["agents"] == [{"name": "build"}]
+        assert attachments["skills"] == [{"id": "s1", "name": "review"}]
+
+
+class TestFailedExecutionAndErrorSanitization:
+    def test_execution_failure_marks_turn_error_without_final_assistant(
+        self, mock_resolve, mock_ensure, state, captured_spans
+    ):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-fail", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                }
+            ],
+            "childSessions": [],
+            "executionError": {
+                "type": "provider-error",
+                "message": "upstream failed",
+                "status": 500,
+                "response": {"body": "SECRET_PROVIDER_BODY"},
+            },
+        }
+        _handle_close(payload)
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert _get_span(turn)["status"]["code"] == 2
+        assert "upstream failed" in turn["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
+        assert "SECRET_PROVIDER_BODY" not in json.dumps(turn)
+        assert "turn.error" not in attrs
+
+    def test_llm_error_sets_error_status_and_drops_response_body(
+        self, mock_resolve, mock_ensure, state, captured_spans
+    ):
+        payload = {
+            "type": "reconcile",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-err", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                },
+                {
+                    "info": {
+                        "id": "a-err",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "u-err",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "m",
+                        "providerID": "p",
+                        "tokens": {"input": 1, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                        "error": {
+                            "type": "provider-error",
+                            "message": "bad gateway",
+                            "status": 502,
+                            "response": {"body": "SECRET_PROVIDER_BODY"},
+                        },
+                    },
+                    "parts": [],
+                },
+            ],
+            "childSessions": [],
+        }
+        _handle_reconcile(payload)
+        llm = _by_kind(captured_spans, "LLM")[0]
+        attrs = _get_attrs(llm)
+        assert _get_span(llm)["status"]["code"] == 2
+        assert "bad gateway" in llm["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["message"]
+        assert "SECRET_PROVIDER_BODY" not in json.dumps(llm)
+        assert "llm.error" not in attrs
+
+
+class TestFailSafeClosePreservesOutput:
+    def test_missing_close_uses_last_assistant_output(self, mock_resolve, mock_ensure, state, captured_spans):
+        base_messages = [
+            {
+                "info": {"id": "u-fs-1", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                "parts": [{"type": "text", "sessionID": "ses_test", "text": "first prompt"}],
+            },
+            {
+                "info": {
+                    "id": "a-fs-1",
+                    "sessionID": "ses_test",
+                    "role": "assistant",
+                    "parentID": "u-fs-1",
+                    "time": {"created": 1100, "completed": 1200},
+                    "modelID": "m",
+                    "providerID": "p",
+                    "tokens": {"input": 1, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                },
+                "parts": [{"type": "text", "sessionID": "ses_test", "text": "first answer"}],
+            },
+        ]
+        # Reconcile records the completed assistant output while the turn is open.
+        _handle_reconcile({"type": "reconcile", "sessionID": "ses_test", "messages": base_messages})
+        # If the close event is missed, the next user message closes it safely.
+        _handle_reconcile(
+            {
+                "type": "reconcile",
+                "sessionID": "ses_test",
+                "messages": base_messages
+                + [
+                    {
+                        "info": {"id": "u-fs-2", "sessionID": "ses_test", "role": "user", "time": {"created": 1300}},
+                        "parts": [{"type": "text", "sessionID": "ses_test", "text": "second prompt"}],
+                    }
+                ],
+            }
+        )
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert attrs["output.value"]["stringValue"] == "first answer"
+        assert "closed by reconcile fail-safe" not in json.dumps(turn)
+
+
+class TestRequestContextCapture:
+    def test_turn_includes_system_prompt_and_tool_definitions(self, mock_resolve, mock_ensure, state, captured_spans):
+        payload = {
+            "type": "close",
+            "sessionID": "ses_test",
+            "messages": [
+                {
+                    "info": {"id": "u-ctx", "sessionID": "ses_test", "role": "user", "time": {"created": 1000}},
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "do work"}],
+                },
+                {
+                    "info": {
+                        "id": "a-ctx",
+                        "sessionID": "ses_test",
+                        "role": "assistant",
+                        "parentID": "u-ctx",
+                        "time": {"created": 1100, "completed": 1200},
+                        "modelID": "m",
+                        "providerID": "p",
+                        "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                    },
+                    "parts": [{"type": "text", "sessionID": "ses_test", "text": "done"}],
+                },
+            ],
+            "childSessions": [],
+            "requestContext": {
+                "system": [{"type": "text", "text": "SYSTEM PROMPT"}],
+                "tools": {"shell": {"description": "run a command"}},
+            },
+        }
+        _handle_close(payload)
+        turn = _by_kind(captured_spans, "CHAIN")[0]
+        attrs = _get_attrs(turn)
+        assert json.loads(attrs["input.system"]["stringValue"]) == [{"type": "text", "text": "SYSTEM PROMPT"}]
+        assert json.loads(attrs["input.tools"]["stringValue"]) == {"shell": {"description": "run a command"}}
+
+
+# ---------------------------------------------------------------------------
 # Skill spans: content gated on ARIZE_LOG_SKILL_DETAILS, the name on ARIZE_LOG_SKILL_NAMES
 # ---------------------------------------------------------------------------
 

@@ -10,18 +10,51 @@ from __future__ import annotations
 import os
 import time
 
-from core.common import StateManager, apply_harness_env, env, get_timestamp_ms, log, redirect_stderr_to_log_file
+from core.common import (
+    StateManager,
+    apply_harness_env,
+    env,
+    get_timestamp_ms,
+    log,
+    redirect_stderr_to_log_file,
+    restore_stderr_from_log_file,
+)
 from core.constants import HARNESSES, STATE_BASE_DIR
 
-# --- Module-level constants derived from HARNESSES ---
-_HARNESS = HARNESSES["opencode"]
-SERVICE_NAME = _HARNESS["service_name"]  # "opencode"
-SCOPE_NAME = _HARNESS["scope_name"]  # "arize-opencode-plugin"
-STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]  # ~/.arize/harness/state/opencode
+# --- Module-level metadata derived from HARNESSES ---
+# Configured explicitly by the hook entry point so V1 and V2 keep separate
+# config/state regardless of import order or inherited environment.
+_HARNESS_KEY = "opencode"
+_HARNESS = HARNESSES[_HARNESS_KEY]
+HARNESS_NAME = _HARNESS_KEY
+SERVICE_NAME = _HARNESS["service_name"]
+SCOPE_NAME = _HARNESS["scope_name"]
+STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]
+_LOG_FILE_SET_BY_US: str | None = None
 
-# Route hook stderr to a per-harness log file unless the user already set one.
-os.environ.setdefault("ARIZE_LOG_FILE", str(_HARNESS["default_log_file"]))
-redirect_stderr_to_log_file()
+
+def configure_harness(harness_key: str = "opencode") -> None:
+    """Select the OpenCode harness metadata explicitly and configure its log."""
+    global _HARNESS_KEY, _HARNESS, HARNESS_NAME, SERVICE_NAME, SCOPE_NAME, STATE_DIR, _LOG_FILE_SET_BY_US
+    if harness_key not in ("opencode", "opencode2") or harness_key not in HARNESSES:
+        raise ValueError(f"unknown OpenCode harness {harness_key!r}")
+    _HARNESS_KEY = harness_key
+    _HARNESS = HARNESSES[harness_key]
+    HARNESS_NAME = _HARNESS_KEY
+    SERVICE_NAME = _HARNESS["service_name"]
+    SCOPE_NAME = _HARNESS["scope_name"]
+    STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]
+    default_log = str(_HARNESS["default_log_file"])
+    current_log = os.environ.get("ARIZE_LOG_FILE")
+    if not current_log or current_log == _LOG_FILE_SET_BY_US:
+        if current_log and current_log != default_log:
+            restore_stderr_from_log_file()
+        os.environ["ARIZE_LOG_FILE"] = default_log
+        _LOG_FILE_SET_BY_US = default_log
+    redirect_stderr_to_log_file()
+
+
+configure_harness("opencode")
 
 
 def check_requirements() -> bool:

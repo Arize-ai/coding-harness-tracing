@@ -7,9 +7,21 @@ from pathlib import Path
 PLUGIN = Path(__file__).parents[3] / "tracing" / "opencode" / "plugin" / "arize-tracing.ts"
 
 
+def _node_flags() -> list[str]:
+    for flags in (["--experimental-transform-types"], ["--experimental-strip-types"], []):
+        probe = subprocess.run(
+            ["node", *flags, "--input-type=module", "-e", "console.log('ok')"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            return flags
+    raise AssertionError("node cannot run TypeScript test fixtures")
+
+
 def _run_node(script: str) -> dict:
     result = subprocess.run(
-        ["node", "--experimental-transform-types", "--input-type=module", "-e", script],
+        ["node", *_node_flags(), "--input-type=module", "-e", script],
         check=True,
         capture_output=True,
         text=True,

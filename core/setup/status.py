@@ -46,6 +46,7 @@ _REGISTRATION = {
     "gemini": ("tracing.gemini.constants", ("SETTINGS_FILE",)),
     "kiro": ("tracing.kiro.constants", ("KIRO_AGENTS_DIR",)),
     "opencode": ("tracing.opencode.constants", ("PLUGIN_FILE",)),
+    "opencode2": ("tracing.opencode2.constants", ("PLUGIN_FILE",)),
     "omp": ("tracing.omp.constants", ("SETTINGS_FILE", "PLUGIN_FILE")),
 }
 

@@ -587,6 +587,6 @@ class TestConfigKeysResolveInHarnessDir:
         Asserts the property rather than the exact harness list, which adding a
         harness would otherwise break — as Devin did.
         """
-        dispatch = re.search(r"^        (claude\|[a-z|]+)\)$", _read_install_sh(), re.MULTILINE)
+        dispatch = re.search(r"^        (claude\|[a-z0-9|]+)\)$", _read_install_sh(), re.MULTILINE)
         assert dispatch, "could not find the harness dispatch line"
         assert "claude-code" not in dispatch.group(1).split("|")

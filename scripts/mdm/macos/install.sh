@@ -52,7 +52,7 @@ UV_SHA256_AARCH64="743f85035a1996ecb350659e01cd9faea9709829be09b1b4b03c73eaf3c9c
 UV_SHA256_X86_64="b0f52b0e3945b4107d89024ea38e625683011fbfc05a0d98f9fa2d6dcee28c66"
 
 # Harness names setup accepts, except copilot, whose hooks are per repo.
-SUPPORTED_HARNESSES="claude claude-code codex cursor gemini antigravity opencode omp kiro devin"
+SUPPORTED_HARNESSES="claude claude-code codex cursor gemini antigravity opencode opencode2 omp kiro devin"
 
 # Set only by tests.
 SYSTEM_ROOT="${ARIZE_MDM_SYSTEM_ROOT:-}"

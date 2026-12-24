@@ -76,6 +76,7 @@ EXPECTED_HARNESS_ENTRY_POINTS = {
     "arize-hook-antigravity-stop": "tracing.antigravity.hooks.handlers:stop",
     # opencode hook
     "arize-hook-opencode": "tracing.opencode.hooks.handlers:main",
+    "arize-hook-opencode2": "tracing.opencode2.hooks.handlers:main",
     # omp hook
     "arize-hook-omp": "tracing.omp.hooks.handlers:main",
     # Devin hook
@@ -216,6 +217,7 @@ class TestHooksDirsInHarnessPackages:
             ("tracing/gemini", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/kiro", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/opencode", ["__init__.py", "adapter.py", "handlers.py"]),
+            ("tracing/opencode2", ["__init__.py", "adapter.py", "handlers.py"]),
             ("tracing/omp", ["__init__.py", "adapter.py", "handlers.py"]),
         ],
     )
