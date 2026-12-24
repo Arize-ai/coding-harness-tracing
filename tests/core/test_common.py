@@ -365,6 +365,24 @@ class TestStateManager:
         sm.init_state()
         sm.delete("missing")  # should not raise
 
+    def test_get_all_returns_a_copy(self, tmp_path):
+        sm = self._make_sm(tmp_path)
+        sm.init_state()
+        sm.set("a", "1")
+        data = sm.get_all()
+        data["b"] = "2"
+        assert sm.get_all() == {"a": "1"}
+
+    def test_update_sets_and_removes_in_one_write(self, tmp_path):
+        sm = self._make_sm(tmp_path)
+        sm.init_state()
+        sm.set("keep", "1")
+        sm.set("drop", "1")
+        with mock.patch.object(sm, "_write", wraps=sm._write) as write:
+            sm.update({"new": 2, "keep": "3"}, remove=("drop", "missing"))
+        assert write.call_count == 1
+        assert sm.get_all() == {"keep": "3", "new": "2"}
+
     def test_increment_missing_key(self, tmp_path):
         """increment("count") on missing key -> get returns "1"."""
         sm = self._make_sm(tmp_path)
@@ -950,7 +968,7 @@ class TestLoggingFlagPrecedence:
     @pytest.fixture(autouse=True)
     def _fresh_env(self, monkeypatch):
         # Clear any inherited env values so each test starts from a clean slate.
-        for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT"):
+        for key in ("ARIZE_LOG_PROMPTS", "ARIZE_LOG_TOOL_DETAILS", "ARIZE_LOG_TOOL_CONTENT", "ARIZE_LOG_SKILL_DETAILS"):
             monkeypatch.delenv(key, raising=False)
         # Reset the cached_property between cases.
         from core.common import env as _env
@@ -997,6 +1015,49 @@ class TestLoggingFlagPrecedence:
         assert env.log_prompts is False
         assert env.log_tool_details is True
         assert env.log_tool_content is True
+
+    def test_skill_details_default_false(self, monkeypatch):
+        self._patch_config(monkeypatch, {"prompts": True, "tool_details": True, "tool_content": True})
+        assert env.log_skill_details is False
+
+    def test_skill_details_config_overrides_default(self, monkeypatch):
+        self._patch_config(monkeypatch, {"skill_details": True})
+        assert env.log_skill_details is True
+
+    def test_skill_details_env_overrides_config(self, monkeypatch):
+        self._patch_config(monkeypatch, {"skill_details": True})
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "false")
+        assert env.log_skill_details is False
+        monkeypatch.setenv("ARIZE_LOG_SKILL_DETAILS", "true")
+        self._patch_config(monkeypatch, {"skill_details": False})
+        assert env.log_skill_details is True
+
+
+class TestSkillNameOf:
+    @pytest.mark.parametrize(
+        "harness, tool, tool_input, expected",
+        [
+            ("claude-code", "Skill", {"skill": "zq-skill"}, "zq-skill"),
+            ("claude-code", "Skill", '{"skill": "zq-skill"}', "zq-skill"),
+            ("opencode", "skill", {"name": "zq-skill"}, "zq-skill"),
+            ("claude-code", "skill", {"skill": "zq-skill"}, None),
+            ("opencode", "skill", {"skill": "zq-skill"}, None),
+            ("claude-code", "Bash", {"skill": "zq-skill"}, None),
+            ("claude-code", "Skill", {}, None),
+            ("claude-code", "Skill", {"skill": ""}, None),
+            ("claude-code", "Skill", {"skill": 3}, None),
+            ("claude-code", "Skill", "not json", None),
+            ("claude-code", "Skill", None, None),
+            ("codex", "Skill", {"skill": "zq-skill"}, None),
+            ("gemini", "skill", {"name": "zq-skill"}, None),
+            ("gemini", "activate_skill", {"name": "zq-skill"}, "zq-skill"),
+            ("gemini", "activate_skill", {"skill": "zq-skill"}, None),
+        ],
+    )
+    def test_cases(self, harness, tool, tool_input, expected):
+        from core.common import skill_name_of
+
+        assert skill_name_of(harness, tool, tool_input) == expected
 
 
 class TestTraceEnabled:

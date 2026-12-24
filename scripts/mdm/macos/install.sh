@@ -23,6 +23,8 @@ PYTHON_MIRROR=""    # UV_PYTHON_INSTALL_MIRROR: optional mirror for uv's managed
 LOG_PROMPTS=""      # ARIZE_LOG_PROMPTS: optional, "true" captures prompt text
 LOG_TOOL_DETAILS="" # ARIZE_LOG_TOOL_DETAILS: optional, "true" captures tool commands, paths and URLs
 LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool output
+LOG_SKILL_DETAILS="" # ARIZE_LOG_SKILL_DETAILS: optional, "true" captures skill arguments and output
+LOG_SKILL_NAMES=""   # ARIZE_LOG_SKILL_NAMES: optional, "true" captures skill names
 
 : "${API_KEY:=${ARIZE_API_KEY:-}}"
 : "${SPACE_ID:=${ARIZE_SPACE_ID:-}}"
@@ -36,6 +38,8 @@ LOG_TOOL_CONTENT="" # ARIZE_LOG_TOOL_CONTENT: optional, "true" captures tool out
 : "${LOG_PROMPTS:=${ARIZE_LOG_PROMPTS:-}}"
 : "${LOG_TOOL_DETAILS:=${ARIZE_LOG_TOOL_DETAILS:-}}"
 : "${LOG_TOOL_CONTENT:=${ARIZE_LOG_TOOL_CONTENT:-}}"
+: "${LOG_SKILL_DETAILS:=${ARIZE_LOG_SKILL_DETAILS:-}}"
+: "${LOG_SKILL_NAMES:=${ARIZE_LOG_SKILL_NAMES:-}}"
 
 set -u
 umask 022
@@ -341,6 +345,7 @@ write_system_config() {
     env ARIZE_BACKEND=arize ARIZE_API_KEY="$API_KEY" ARIZE_SPACE_ID="$SPACE_ID" \
         ARIZE_OTLP_ENDPOINT="$OTLP_ENDPOINT" ARIZE_USER_ID="$EMAIL" ARIZE_LOG_PROMPTS="$LOG_PROMPTS" \
         ARIZE_LOG_TOOL_DETAILS="$LOG_TOOL_DETAILS" ARIZE_LOG_TOOL_CONTENT="$LOG_TOOL_CONTENT" \
+        ARIZE_LOG_SKILL_DETAILS="$LOG_SKILL_DETAILS" ARIZE_LOG_SKILL_NAMES="$LOG_SKILL_NAMES" \
         "$HARNESS_BIN" setup -y --scope system --harnesses "$@" </dev/null
 }
 

@@ -15,14 +15,19 @@ from core.common import (
     build_span,
     env,
     error,
+    exported_skill_name,
     generate_span_id,
     generate_trace_id,
     get_timestamp_ms,
+    is_skill_tool,
     log,
     redact_content,
+    redact_skill_name,
     send_span,
+    skill_name_of,
 )
 from core.event_model import AgentEvent, EventStatus, GraphDiagnostic, ModelCallEvent, ToolEvent, TurnEvent
+from tracing.claude_code.constants import HARNESS_NAME
 
 from .adapter import (
     SCOPE_NAME,
@@ -91,6 +96,14 @@ def _handle_pre_tool_use(input_json: dict) -> None:
         )
 
 
+def _skill_view(tool_name: str, tool_input: object) -> tuple[bool, str | None, object]:
+    """Return (is_skill, skill.name value, input with the name redacted when names are off)."""
+    if not is_skill_tool(HARNESS_NAME, tool_name):
+        return False, None, tool_input
+    name = exported_skill_name(skill_name_of(HARNESS_NAME, tool_name, tool_input))
+    return True, name, tool_input if env.log_skill_names else redact_skill_name(HARNESS_NAME, tool_input)
+
+
 def _handle_post_tool_use(input_json: dict) -> None:
     """Handle post_tool_use: buffer for correlation or use the legacy immediate fallback."""
     state = resolve_session(input_json)
@@ -127,7 +140,8 @@ def _handle_post_tool_use(input_json: dict) -> None:
     # Extract tool info
     tool_name = input_json.get("tool_name", "unknown")
     tool_id = input_json.get("tool_use_id", "")
-    tool_input = json.dumps(input_json.get("tool_input", {}))
+    is_skill, skill_name, raw_input = _skill_view(tool_name, input_json.get("tool_input", {}))
+    tool_input = json.dumps(raw_input)
     tool_response = str(input_json.get("tool_response", ""))
 
     # Tool-specific metadata
@@ -165,9 +179,11 @@ def _handle_post_tool_use(input_json: dict) -> None:
 
     # Redaction: tool input/output may contain raw file contents or command output;
     # tool_command/file_path/url/query/description describe what was requested.
-    tool_input = redact_content(env.log_tool_content, tool_input)
-    tool_response = redact_content(env.log_tool_content, tool_response)
-    tool_description = redact_content(env.log_tool_details, tool_description)
+    content_ok = env.log_skill_details if is_skill else env.log_tool_content
+    details_ok = env.log_skill_details if is_skill else env.log_tool_details
+    tool_input = redact_content(content_ok, tool_input)
+    tool_response = redact_content(content_ok, tool_response)
+    tool_description = redact_content(details_ok, tool_description)
     if tool_command:
         tool_command = redact_content(env.log_tool_details, tool_command)
     if tool_file_path:
@@ -189,6 +205,8 @@ def _handle_post_tool_use(input_json: dict) -> None:
     }
     if user_id:
         attrs["user.id"] = user_id
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if tool_command:
         attrs["tool.command"] = tool_command
     if tool_file_path:
@@ -251,7 +269,8 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     # Extract tool info
     tool_name = input_json.get("tool_name", "unknown")
     tool_id = input_json.get("tool_use_id") or generate_trace_id()
-    tool_input = json.dumps(input_json.get("tool_input", {}))
+    is_skill, skill_name, raw_input = _skill_view(tool_name, input_json.get("tool_input", {}))
+    tool_input = json.dumps(raw_input)
     tool_response = str(input_json.get("tool_response", ""))
     error_text = input_json.get("error", "")
 
@@ -292,10 +311,11 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     output_value = tool_response if tool_response else error_text
 
     # Redaction
-    tool_input = redact_content(env.log_tool_content, tool_input)
-    output_value = redact_content(env.log_tool_content, output_value)
-    redacted_error = redact_content(env.log_tool_content, error_text)
-    tool_description = redact_content(env.log_tool_details, tool_description)
+    content_ok = env.log_skill_details if is_skill else env.log_tool_content
+    tool_input = redact_content(content_ok, tool_input)
+    output_value = redact_content(content_ok, output_value)
+    redacted_error = redact_content(content_ok, error_text)
+    tool_description = redact_content(env.log_skill_details if is_skill else env.log_tool_details, tool_description)
     if tool_command:
         tool_command = redact_content(env.log_tool_details, tool_command)
     if tool_file_path:
@@ -319,6 +339,8 @@ def _handle_post_tool_use_failure(input_json: dict) -> None:
     }
     if user_id:
         attrs["user.id"] = user_id
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if tool_command:
         attrs["tool.command"] = tool_command
     if tool_file_path:
@@ -1188,7 +1210,8 @@ def _handle_permission_request(input_json: dict) -> None:
     session_id = state.get("session_id")
     permission = input_json.get("permission", "")
     tool_name = input_json.get("tool_name", "")
-    tool_input = redact_content(env.log_tool_details, json.dumps(input_json.get("tool_input", {})))
+    is_skill, _, raw_input = _skill_view(tool_name, input_json.get("tool_input", {}))
+    tool_input = redact_content(env.log_skill_details if is_skill else env.log_tool_details, json.dumps(raw_input))
 
     attrs = {
         "session.id": session_id,
@@ -1227,7 +1250,8 @@ def _handle_permission_denied(input_json: dict) -> None:
     session_id = state.get("session_id")
     permission = input_json.get("permission", "")
     tool_name = input_json.get("tool_name", "")
-    tool_input = redact_content(env.log_tool_details, json.dumps(input_json.get("tool_input", {})))
+    is_skill, _, raw_input = _skill_view(tool_name, input_json.get("tool_input", {}))
+    tool_input = redact_content(env.log_skill_details if is_skill else env.log_tool_details, json.dumps(raw_input))
 
     attrs = {
         "session.id": session_id,

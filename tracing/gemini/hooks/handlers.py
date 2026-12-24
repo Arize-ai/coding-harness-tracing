@@ -15,12 +15,16 @@ from core.common import (
     debug_dump,
     env,
     error,
+    exported_skill_name,
     generate_span_id,
     generate_trace_id,
     get_timestamp_ms,
+    is_skill_tool,
     log,
     redact_content,
+    redact_skill_name,
     send_span,
+    skill_name_of,
 )
 from tracing.gemini.hooks.adapter import (
     SCOPE_NAME,
@@ -611,17 +615,25 @@ def _handle_after_tool(input_json: dict) -> None:
     end_time = str(get_timestamp_ms())
     state.delete(f"tool_{tool_id}_start")
 
-    tool_input = redact_content(env.log_tool_content, tool_input)
-    tool_output = redact_content(env.log_tool_content, tool_output)
-    tool_description = redact_content(env.log_tool_details, tool_description)
+    is_skill = is_skill_tool(SERVICE_NAME, tool_name)
+    skill_name = exported_skill_name(skill_name_of(SERVICE_NAME, tool_name, tool_args_raw))
+    if is_skill and not env.log_skill_names:
+        tool_input = str(redact_skill_name(SERVICE_NAME, tool_input))
+        tool_description = tool_input[:200]
+    content_ok = env.log_skill_details if is_skill else env.log_tool_content
+    details_ok = env.log_skill_details if is_skill else env.log_tool_details
+
+    tool_input = redact_content(content_ok, tool_input)
+    tool_output = redact_content(content_ok, tool_output)
+    tool_description = redact_content(details_ok, tool_description)
     if tool_command:
-        tool_command = redact_content(env.log_tool_details, tool_command)
+        tool_command = redact_content(details_ok, tool_command)
     if tool_file_path:
-        tool_file_path = redact_content(env.log_tool_details, tool_file_path)
+        tool_file_path = redact_content(details_ok, tool_file_path)
     if tool_url:
-        tool_url = redact_content(env.log_tool_details, tool_url)
+        tool_url = redact_content(details_ok, tool_url)
     if tool_query:
-        tool_query = redact_content(env.log_tool_details, tool_query)
+        tool_query = redact_content(details_ok, tool_query)
 
     attrs = {
         "session.id": session_id,
@@ -632,6 +644,8 @@ def _handle_after_tool(input_json: dict) -> None:
         "output.value": tool_output,
         "tool.description": tool_description,
     }
+    if skill_name:
+        attrs["skill.name"] = skill_name
     if user_id:
         attrs["user.id"] = user_id
     if tool_command:

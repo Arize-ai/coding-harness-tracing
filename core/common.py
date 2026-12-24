@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Literal, Optional, TextIO, TypedDict
+from typing import IO, TYPE_CHECKING, Iterable, Literal, Optional, TextIO, TypedDict
 
 from core.otlp_proto import otlp_json_to_protobuf
 
@@ -260,6 +260,14 @@ class _Env:
     @property
     def log_tool_content(self) -> bool:
         return self._resolve_log_flag("ARIZE_LOG_TOOL_CONTENT", "tool_content", True)
+
+    @property
+    def log_skill_details(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_DETAILS", "skill_details", False)
+
+    @property
+    def log_skill_names(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_NAMES", "skill_names", False)
 
 
 env = _Env()
@@ -604,6 +612,66 @@ def redact_content(allowed: bool, content: str) -> str:
     if allowed:
         return text
     return f"<redacted ({len(text)} chars)>"
+
+
+# harness -> (skill tool name, input key holding the skill name). Only harnesses
+# whose skill calls were confirmed from real sessions; others keep tool flags.
+_SKILL_TOOLS: dict[str, tuple[str, str]] = {
+    "claude-code": ("Skill", "skill"),
+    "opencode": ("skill", "name"),
+    "opencode2": ("skill", "name"),
+    "gemini": ("activate_skill", "name"),
+}
+
+
+def is_skill_tool(harness: str, tool_name: Optional[str]) -> bool:
+    """Return True if tool_name is this harness's skill tool, whatever its input."""
+    entry = _SKILL_TOOLS.get(harness)
+    return entry is not None and tool_name == entry[0]
+
+
+def _parse_tool_input(tool_input: object) -> object:
+    if isinstance(tool_input, str):
+        try:
+            return json.loads(tool_input)
+        except ValueError:
+            return None
+    return tool_input
+
+
+def skill_name_of(harness: str, tool_name: Optional[str], tool_input: object) -> Optional[str]:
+    """Return the skill name if this tool call invokes a skill, else None. Accepts a dict or JSON string input."""
+    if not is_skill_tool(harness, tool_name):
+        return None
+    parsed = _parse_tool_input(tool_input)
+    if not isinstance(parsed, dict):
+        return None
+    name = parsed.get(_SKILL_TOOLS[harness][1])
+    return name if isinstance(name, str) and name else None
+
+
+def exported_skill_name(skill_name: Optional[str]) -> Optional[str]:
+    """Return the skill.name value to send: the name, or a redaction marker when names are off."""
+    if not skill_name:
+        return None
+    return redact_content(env.log_skill_names, skill_name)
+
+
+def redact_skill_name(harness: str, tool_input: object) -> object:
+    """Return tool_input with the skill-name value redacted, keeping its type (dict or JSON string)."""
+    parsed = _parse_tool_input(tool_input)
+    key = _SKILL_TOOLS[harness][1]
+    if not isinstance(parsed, dict) or not isinstance(parsed.get(key), str):
+        return tool_input
+    redacted = {**parsed, key: redact_content(False, parsed[key])}
+    return json.dumps(redacted) if isinstance(tool_input, str) else redacted
+
+
+def scrub_skill_name(text: str, skill_name: Optional[str]) -> str:
+    """Redact the skill name inside a short description string."""
+    if not skill_name or not text:
+        return text
+    return text.replace(skill_name, redact_content(False, skill_name))
 
 
 # ---------------------------------------------------------------------------
@@ -1370,6 +1438,24 @@ class StateManager:
                 self._write(data)
         except Exception as e:
             error(f"set_state failed for key={key}: {e}")
+
+    def get_all(self) -> dict:
+        """Return a copy of the whole state in one read. Doesn't lock, like get()."""
+        return dict(self._read_safe())
+
+    def update(self, values: "dict[str, str]", remove: Iterable[str] = ()) -> None:
+        """Set *values* and remove *remove* keys in one locked read-modify-write."""
+        if self.state_file is None:
+            return
+        try:
+            with self._lock():
+                data = self._read_safe()
+                for key in remove:
+                    data.pop(key, None)
+                data.update({key: str(value) for key, value in values.items()})
+                self._write(data)
+        except Exception as e:
+            error(f"update_state failed: {e}")
 
     def delete(self, key: str) -> None:
         """Remove a key. No-op if missing. Acquires lock."""

@@ -12,6 +12,7 @@ import time
 
 from core.common import (
     StateManager,
+    apply_harness_env,
     env,
     get_timestamp_ms,
     log,
@@ -25,6 +26,7 @@ from core.constants import HARNESSES, STATE_BASE_DIR
 # config/state regardless of import order or inherited environment.
 _HARNESS_KEY = "opencode"
 _HARNESS = HARNESSES[_HARNESS_KEY]
+HARNESS_NAME = _HARNESS_KEY
 SERVICE_NAME = _HARNESS["service_name"]
 SCOPE_NAME = _HARNESS["scope_name"]
 STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]
@@ -33,11 +35,12 @@ _LOG_FILE_SET_BY_US: str | None = None
 
 def configure_harness(harness_key: str = "opencode") -> None:
     """Select the OpenCode harness metadata explicitly and configure its log."""
-    global _HARNESS_KEY, _HARNESS, SERVICE_NAME, SCOPE_NAME, STATE_DIR, _LOG_FILE_SET_BY_US
+    global _HARNESS_KEY, _HARNESS, HARNESS_NAME, SERVICE_NAME, SCOPE_NAME, STATE_DIR, _LOG_FILE_SET_BY_US
     if harness_key not in ("opencode", "opencode2") or harness_key not in HARNESSES:
         raise ValueError(f"unknown OpenCode harness {harness_key!r}")
     _HARNESS_KEY = harness_key
     _HARNESS = HARNESSES[harness_key]
+    HARNESS_NAME = _HARNESS_KEY
     SERVICE_NAME = _HARNESS["service_name"]
     SCOPE_NAME = _HARNESS["scope_name"]
     STATE_DIR = STATE_BASE_DIR / _HARNESS["state_subdir"]
@@ -56,6 +59,7 @@ configure_harness("opencode")
 
 def check_requirements() -> bool:
     """Return True if env.trace_enabled(SERVICE_NAME) is True. Create STATE_DIR if so."""
+    apply_harness_env(SERVICE_NAME)
     if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
