@@ -1504,6 +1504,7 @@ class TestSendSpan:
         assert req.full_url == "http://phoenix:6006/v1/traces"
         assert req.get_header("Content-type") == "application/x-protobuf"
         assert req.get_header("Authorization") == "Bearer test-key"
+        assert req.get_header("User-agent").startswith("coding-harness-tracing/")
         assert req.method == "POST"
         # Decode the protobuf body independently to verify project routing and
         # payload passthrough (full encoding coverage lives in test_otlp_proto.py).

@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Iterable, Literal, Optional, TextIO, TypedDict
 
+from core import version
 from core.otlp_proto import otlp_json_to_protobuf
 
 if TYPE_CHECKING:
@@ -1056,6 +1057,8 @@ def _inject_openinference_project_resource_attr(span_dict: dict, project_name: s
 
 def _post_otlp(url: str, body: bytes, headers: dict, label: str) -> bool:
     """POST an encoded OTLP payload, logging failures. Returns True on 2xx."""
+    # urllib's default "Python-urllib/3.x" User-Agent is blocked by some proxies (Cloudflare error 1010).
+    headers = {"User-Agent": f"coding-harness-tracing/{version()}", **headers}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
