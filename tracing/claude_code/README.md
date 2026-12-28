@@ -118,7 +118,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall claude
+arize-harness uninstall claude
 ```
 
 **Windows (PowerShell)**

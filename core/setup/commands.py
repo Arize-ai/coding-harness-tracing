@@ -52,6 +52,10 @@ from core.setup.runner import (
     system_upgrade_command,
 )
 
+INSTALL_SH_UPDATE = (
+    "curl -sSL https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.sh | bash -s -- update"
+)
+
 
 def header(msg: str) -> None:
     print("")
@@ -83,7 +87,7 @@ def update_hint() -> str:
     if running_from_install_venv():
         if on_windows():
             return "This is an install.bat install; update it with `install.bat update`."
-        return f"This is an install.sh install; update it by re-running install.sh (`{INSTALL_DIR / 'install.sh'} update`)."
+        return f"This is an install.sh install; update it by re-running install.sh: `{INSTALL_SH_UPDATE}`."
     reason = setup_write_refusal()
     if reason is None:
         prefix = Path(sys.prefix)

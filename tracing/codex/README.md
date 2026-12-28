@@ -57,7 +57,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall codex
+arize-harness uninstall codex
 ```
 
 **Windows (PowerShell)**
@@ -119,4 +119,4 @@ Errors are always logged. For routine hook activity, add `"ARIZE_VERBOSE": "true
 
 **No spans appear.** Check `arize-harness status` for the tracing line. Check `~/.arize/harness/logs/codex.log` for backend/auth errors. Confirm the hooks are trusted via `/hooks`.
 
-**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`; it applies from the next event. Full uninstall: `./install.sh uninstall codex`.
+**Disable temporarily.** Untrust the entries via `codex` → `/hooks`, or set `"ARIZE_TRACE_ENABLED": "false"` in the `env` block of `~/.arize/harness/settings/codex.json`; it applies from the next event. Full uninstall: `arize-harness uninstall codex`.

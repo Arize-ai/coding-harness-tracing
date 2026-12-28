@@ -152,7 +152,7 @@ Install or reinstall via the installer:
 To uninstall:
 
 ```bash
-./install.sh uninstall opencode
+arize-harness uninstall opencode
 ```
 
 Uninstall deletes the plugin file at `~/.config/opencode/plugin/arize-tracing.ts` (only if it carries the Arize header marker — the installer never touches the user's own plugins) and removes the `harnesses.opencode` block from `~/.arize/harness/config.json`.

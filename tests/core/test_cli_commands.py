@@ -845,8 +845,8 @@ class TestUpdate:
     def test_old_venv_says_rerun_install_sh(self, install_state, capsys) -> None:
         assert cli.main(["update"]) == 1
         line = self._only_err_line(capsys)
-        assert "re-running install.sh" in line and "install.sh` update" not in line
-        assert "install.sh update" in line
+        assert "re-running install.sh" in line
+        assert "install.sh | bash -s -- update`" in line
 
     def test_windows_venv_says_install_bat_update(self, install_state, capsys) -> None:
         install_state.windows = True

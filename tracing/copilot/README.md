@@ -57,7 +57,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall copilot
+arize-harness uninstall copilot
 ```
 
 **Windows (PowerShell)**

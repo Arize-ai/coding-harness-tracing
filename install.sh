@@ -12,6 +12,7 @@ set -euo pipefail
 
 PACKAGE="coding-harness-tracing"
 REPO_GIT_URL="https://github.com/Arize-ai/coding-harness-tracing.git"
+UPDATE_CMD="curl -sSL https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.sh | bash -s -- update"
 INSTALL_DIR="${HOME}/.arize/harness"
 VENV_DIR="${INSTALL_DIR}/venv"
 INSTALL_VERSION="${ARIZE_INSTALL_VERSION:-}"
@@ -343,7 +344,7 @@ remove_old_install() {
     rm -rf "${INSTALL_DIR}"/*.egg-info
     info "Removed the old venv install from ${INSTALL_DIR}"
     if [[ -n "$had_script" ]]; then
-        info "${INSTALL_DIR}/install.sh went with it: use arize-harness status and uninstall, and the curl command for update."
+        info "${INSTALL_DIR}/install.sh went with it: use \`arize-harness status\` and \`arize-harness uninstall\`, and \`${UPDATE_CMD}\` to update."
     fi
 }
 
@@ -360,15 +361,15 @@ migrate_old_install() {
         old=$(old_hook_files) || { err "Kept the old install in ${INSTALL_DIR}: could not check which hooks still run it."; exit 1; }
     fi
     if [[ -n "$failed" ]]; then
-        err "Kept the old install in ${INSTALL_DIR}: re-registering${failed} failed. Fix that, then run install.sh update."
+        err "Kept the old install in ${INSTALL_DIR}: re-registering${failed} failed. Fix that, then run \`${UPDATE_CMD}\`."
         exit 1
     fi
     if [[ -n "$old" ]]; then
-        warn "Kept the old venv: hooks in $(echo $old) still run it. Run \`${AH} setup <harness>\` for each, then run install.sh update."
+        warn "Kept the old venv: hooks in $(echo $old) still run it. Run \`${AH} setup <harness>\` for each, then run \`${UPDATE_CMD}\`."
         return 0
     fi
     if [[ " $(echo $keys) " == *" copilot "* && -d "$VENV_DIR" ]]; then
-        warn "Kept the old venv: Copilot hooks in each repo still run it. Run \`${AH} setup copilot\` in each of those repos, delete ${VENV_DIR}, then run install.sh update."
+        warn "Kept the old venv: Copilot hooks in each repo still run it. Run \`${AH} setup copilot\` in each of those repos, delete ${VENV_DIR}, then run \`${UPDATE_CMD}\`."
         return 0
     fi
     remove_old_install

@@ -60,7 +60,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall antigravity
+arize-harness uninstall antigravity
 ```
 
 **Windows (PowerShell)**

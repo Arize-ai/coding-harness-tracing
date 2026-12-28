@@ -159,7 +159,7 @@ Install or reinstall via the installer:
 To uninstall:
 
 ```bash
-./install.sh uninstall omp
+arize-harness uninstall omp
 ```
 
 Uninstall removes the shim's path from the `extensions` array, deletes the hook file at `~/.omp/extensions/arize-tracing.ts` (only if it carries the Arize header marker — the installer never touches the user's own extensions), and removes the `harnesses.omp` block from `~/.arize/harness/config.json`.

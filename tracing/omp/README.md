@@ -81,7 +81,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall omp
+arize-harness uninstall omp
 ```
 
 **Windows (PowerShell)**

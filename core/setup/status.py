@@ -393,7 +393,7 @@ def main(argv: Optional[list] = None) -> int:
     concluded the install was fine.
     """
     parser = argparse.ArgumentParser(
-        prog="install.sh status",
+        prog="arize-harness status",
         description="Report configured harnesses and whether their hooks are wired up.",
     )
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")

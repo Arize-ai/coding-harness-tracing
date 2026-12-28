@@ -199,7 +199,7 @@ If a required value is missing, setup exits non-zero and changes nothing. Intera
 
 ### Updating
 
-`install.sh update` upgrades the `uv tool` install and re-registers every harness already in `config.json`. Re-registering runs each harness's setup, so in a terminal it still asks for each project name, exactly as before.
+`install.sh update` (`curl -sSL https://raw.githubusercontent.com/Arize-ai/coding-harness-tracing/main/install.sh | bash -s -- update`) upgrades the `uv tool` install and re-registers every harness already in `config.json`. Re-registering runs each harness's setup, so in a terminal it still asks for each project name, exactly as before.
 
 An old `~/.arize/harness/venv` install is moved over by `install.sh update` or any `install.sh <harness>`: every configured harness, and each Kiro agent with hooks on the venv, is set up from the `uv tool` install first, and only then are the venv and the old source tree removed. `config.json`, `state/`, `logs/`, `manifest.json` and `claude_plugin/` stay. If any setup fails, the old install is left as it was. If a hook file still runs the venv after that, the venv is kept and the file is named.
 
@@ -298,8 +298,8 @@ For automatic GUI login setup with MDM, see the
 `status` reports which harnesses are configured and whether their hooks are actually wired into the harness's own settings file — the two things that have to both be true for traces to appear.
 
 ```bash
-./install.sh status
-./install.sh status --json    # machine-readable
+arize-harness status
+arize-harness status --json    # machine-readable
 ```
 
 `--json` is the one to use from a script or a coding agent — you can gate on the exit code without parsing output:
