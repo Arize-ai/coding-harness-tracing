@@ -149,7 +149,7 @@ Install or reinstall via the installer:
 To uninstall:
 
 ```bash
-./install.sh uninstall antigravity
+arize-harness uninstall antigravity
 ```
 
 The installer registers a top-level `"arize-tracing"` block in `~/.gemini/config/hooks.json` with handlers for the `PreInvocation` and `Stop` events, each running `'<path>' hook antigravity <event>`, where `<path>` is the `arize-harness` that ran setup (e.g., `'/home/you/.local/bin/arize-harness' hook antigravity stop`).

@@ -74,7 +74,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall cursor
+arize-harness uninstall cursor
 ```
 
 **Windows (PowerShell)**

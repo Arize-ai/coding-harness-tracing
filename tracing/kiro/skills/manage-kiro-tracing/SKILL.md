@@ -185,7 +185,7 @@ To install or reinstall via the installer:
 To uninstall (removes only the Arize hook entries from each agent file; deletes the agent file only if the installer created it):
 
 ```bash
-./install.sh uninstall kiro
+arize-harness uninstall kiro
 ```
 
 ### Set as default agent (optional)

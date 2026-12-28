@@ -58,7 +58,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall kiro
+arize-harness uninstall kiro
 ```
 
 **Windows (PowerShell)**

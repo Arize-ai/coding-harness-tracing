@@ -57,7 +57,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall gemini
+arize-harness uninstall gemini
 ```
 
 **Windows (PowerShell)**

@@ -147,7 +147,7 @@ Install or reinstall via the installer:
 To uninstall:
 
 ```bash
-./install.sh uninstall gemini
+arize-harness uninstall gemini
 ```
 
 The installer registers all 8 hook events (`SessionStart`, `SessionEnd`, `BeforeAgent`, `AfterAgent`, `BeforeModel`, `AfterModel`, `BeforeTool`, `AfterTool`) in `~/.gemini/settings.json` with `name: arize-tracing` on each entry.

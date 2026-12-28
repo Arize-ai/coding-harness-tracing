@@ -79,7 +79,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall opencode
+arize-harness uninstall opencode
 ```
 
 **Windows (PowerShell)**

@@ -71,13 +71,15 @@ You do not need to run the Windows jobs locally. CI runs `install.bat` and Windo
 
 ## Testing an install locally
 
-The pytest suite never runs `install.sh`. To check that a change still installs, run the install smoke test:
+The pytest suite runs `install.sh` only against stub `uv` and `arize-harness` binaries. To check that a change still installs for real, run the install smoke test:
 
 ```bash
 scripts/smoke-install.sh
 ```
 
 It builds a wheel from your checkout, installs it with `install.sh --wheel-dir --non-interactive` into a throwaway `HOME` with placeholder credentials, and then checks `status --json`, `update` and `uninstall`. Your real `~/.claude/settings.json` and `~/.arize/harness` are not touched, and neither is the checkout. CI's `unix-offline` job runs this same script on Linux and macOS, so a CI failure there reproduces with this command. The harness defaults to `claude`. Pass another one to test it, for example `scripts/smoke-install.sh copilot`.
+
+To check that `install.sh` moves an old `~/.arize/harness/venv` install over, set `SMOKE_FROM_OLD=1`. The script then makes an old-style venv install with hooks on the venv before running `install.sh`.
 
 CI installs with Python 3.11. To match it:
 

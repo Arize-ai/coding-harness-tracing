@@ -62,7 +62,7 @@ Install:
 Uninstall:
 
 ```bash
-./install.sh uninstall devin
+arize-harness uninstall devin
 ```
 
 **Windows (PowerShell)**
