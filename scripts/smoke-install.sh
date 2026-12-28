@@ -40,7 +40,7 @@ manager() {
     if [[ "$INSTALLER" == arize-harness ]]; then
         echo "$work/home/.local/bin/arize-harness"
     else
-        echo "$work/home/.arize/harness/install.sh"
+        echo "$ROOT/install.sh"
     fi
 }
 

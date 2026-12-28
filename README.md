@@ -201,7 +201,9 @@ If a required value is missing, setup exits non-zero and changes nothing. Intera
 
 `install.sh update` upgrades the `uv tool` install and re-registers every harness already in `config.json`. Re-registering runs each harness's setup, so in a terminal it still asks for each project name, exactly as before.
 
-An old `~/.arize/harness/venv` install is moved over by `install.sh update` or any `install.sh <harness>`: every configured harness is set up from the `uv tool` install first, and only then are the venv and the old source tree removed. `config.json`, `state/`, `logs/`, `manifest.json` and `claude_plugin/` stay. If any setup fails, the old install is left as it was. `install.sh` refuses to touch an `arize-harness` installed another way, such as with pipx, as a binary, or system-wide.
+An old `~/.arize/harness/venv` install is moved over by `install.sh update` or any `install.sh <harness>`: every configured harness, and each Kiro agent with hooks on the venv, is set up from the `uv tool` install first, and only then are the venv and the old source tree removed. `config.json`, `state/`, `logs/`, `manifest.json` and `claude_plugin/` stay. If any setup fails, the old install is left as it was. If a hook file still runs the venv after that, the venv is kept and the file is named.
+
+`install.sh` doesn't save a copy of itself, and moving an old install over removes the old tree's `~/.arize/harness/install.sh`. Afterwards, use `arize-harness status` and `arize-harness uninstall`, and the curl command for `update`. `install.sh` refuses to touch an `arize-harness` installed another way, such as with pipx, as a binary, or system-wide.
 
 With no terminal to answer on — CI, a cron job, a script — it takes the stored values instead of failing. Credentials aren't re-read on that path, even though a non-interactive `setup` replaces them; only the project name is confirmed, and it keeps whatever is in `config.json`.
 

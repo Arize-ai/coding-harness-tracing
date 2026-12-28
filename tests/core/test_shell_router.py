@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -42,32 +43,54 @@ case "$1 ${2:-}" in
 esac
 """
 
+# Kiro setup rewrites the one agent file ARIZE_KIRO_AGENT names, as the real one does.
 STUB_ARIZE_HARNESS = r"""#!/bin/bash
 echo "arize-harness[$0] $*" >> "$STUB_LOG"
 case "$1" in
-    setup) [[ " ${STUB_SETUP_FAIL:-} " != *" $2 "* ]] ;;
+    setup)
+        [[ " ${STUB_SETUP_FAIL:-} " != *" $2 "* ]] || exit 1
+        if [[ "$2" == kiro ]]; then
+            agents="$HOME/.kiro/agents"; mkdir -p "$agents"
+            printf '{"hooks": {"agentSpawn": [{"command": "%s hook kiro"}]}}' "$0" \
+                > "$agents/${ARIZE_KIRO_AGENT:-arize-traced}.json"
+        fi
+        ;;
     uninstall) [[ "${2:-}" != --all ]] || rm -rf "$HOME/.arize/harness" ;;
     update) echo "pipx upgrade coding-harness-tracing" >&2; exit 1 ;;
 esac
 """
 
-# Answers list_installed_harnesses() with $STUB_CONFIGURED.
-STUB_TOOL_PYTHON = r"""#!/bin/bash
-echo "tool-python $*" >> "$STUB_LOG"
-[[ -z "${STUB_LIST_FAIL:-}" ]] || exit 1
-printf '%s\n' ${STUB_CONFIGURED:-}
+# Runs install.sh's `-c` snippets with the real interpreter and this checkout's packages.
+RUN_SNIPPET = r"""
+[[ "$1" == -I ]] && shift
+[[ "$1" == -c ]] || exit 1
+code="$2"; shift 2
+exec "$STUB_REAL_PY" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); exec(sys.argv.pop(1))' \
+    "$STUB_REPO" "$code" "$@"
 """
 
-STUB_VENV_PYTHON = r"""#!/bin/bash
+STUB_TOOL_PYTHON = (
+    r"""#!/bin/bash
+echo "tool-python $*" >> "$STUB_LOG"
+[[ -z "${STUB_LIST_FAIL:-}" ]] || exit 1
+"""
+    + RUN_SNIPPET
+)
+
+STUB_VENV_PYTHON = (
+    r"""#!/bin/bash
 echo "venv-python $*" >> "$STUB_LOG"
 case "$1 $2" in
-    "-c "*) printf '%s\n' ${STUB_CONFIGURED:-} ;;
+    "-c "*) """
+    + RUN_SNIPPET
+    + r""" ;;
     "-m core.setup.wipe") rm -rf "$HOME/.arize/harness" ;;
 esac
 """
+)
 
 OLD_TREE = ["pyproject.toml", ".git/HEAD", "core/__init__.py", "tracing/claude_code/skills/x/SKILL.md"]
-KEPT = ["config.json", "state/s.json", "logs/claude-code.log", "manifest.json", "claude_plugin/hooks/hooks.json"]
+KEPT = ["state/s.json", "logs/claude-code.log", "manifest.json", "claude_plugin/hooks/hooks.json"]
 
 
 class Sandbox:
@@ -100,18 +123,22 @@ class Sandbox:
     def tool_link(self) -> Path:
         return self.home / ".local" / "bin" / "arize-harness"
 
-    def run(self, *args: str, path_extra: str = "", **env: str) -> subprocess.CompletedProcess:
+    def run(
+        self, *args: str, path_extra: str = "", script: Path = INSTALL_SH, **env: str
+    ) -> subprocess.CompletedProcess:
         base = {
             "HOME": str(self.home),
             "PATH": f"{self.bin}:{path_extra + ':' if path_extra else ''}/usr/bin:/bin",
             "NO_COLOR": "1",
             "STUB_LOG": str(self.log),
             "STUB_DIR": str(self.stubs),
+            "STUB_REAL_PY": sys.executable,
+            "STUB_REPO": str(REPO),
             "TMPDIR": str(self.root),
         }
         # start_new_session drops the controlling terminal, so /dev/tty can't be opened.
         return subprocess.run(
-            ["bash", str(INSTALL_SH), *args],
+            ["bash", str(script), *args],
             capture_output=True,
             text=True,
             timeout=60,
@@ -127,12 +154,23 @@ class Sandbox:
         assert self.run("claude", "-y").returncode == 0
         self.log.write_text("")
 
-    def make_old_install(self) -> None:
+    def configure(self, *keys: str) -> None:
+        """Writes a config.json naming ``keys`` as the configured harnesses."""
+        path = self.install_dir / "config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"harnesses": {key: {"project_name": key} for key in keys}}))
+
+    @property
+    def old_hook(self) -> str:
+        return str(self.install_dir / "venv" / "bin" / "arize-hook-kiro")
+
+    def make_old_install(self, *keys: str) -> None:
         self.write(self.install_dir / "venv" / "bin" / "python", STUB_VENV_PYTHON)
         for rel in OLD_TREE + KEPT:
             p = self.install_dir / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("x")
+        self.configure(*keys)
 
     def make_pipx_install(self) -> None:
         venv = self.home / ".local" / "share" / "pipx" / "venvs" / "coding-harness-tracing"
@@ -260,9 +298,9 @@ class TestInstall:
         assert "system-wide" in result.stderr
         assert _uv_installs(box) == []
 
-    def test_copies_itself_for_later_commands(self, box):
+    def test_does_not_save_a_copy_of_itself(self, box):
         assert box.run("claude").returncode == 0
-        assert (box.install_dir / "install.sh").read_bytes() == INSTALL_SH.read_bytes()
+        assert not (box.install_dir / "install.sh").exists()
 
 
 class TestPinnedUv:
@@ -328,29 +366,29 @@ class TestWheelDir:
 
 class TestMigration:
     def test_moves_every_configured_harness_then_removes_the_old_install(self, box):
-        box.make_old_install()
-        result = box.run("claude", STUB_CONFIGURED="claude-code codex")
+        box.make_old_install("claude-code", "codex")
+        result = box.run("claude")
         assert result.returncode == 0, result.stderr
         assert _setups(box) == ["setup claude --non-interactive", "setup codex --non-interactive"]
         assert not (box.install_dir / "venv").exists()
         for rel in OLD_TREE:
             assert not (box.install_dir / rel).exists(), rel
-        for rel in KEPT:
+        for rel in KEPT + ["config.json"]:
             assert (box.install_dir / rel).exists(), rel
         assert "Skill links" in result.stdout + result.stderr
 
     @pytest.mark.parametrize("failing", ["claude", "codex"])
     def test_failed_setup_leaves_the_old_install_intact(self, box, failing):
-        box.make_old_install()
-        result = box.run("claude", STUB_CONFIGURED="claude-code codex", STUB_SETUP_FAIL=failing)
+        box.make_old_install("claude-code", "codex")
+        result = box.run("claude", STUB_SETUP_FAIL=failing)
         assert result.returncode == 1
         for rel in OLD_TREE + KEPT + ["venv/bin/python"]:
             assert (box.install_dir / rel).exists(), rel
 
     def test_copilot_keeps_the_venv_its_repo_hooks_run(self, box):
         """Copilot's hooks are per repo, so setup in the current folder can't move them."""
-        box.make_old_install()
-        result = box.run("claude", STUB_CONFIGURED="claude-code copilot")
+        box.make_old_install("claude-code", "copilot")
+        result = box.run("claude")
         assert result.returncode == 0, result.stderr
         assert _setups(box) == ["setup claude --non-interactive"]
         assert (box.install_dir / "venv" / "bin" / "python").exists()
@@ -361,9 +399,62 @@ class TestMigration:
         assert box.run("claude", STUB_LIST_FAIL="1").returncode == 1
         assert (box.install_dir / "venv" / "bin" / "python").exists()
 
-    def test_update_migrates_too(self, box):
+    def test_legacy_yaml_config_is_converted_before_listing(self, box):
+        """Without this, update lists no harnesses and deletes the venv their hooks run."""
         box.make_old_install()
-        assert box.run("update", STUB_CONFIGURED="claude-code").returncode == 0
+        (box.install_dir / "config.json").unlink()
+        (box.install_dir / "config.yaml").write_text("harnesses:\n  claude-code:\n    project_name: p\n")
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert _setups(box) == ["setup claude-code --non-interactive"]
+        assert "claude-code" in json.loads((box.install_dir / "config.json").read_text())["harnesses"]
+        assert not (box.install_dir / "venv").exists()
+
+    def test_custom_kiro_agents_are_moved_before_the_venv_goes(self, box):
+        box.make_old_install("kiro")
+        agents = box.home / ".kiro" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "custom-agent.json").write_text(json.dumps({"hooks": {"agentSpawn": [{"command": box.old_hook}]}}))
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert _setups(box) == ["setup kiro --non-interactive", "setup kiro --non-interactive"]
+        assert box.old_hook not in (agents / "custom-agent.json").read_text()
+        assert (agents / "arize-traced.json").exists()
+        assert not (box.install_dir / "venv").exists()
+
+    def test_failed_kiro_agent_setup_keeps_the_old_install(self, box):
+        box.make_old_install("claude-code")
+        agents = box.home / ".kiro" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "custom-agent.json").write_text(json.dumps({"hooks": {"agentSpawn": [{"command": box.old_hook}]}}))
+        result = box.run("update", STUB_SETUP_FAIL="kiro")
+        assert result.returncode == 1
+        assert "kiro:custom-agent" in result.stderr
+        assert (box.install_dir / "venv" / "bin" / "python").exists()
+
+    def test_hooks_still_on_the_venv_keep_it(self, box):
+        """Cursor hooks with no config entry: setup can't know to move them."""
+        box.make_old_install("claude-code")
+        hooks = box.home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        hooks.write_text(json.dumps({"hooks": {"stop": [{"command": box.old_hook.replace("kiro", "cursor")}]}}))
+        result = box.run("claude")
+        assert result.returncode == 0, result.stderr
+        assert (box.install_dir / "venv" / "bin" / "python").exists()
+        assert str(hooks) in result.stdout + result.stderr
+
+    def test_running_the_old_saved_copy_names_what_to_use_instead(self, box):
+        box.make_old_install("claude-code")
+        saved = box.install_dir / "install.sh"
+        saved.write_bytes(INSTALL_SH.read_bytes())
+        result = box.run("update", script=saved)
+        assert result.returncode == 0, result.stderr
+        assert not saved.exists()
+        assert "arize-harness status" in result.stdout + result.stderr
+
+    def test_update_migrates_too(self, box):
+        box.make_old_install("claude-code")
+        assert box.run("update").returncode == 0
         assert _setups(box) == ["setup claude-code --non-interactive"]
         assert not (box.install_dir / "venv").exists()
 
@@ -410,8 +501,8 @@ class TestUninstall:
         assert not box.install_dir.exists()
 
     def test_old_install_full_wipe_uninstalls_each_harness_first(self, box):
-        box.make_old_install()
-        assert box.run("uninstall", STUB_CONFIGURED="claude-code codex").returncode == 0
+        box.make_old_install("claude-code", "codex")
+        assert box.run("uninstall").returncode == 0
         venv_calls = [c for c in box.calls() if c.startswith("venv-python -m")]
         assert venv_calls == [
             "venv-python -m tracing.claude_code.install uninstall",
@@ -430,7 +521,8 @@ class TestUninstall:
 class TestUpdate:
     def test_upgrades_then_sets_up_every_configured_harness(self, box):
         box.install_uv_tool()
-        assert box.run("update", STUB_CONFIGURED="claude-code cursor copilot").returncode == 0
+        box.configure("claude-code", "cursor", "copilot")
+        assert box.run("update").returncode == 0
         assert "uv tool upgrade coding-harness-tracing" in box.calls()
         assert _uv_installs(box) == []
         assert _setups(box) == ["setup claude-code --non-interactive", "setup cursor --non-interactive"]

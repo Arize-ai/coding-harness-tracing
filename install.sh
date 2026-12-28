@@ -284,10 +284,23 @@ setup_flags() {
     return 0
 }
 
-# Prints the config keys of the configured harnesses; fails if they can't be read.
+# Prints the config keys of the configured harnesses, converting a legacy config.yaml first.
 configured_harnesses() {
-    "$(tool_dir)/${PACKAGE}/bin/python" -I -c \
-        'from core.setup import list_installed_harnesses as L; print("\n".join(L()))'
+    "$(tool_dir)/${PACKAGE}/bin/python" -I -c '
+from core.config import migrate_yaml_config
+from core.setup import list_installed_harnesses
+migrate_yaml_config()
+print("\n".join(list_installed_harnesses()))'
+}
+
+# Prints each hook file, Copilot's per-repo ones aside, that still runs the old venv.
+old_hook_files() {
+    "$(tool_dir)/${PACKAGE}/bin/python" -I -c '
+from core.setup import is_old_venv_hook
+from core.setup.status import _REGISTRATION, registration_values
+files = {str(f) for h in _REGISTRATION if h != "copilot"
+         for f, values in registration_values(h) if any(is_old_venv_hook(v) for v in values or [])}
+print("\n".join(sorted(files)))'
 }
 
 # Re-runs setup for each harness in $1 except $2; prints the ones that failed.
@@ -303,44 +316,62 @@ reregister() {
     echo "$failed"
 }
 
+# Re-runs Kiro setup for each agent file in $1, since setup alone moves only the default agent.
+reregister_kiro_agents() {
+    local file name failed=""
+    while IFS= read -r file; do
+        [[ "$file" == */.kiro/agents/*.json ]] || continue
+        name=$(basename "$file" .json)
+        info "Re-registering kiro agent ${name}..." >&2
+        ARIZE_KIRO_AGENT="$name" ARIZE_KIRO_SET_DEFAULT=false ARIZE_KEEP_SAVED_BACKEND=1 \
+            run_with_tty "$AH" setup kiro --non-interactive >&2 || failed="${failed} kiro:${name}"
+    done <<< "$1"
+    echo "$failed"
+}
+
 # Removes the old venv and source tree; config, state, logs, manifest and plugin folder stay.
 remove_old_install() {
     local name
     if compgen -G "${INSTALL_DIR}/tracing/*/skills" >/dev/null; then
         warn "Skill links older installs made into ${INSTALL_DIR}/tracing will stop working; re-run setup with --with-skills where you used them."
     fi
+    local had_script=""
+    [[ -f "${INSTALL_DIR}/install.sh" ]] && had_script=1
     for name in "${OLD_TREE_NAMES[@]}"; do
         rm -rf "${INSTALL_DIR:?}/${name}"
     done
     rm -rf "${INSTALL_DIR}"/*.egg-info
     info "Removed the old venv install from ${INSTALL_DIR}"
+    if [[ -n "$had_script" ]]; then
+        info "${INSTALL_DIR}/install.sh went with it: use arize-harness status and uninstall, and the curl command for update."
+    fi
 }
 
 # Moves an old install over once setup has run from the uv tool: every other
 # configured harness is re-registered first, so none is left on the old venv.
 migrate_old_install() {
     old_install_present || return 0
-    local keys failed
+    local keys failed old
     keys=$(configured_harnesses) || { err "Kept the old install in ${INSTALL_DIR}: could not list its harnesses."; exit 1; }
     failed=$(reregister "$keys" "$1" --non-interactive)
+    old=$(old_hook_files) || { err "Kept the old install in ${INSTALL_DIR}: could not check which hooks still run it."; exit 1; }
+    if [[ -z "$failed" && -n "$old" ]]; then
+        failed=$(reregister_kiro_agents "$old")
+        old=$(old_hook_files) || { err "Kept the old install in ${INSTALL_DIR}: could not check which hooks still run it."; exit 1; }
+    fi
     if [[ -n "$failed" ]]; then
         err "Kept the old install in ${INSTALL_DIR}: re-registering${failed} failed. Fix that, then run install.sh update."
         exit 1
+    fi
+    if [[ -n "$old" ]]; then
+        warn "Kept the old venv: hooks in $(echo $old) still run it. Run \`${AH} setup <harness>\` for each, then run install.sh update."
+        return 0
     fi
     if [[ " $(echo $keys) " == *" copilot "* && -d "$VENV_DIR" ]]; then
         warn "Kept the old venv: Copilot hooks in each repo still run it. Run \`${AH} setup copilot\` in each of those repos, delete ${VENV_DIR}, then run install.sh update."
         return 0
     fi
     remove_old_install
-}
-
-# Keeps a copy at INSTALL_DIR/install.sh for status, update and uninstall.
-place_self() {
-    local self="${BASH_SOURCE[0]:-}"
-    [[ -n "$self" && -f "$self" ]] || return 0
-    mkdir -p "$INSTALL_DIR"
-    [[ "$self" -ef "${INSTALL_DIR}/install.sh" ]] && return 0
-    cp "$self" "${INSTALL_DIR}/install.sh" && chmod +x "${INSTALL_DIR}/install.sh"
 }
 
 install_harness() {
@@ -357,7 +388,6 @@ install_harness() {
     run_with_tty "$AH" setup "$cmd" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} $flags \
         || { err "arize-harness setup ${cmd} failed"; exit 1; }
     migrate_old_install "$(config_key "$cmd")"
-    place_self
 }
 
 # -- status / uninstall / update ----------------------------------------------
@@ -451,7 +481,6 @@ cmd_update() {
         failed=$(reregister "$keys" "" $flags)
         [[ -z "$failed" ]] || warn "Re-registering${failed} failed"
     fi
-    place_self
     info "Update complete."
 }
 
