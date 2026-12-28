@@ -655,7 +655,7 @@ class TestCodexForeignNotify:
         assert "Codex runs one notify program" in result.stderr
         assert "Setup complete!" not in result.stdout + result.stderr
         assert "Codex tracing installed" not in result.stdout
-        assert (home / ".codex" / "arize-env.sh").is_file()
+        assert (home / ".arize" / "harness" / "settings" / "codex.json").is_file()
         assert tomllib.loads(config.read_text())["notify"] == ["notify-send", "codex"]
         status = _harness_cli(home, link, "status", "--json")
         assert status.returncode == 2

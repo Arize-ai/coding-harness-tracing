@@ -412,7 +412,7 @@ def _dispatch(event: str, input_json: dict) -> None:
     gen_id = input_json.get("generation_id", "")
 
     # Early exit: tracing disabled
-    if not env.trace_enabled:
+    if not env.trace_enabled(SERVICE_NAME):
         return
 
     trace_id = _trace_id_from_event(gen_id, conversation_id)

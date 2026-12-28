@@ -127,7 +127,7 @@ Then proceed to [Configure Codex](#configure-codex).
 
 This section configures:
 1. **Backend config** at `~/.arize/harness/config.json`
-2. **Environment variables** in `~/.codex/arize-env.sh`
+2. **Environment variables** in the `env` block of `~/.arize/harness/settings/codex.json`
 3. **Hook entries** in `~/.codex/config.toml` (real Codex hooks + `notify` token-usage backstop)
 4. **Trust prompt** inside Codex (`/hooks`) — required before non-managed hooks fire
 
@@ -191,16 +191,13 @@ If no config exists yet, create it:
 
 ### Step 2: Write the environment file (optional)
 
-Environment variables are optional overrides — all backend credentials are in `~/.arize/harness/config.json`. If the user needs env-var overrides, create `~/.codex/arize-env.sh`:
+Environment variables are optional overrides — all backend credentials are in `~/.arize/harness/config.json`. If the user needs env-var overrides, merge them into the `env` block of `~/.arize/harness/settings/codex.json` (create it if missing):
 
-```bash
-cat > ~/.codex/arize-env.sh << 'EOF'
-export ARIZE_TRACE_ENABLED=true
-EOF
-chmod 600 ~/.codex/arize-env.sh
+```json
+{"env": {"ARIZE_TRACE_ENABLED": "true"}}
 ```
 
-If the user wants to associate spans with a user ID, add `export ARIZE_USER_ID="<user-id>"`.
+If the user wants to associate spans with a user ID, add `"ARIZE_USER_ID": "<user-id>"`. Values must be strings.
 
 ### Step 3: Add the hook entries to config.toml
 
@@ -235,7 +232,7 @@ Visually confirm the `notify` line is at the top level and runs `arize-harness h
 
 2. **Check env file:**
 ```bash
-source ~/.codex/arize-env.sh && echo "ARIZE_TRACE_ENABLED=$ARIZE_TRACE_ENABLED"
+cat ~/.arize/harness/settings/codex.json
 ```
 
 3. **Check the hooks are trusted inside Codex:**
@@ -255,14 +252,14 @@ Should print: `[arize] DRY RUN:` followed by the span name.
 ### Confirm
 
 Tell the user:
-- Configuration saved to `~/.codex/config.toml`, `~/.codex/arize-env.sh`, and `~/.arize/harness/config.json`
+- Configuration saved to `~/.codex/config.toml`, `~/.arize/harness/settings/codex.json`, and `~/.arize/harness/config.json`
 - Spans are sent directly to the backend from the `Stop` hook
 - The real Codex hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`) build rich span trees with TOOL children per tool call
 - The `notify` hook is now a token-usage backstop — it writes exact token counts into the per-thread state file so they appear on the parent LLM span
 - Until the user approves the hooks via `/hooks` inside Codex, only the `notify`-based fallback runs (single flat LLM span per turn)
 - Mention `ARIZE_DRY_RUN=true` to test without sending data
 - Mention `ARIZE_VERBOSE=true` and `ARIZE_TRACE_DEBUG=true` for debug output
-- Logs: `~/.arize/harness/logs/codex.log` (errors always; routine activity requires `ARIZE_VERBOSE=true` in `~/.codex/arize-env.sh` or the shell)
+- Logs: `~/.arize/harness/logs/codex.log` (errors always; routine activity requires `ARIZE_VERBOSE=true` in `~/.arize/harness/settings/codex.json` or the shell)
 
 ### Environment Variables Reference
 
@@ -290,15 +287,15 @@ Common issues and fixes:
 
 | Problem | Fix |
 |---------|-----|
-| Traces not appearing | Check `ARIZE_TRACE_ENABLED` is `true` in `~/.codex/arize-env.sh` |
+| Traces not appearing | Check `ARIZE_TRACE_ENABLED` is `"true"` in `~/.arize/harness/settings/codex.json` (`arize-harness status` shows it) |
 | Hooks not firing | Run `codex` → `/hooks` and confirm the `arize-harness hook codex` entries are trusted. If they aren't listed at all, re-run the installer. |
 | `notify` hook not firing | Verify `notify` line in `~/.codex/config.toml` points to correct path |
 | Phoenix unreachable | Verify Phoenix is running: `curl -sf <endpoint>/v1/traces` |
 | No output in terminal | Hooks run in background; check `~/.arize/harness/logs/codex.log` |
 | Want to test without sending | Set `ARIZE_DRY_RUN=true` in env or `export ARIZE_DRY_RUN=true` |
 | Want verbose logging | Set `ARIZE_VERBOSE=true` in env or `export ARIZE_VERBOSE=true` |
-| Wrong project name | Check `harnesses.codex.project_name` in `~/.arize/harness/config.json`. For a runtime override, set `ARIZE_PROJECT_NAME` for AX or `PHOENIX_PROJECT` for Phoenix in `~/.codex/arize-env.sh`. |
+| Wrong project name | Check `harnesses.codex.project_name` in `~/.arize/harness/config.json`. For a runtime override, set `ARIZE_PROJECT_NAME` for AX or `PHOENIX_PROJECT` for Phoenix in `~/.arize/harness/settings/codex.json`. |
 | Existing `notify` hook | Codex supports only one `notify` — create a wrapper script that calls both |
 | Stale state files | Run: `rm -rf ~/.arize/harness/state/codex/state_*.json ~/.arize/harness/state/codex/spans_*.jsonl` |
 | Flat spans only (no children) | The real hooks haven't been trusted yet. Run `codex` → `/hooks` and approve the `arize-harness hook codex` entries. |
-| User ID not appearing on spans | Set `ARIZE_USER_ID` in `~/.codex/arize-env.sh` or export before running Codex |
+| User ID not appearing on spans | Set `ARIZE_USER_ID` in `~/.arize/harness/settings/codex.json` or export before running Codex |

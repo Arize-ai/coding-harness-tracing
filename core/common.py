@@ -13,13 +13,17 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, Optional, TextIO
+from typing import IO, TYPE_CHECKING, Iterable, Literal, Optional, TextIO, TypedDict
 
 from core.otlp_proto import otlp_json_to_protobuf
+
+if TYPE_CHECKING:
+    from core.config import ReadState
 
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
@@ -32,9 +36,12 @@ class _Env:
     Property reads are live (not cached) so tests can monkeypatch os.environ.
     """
 
-    @property
-    def trace_enabled(self) -> bool:
-        return os.environ.get("ARIZE_TRACE_ENABLED", "true").lower() == "true"
+    def trace_enabled(self, harness: str) -> bool:
+        """See resolve_trace()."""
+        setting = resolve_trace(harness)
+        if setting["source"] == "unreadable":
+            error(f"Cannot read tracing settings for {harness}: {setting['path']}")
+        return setting["enabled"]
 
     @property
     def project_name(self) -> str:
@@ -143,7 +150,7 @@ class _Env:
 
     @functools.cached_property
     def _top_level_config(self) -> dict:
-        """The config file in effect (user, else system), as a mapping. Loaded once per process."""
+        """The config file in effect (system, else user), as a mapping. Loaded once per process."""
         try:
             from core.config import load_effective_config
 
@@ -254,8 +261,345 @@ class _Env:
     def log_tool_content(self) -> bool:
         return self._resolve_log_flag("ARIZE_LOG_TOOL_CONTENT", "tool_content", True)
 
+    @property
+    def log_skill_details(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_DETAILS", "skill_details", False)
+
+    @property
+    def log_skill_names(self) -> bool:
+        return self._resolve_log_flag("ARIZE_LOG_SKILL_NAMES", "skill_names", False)
+
 
 env = _Env()
+
+
+class TraceSetting(TypedDict):
+    enabled: bool
+    source: Literal["file", "env", "default", "unreadable"]
+    path: str
+
+
+def _claude_settings_file() -> Path:
+    from tracing.claude_code.constants import SETTINGS_FILE
+
+    return SETTINGS_FILE
+
+
+def _codex_env_file() -> Path:
+    from tracing.codex.constants import get_codex_home
+
+    return get_codex_home() / "arize-env.sh"
+
+
+def trace_settings_path(harness: str) -> Path:
+    """settings/<harness>.json."""
+    from core import constants
+
+    return constants.SETTINGS_DIR / f"{harness}.json"
+
+
+def harness_env(harness: str, migrate: bool = True) -> "tuple[Optional[dict], ReadState, Path]":
+    """The ``env`` block of settings/<harness>.json, after migrating legacy env vars when *migrate*.
+
+    Returns (block, state, path). Until settings/<harness>.json exists, Claude Code's settings.json
+    and Codex's arize-env.sh are still read. A block that isn't an object of strings is unreadable.
+    """
+    from core.config import READ_MISSING, READ_OK, READ_UNREADABLE, json_field, read_json_file
+
+    if migrate:
+        migrate_legacy_env(harness)
+        seed_trace_setting(harness)
+    path = trace_settings_path(harness)
+    data, state = read_json_file(path)
+    if state == READ_MISSING:
+        legacy, legacy_path = _legacy_env(harness)
+        if legacy and legacy_path:
+            return legacy, READ_OK, legacy_path
+    if state == READ_OK:
+        data, state = json_field(data, "env")
+    if state != READ_OK:
+        return None, state, path
+    if not _is_env_block(data):
+        return None, READ_UNREADABLE, path
+    return data, READ_OK, path
+
+
+def _is_env_block(data: object) -> bool:
+    return isinstance(data, dict) and all(isinstance(v, str) for v in data.values())
+
+
+def _legacy_env(harness: str) -> "tuple[dict, Optional[Path]]":
+    try:
+        if harness == "codex":
+            return _legacy_codex_env(), _codex_env_file()
+        if harness == "claude-code":
+            return _legacy_claude_env()[0], _claude_settings_file()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return {}, None
+
+
+def apply_harness_env(harness: str) -> None:
+    """Copy the ``env`` block of settings/<harness>.json into os.environ, overriding it."""
+    block, _, _ = harness_env(harness)
+    if block:
+        os.environ.update(block)
+
+
+def resolve_trace(harness: str, migrate: bool = True) -> TraceSetting:
+    """settings/<harness>.json ``env.ARIZE_TRACE_ENABLED`` > ARIZE_TRACE_ENABLED env var > on.
+
+    A settings file that exists but can't be read is off. Pass ``migrate=False`` to only read.
+    """
+    block, state, path = harness_env(harness, migrate=migrate)
+    if block is not None and "ARIZE_TRACE_ENABLED" in block:
+        return TraceSetting(enabled=block["ARIZE_TRACE_ENABLED"].lower() == "true", source="file", path=str(path))
+    if state == "unreadable":
+        return TraceSetting(enabled=False, source="unreadable", path=str(path))
+    path = trace_settings_path(harness)
+    raw = os.environ.get("ARIZE_TRACE_ENABLED")
+    if raw is not None:
+        return TraceSetting(enabled=raw.lower() == "true", source="env", path=str(path))
+    return TraceSetting(enabled=True, source="default", path=str(path))
+
+
+def update_harness_env(
+    harness: str, values: Optional[dict] = None, defaults: Optional[dict] = None, remove: tuple = ()
+) -> Path:
+    """Write settings/<harness>.json: set *values*, add *defaults* only for missing keys, drop *remove*.
+
+    Raises ValueError when the existing file can't be read, so a user's setting is never clobbered.
+    """
+    path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data = _load_trace_settings_for_update(harness, path)
+        if harness == "claude-code":
+            moved, settings = _legacy_claude_env()
+            if moved and path.exists():
+                _drop_legacy_claude_env(settings, moved)
+        block = data.setdefault("env", {})
+        block.update(values or {})
+        for key in remove:
+            block.pop(key, None)
+        for key, value in (defaults or {}).items():
+            block.setdefault(key, value)
+        _write_trace_settings(path, data)
+    return path
+
+
+def _trace_settings_lock(path: Path) -> "FileLock":
+    return FileLock(path.with_suffix(".lock"), break_on_timeout=False)
+
+
+def _load_trace_settings_for_update(harness: str, path: Path) -> dict:
+    from core.config import READ_MISSING, READ_OK, read_json_file
+
+    # Carry over older Claude Code and Codex settings before the write makes
+    # this file authoritative.
+    migrate_legacy_env(harness)
+    data, state = read_json_file(path)
+    if state == READ_MISSING:
+        legacy, _ = _legacy_env(harness)
+        return {"env": legacy}
+    if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+        raise ValueError(f"Cannot read {path}")
+    return data
+
+
+def _write_trace_settings(path: Path, data: dict) -> None:
+    from core.config import holds_text
+
+    text = json.dumps(data, indent=2) + "\n"
+    if holds_text(path, text, encoding="utf-8"):
+        _owner_only(path)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temp_path, path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+
+def set_harness_tracing(harness: str, enabled: bool) -> None:
+    """Commit the configured value and the span export cutoff in one file replacement."""
+    path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data = _load_trace_settings_for_update(harness, path)
+        block = data.setdefault("env", {})
+        # A missing key still has an effective value from the environment or
+        # the enabled default. Compare against that value to detect a change.
+        previous = block.get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
+        block["ARIZE_TRACE_ENABLED"] = "true" if enabled else "false"
+        # An invalid cutoff makes every export fail, so replace it even when the
+        # switch does not change. Otherwise this command reports success and
+        # leaves tracing broken.
+        if previous != enabled or not _is_export_boundary(data.get("trace_export_after_ns", 0)):
+            # When tracing resumes, a hook can read old activity from a transcript.
+            # This cutoff blocks spans that started before tracing resumed.
+            data["trace_export_after_ns"] = time.time_ns()
+        _write_trace_settings(path, data)
+
+
+def _owner_only(path: Path) -> None:
+    # The env block can hold API keys.
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def remove_harness_env(harness: str) -> None:
+    """Clear managed tracing settings while preserving unrelated entries."""
+    from core.config import READ_OK, read_json_file
+
+    path = trace_settings_path(harness)
+    with _trace_settings_lock(path):
+        data, state = read_json_file(path)
+        if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+            return
+
+        block = data.get("env", {})
+        managed_keys = ("ARIZE_TRACE_ENABLED", "ARIZE_USER_ID") if harness == "codex" else ("ARIZE_TRACE_ENABLED",)
+        if not any(key in block for key in managed_keys) and "trace_export_after_ns" not in data:
+            return
+
+        for key in managed_keys:
+            block.pop(key, None)
+        if not block:
+            data.pop("env", None)
+        data.pop("trace_export_after_ns", None)
+        if data:
+            _write_trace_settings(path, data)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def _create_once(path: Path, text: str) -> bool:
+    """Create *path* with *text*, atomically; never replaces an existing file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        _owner_only(tmp)
+        # link() fails if the file appeared meanwhile, and readers never see a partial file.
+        os.link(tmp, path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _parse_env_lines(text: str) -> dict:
+    """``KEY=VALUE`` / ``export KEY=VALUE`` lines, as arize-env.sh was always read (no shell expansion)."""
+    found = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        key, sep, value = line.partition("=")
+        if sep and key.strip():
+            found[key.strip()] = value.strip().strip("\"'")
+    return found
+
+
+def _legacy_codex_env() -> dict:
+    """Keys in arize-env.sh; empty when it's missing or unreadable."""
+    try:
+        return _parse_env_lines(_codex_env_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _legacy_claude_env() -> tuple[dict, dict]:
+    """Arize keys in the ``env`` block of ~/.claude/settings.json, and the parsed file."""
+    from core.config import read_json_file
+    from tracing.claude_code.constants import ARIZE_ENV_KEYS
+
+    data, _ = read_json_file(_claude_settings_file())
+    block = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return {}, {}
+    moved = {k: v for k, v in block.items() if (k in ARIZE_ENV_KEYS or k.startswith("ARIZE_")) and isinstance(v, str)}
+    return moved, data
+
+
+def _drop_legacy_claude_env(data: dict, moved: dict) -> None:
+    from core.config import write_text_if_changed
+
+    block = data["env"]
+    for key in moved:
+        block.pop(key, None)
+    if not block:
+        del data["env"]
+    write_text_if_changed(_claude_settings_file(), json.dumps(data, indent=2) + "\n")
+
+
+def _drop_legacy_codex_env(path: Path, text: str) -> None:
+    rest = [
+        ln for ln in text.splitlines() if ln.strip() and not _parse_env_lines(ln) and not ln.strip().startswith("#")
+    ]
+    if rest:
+        path.write_text("\n".join(rest) + "\n", encoding="utf-8")
+    else:
+        path.unlink()
+
+
+LEGACY_ENV_HARNESSES = frozenset({"claude-code", "codex"})
+
+
+def initial_trace_value() -> str:
+    """ARIZE_TRACE_ENABLED from the environment, else ``"true"``."""
+    return os.environ.get("ARIZE_TRACE_ENABLED", "true")
+
+
+def seed_trace_setting(harness: str) -> bool:
+    """Create a missing settings/<harness>.json with ARIZE_TRACE_ENABLED from initial_trace_value().
+
+    Claude Code and Codex get theirs from migrate_legacy_env() instead. Returns whether it created
+    the file; never raises.
+    """
+    if harness in LEGACY_ENV_HARNESSES:
+        return False
+    path = trace_settings_path(harness)
+    if path.exists():
+        return False
+    return _create_once(path, json.dumps({"env": {"ARIZE_TRACE_ENABLED": initial_trace_value()}}, indent=2) + "\n")
+
+
+def migrate_legacy_env(harness: str) -> bool:
+    """Move Claude Code's or Codex's old Arize env vars into a new settings/<harness>.json.
+
+    No-op when that file exists or there's nothing to move. Returns whether it migrated; never raises.
+    """
+    if harness not in LEGACY_ENV_HARNESSES:
+        return False
+    path = trace_settings_path(harness)
+    try:
+        if path.exists():
+            return False
+        if harness == "claude-code":
+            moved, data = _legacy_claude_env()
+        else:
+            legacy = _codex_env_file()
+            text = legacy.read_text(encoding="utf-8") if legacy.is_file() else ""
+            moved = _parse_env_lines(text)
+        if not moved or not _create_once(path, json.dumps({"env": moved}, indent=2) + "\n"):
+            return False
+        # settings.json is left for setup: Claude Code may be writing it during a session.
+        if harness == "codex":
+            _drop_legacy_codex_env(legacy, text)
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def redact_content(allowed: bool, content: str) -> str:
@@ -268,6 +612,65 @@ def redact_content(allowed: bool, content: str) -> str:
     if allowed:
         return text
     return f"<redacted ({len(text)} chars)>"
+
+
+# harness -> (skill tool name, input key holding the skill name). Only harnesses
+# whose skill calls were confirmed from real sessions; others keep tool flags.
+_SKILL_TOOLS: dict[str, tuple[str, str]] = {
+    "claude-code": ("Skill", "skill"),
+    "opencode": ("skill", "name"),
+    "gemini": ("activate_skill", "name"),
+}
+
+
+def is_skill_tool(harness: str, tool_name: Optional[str]) -> bool:
+    """Return True if tool_name is this harness's skill tool, whatever its input."""
+    entry = _SKILL_TOOLS.get(harness)
+    return entry is not None and tool_name == entry[0]
+
+
+def _parse_tool_input(tool_input: object) -> object:
+    if isinstance(tool_input, str):
+        try:
+            return json.loads(tool_input)
+        except ValueError:
+            return None
+    return tool_input
+
+
+def skill_name_of(harness: str, tool_name: Optional[str], tool_input: object) -> Optional[str]:
+    """Return the skill name if this tool call invokes a skill, else None. Accepts a dict or JSON string input."""
+    if not is_skill_tool(harness, tool_name):
+        return None
+    parsed = _parse_tool_input(tool_input)
+    if not isinstance(parsed, dict):
+        return None
+    name = parsed.get(_SKILL_TOOLS[harness][1])
+    return name if isinstance(name, str) and name else None
+
+
+def exported_skill_name(skill_name: Optional[str]) -> Optional[str]:
+    """Return the skill.name value to send: the name, or a redaction marker when names are off."""
+    if not skill_name:
+        return None
+    return redact_content(env.log_skill_names, skill_name)
+
+
+def redact_skill_name(harness: str, tool_input: object) -> object:
+    """Return tool_input with the skill-name value redacted, keeping its type (dict or JSON string)."""
+    parsed = _parse_tool_input(tool_input)
+    key = _SKILL_TOOLS[harness][1]
+    if not isinstance(parsed, dict) or not isinstance(parsed.get(key), str):
+        return tool_input
+    redacted = {**parsed, key: redact_content(False, parsed[key])}
+    return json.dumps(redacted) if isinstance(tool_input, str) else redacted
+
+
+def scrub_skill_name(text: str, skill_name: Optional[str]) -> str:
+    """Redact the skill name inside a short description string."""
+    if not skill_name or not text:
+        return text
+    return text.replace(skill_name, redact_content(False, skill_name))
 
 
 # ---------------------------------------------------------------------------
@@ -486,8 +889,8 @@ def resolve_backend(span_dict: dict) -> dict:
     """Resolve backend config for a span payload.
 
     Precedence per field: env var > harnesses.<service_name> > top-level keys
-    of the config file in effect (~/.arize/harness/config.json, else the
-    macOS system config) > defaults. Used so marketplace-installed
+    of the config file in effect (macOS system config, else
+    ~/.arize/harness/config.json) > defaults. Used so marketplace-installed
     plugins (which skip the interactive wizard) can supply credentials
     purely via the runtime env block in ~/.claude/settings.json.
 
@@ -511,16 +914,7 @@ def resolve_backend(span_dict: dict) -> dict:
     """
     _none = {"target": "none", "project_name": ""}
 
-    # Extract service.name from span resource attributes
-    service_name = ""
-    for rs in span_dict.get("resourceSpans", []):
-        for attr in rs.get("resource", {}).get("attributes", []):
-            if attr.get("key") == "service.name":
-                service_name = attr.get("value", {}).get("stringValue", "")
-                break
-        if service_name:
-            break
-
+    service_name = _span_service_name(span_dict)
     if not service_name:
         error("No service.name attribute found on span — cannot resolve harness config.")
         return _none
@@ -530,7 +924,12 @@ def resolve_backend(span_dict: dict) -> dict:
         from core.config import load_effective_config
 
         cfg = load_effective_config()
-    except Exception:
+    except Exception as e:
+        from core.config import SYSTEM_CONFIG_FILE, effective_config_path
+
+        if effective_config_path() == str(SYSTEM_CONFIG_FILE):
+            error(f"Cannot read managed tracing configuration: {e}")
+            return _none
         cfg = {}
 
     harness_cfg = harness_settings(cfg, service_name)
@@ -681,6 +1080,71 @@ def _extract_span_name(span_dict: dict) -> str:
         return "unknown"
 
 
+def _span_service_name(span_dict: dict) -> str:
+    for resource in span_dict.get("resourceSpans", []):
+        for attr in resource.get("resource", {}).get("attributes", []):
+            if attr.get("key") == "service.name":
+                name = attr.get("value", {}).get("stringValue", "")
+                if name:
+                    return name
+    return ""
+
+
+def _is_export_boundary(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _trace_export_settings(harness: str) -> tuple[bool, int]:
+    """Read the switch and export boundary together, or raise on invalid settings."""
+    from core.config import READ_MISSING, READ_OK, read_json_file
+
+    path = trace_settings_path(harness)
+    data, state = read_json_file(path)
+    if state == READ_MISSING:
+        return True, 0
+    if state != READ_OK or not isinstance(data, dict) or not _is_env_block(data.get("env", {})):
+        raise ValueError(f"Cannot read tracing settings for {harness}: {path}")
+    boundary = data.get("trace_export_after_ns", 0)
+    if not _is_export_boundary(boundary):
+        raise ValueError(f"Invalid trace export boundary for {harness}: {path}")
+    enabled = data.get("env", {}).get("ARIZE_TRACE_ENABLED", initial_trace_value()).lower() == "true"
+    return enabled, boundary
+
+
+def trace_export_boundary(harness: str) -> int:
+    """Return the earliest eligible span start in Unix nanoseconds, or zero when unset."""
+    return _trace_export_settings(harness)[1]
+
+
+def _trace_export_allowed(span_dict: dict) -> bool:
+    from core.constants import HARNESSES
+
+    name = _span_service_name(span_dict)
+    if name not in HARNESSES:
+        return True
+    try:
+        enabled, boundary = _trace_export_settings(name)
+    except ValueError as e:
+        error(str(e))
+        return False
+    if not enabled:
+        return False
+    if not boundary:
+        return True
+
+    # Check each span once and stop at the first ineligible one. Reject the
+    # entire payload so no child span is sent without its parent.
+    try:
+        return all(
+            int(span["startTimeUnixNano"]) >= boundary
+            for resource in span_dict["resourceSpans"]
+            for scope in resource["scopeSpans"]
+            for span in scope["spans"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def send_span(span_dict: dict) -> bool:
     """Send a span payload directly to the configured backend.
 
@@ -693,6 +1157,8 @@ def send_span(span_dict: dict) -> bool:
     Never raises. Returns True on success, False on failure.
     """
     try:
+        if not _trace_export_allowed(span_dict):
+            return True  # A deliberate discard should not be retried.
         if env.dry_run:
             log(f"[dry-run] would send span: {_extract_span_name(span_dict)}")
             return True
@@ -806,7 +1272,7 @@ class FileLock:
             self._release_mkdir()
 
     def _acquire_fcntl(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -823,7 +1289,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return
                 time.sleep(0.1)
@@ -841,7 +1307,7 @@ class FileLock:
             self._fd = None
 
     def _acquire_msvcrt(self) -> None:
-        self._fd = open(self.lock_path, "w")
+        self._fd = open(self.lock_path, "a")
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -857,7 +1323,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    self._fd = open(self.lock_path, "w")
+                    self._fd = open(self.lock_path, "a")
                     msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                     return
                 time.sleep(0.1)
@@ -971,6 +1437,24 @@ class StateManager:
                 self._write(data)
         except Exception as e:
             error(f"set_state failed for key={key}: {e}")
+
+    def get_all(self) -> dict:
+        """Return a copy of the whole state in one read. Doesn't lock, like get()."""
+        return dict(self._read_safe())
+
+    def update(self, values: "dict[str, str]", remove: Iterable[str] = ()) -> None:
+        """Set *values* and remove *remove* keys in one locked read-modify-write."""
+        if self.state_file is None:
+            return
+        try:
+            with self._lock():
+                data = self._read_safe()
+                for key in remove:
+                    data.pop(key, None)
+                data.update({key: str(value) for key, value in values.items()})
+                self._write(data)
+        except Exception as e:
+            error(f"update_state failed: {e}")
 
     def delete(self, key: str) -> None:
         """Remove a key. No-op if missing. Acquires lock."""

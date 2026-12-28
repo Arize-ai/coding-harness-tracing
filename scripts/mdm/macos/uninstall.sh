@@ -30,6 +30,39 @@ BIN_DIR="$SYSTEM_ROOT/usr/local/bin"
 HARNESS_BIN="$BIN_DIR/arize-harness"
 }
 
+LAUNCH_AGENT_LABEL="com.arize.harness"
+LAUNCH_AGENT="$SYSTEM_ROOT/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+LAUNCHCTL="${ARIZE_MDM_LAUNCHCTL:-/bin/launchctl}"
+
+# List only existing GUI domains. No account home or employee mapping is needed.
+gui_sessions() {
+    local accounts name uid
+    accounts="$(dscl . -list /Users UniqueID)" || return 1
+    while read -r name uid; do
+        case "$name" in _* | "") continue ;; esac
+        case "$uid" in *[!0-9]* | "") continue ;; esac
+        [ "$uid" -ge 501 ] || continue
+        "$LAUNCHCTL" print "gui/$uid" >/dev/null 2>&1 && printf '%s\n' "$uid"
+    done <<EOF_ACCOUNTS
+$accounts
+EOF_ACCOUNTS
+    return 0
+}
+
+stop_launch_agent() {
+    local sessions uid
+    rm -f "$LAUNCH_AGENT" || return 1
+    sessions="$(gui_sessions)" || return 1
+    while read -r uid; do
+        [ -n "$uid" ] || continue
+        if "$LAUNCHCTL" print "gui/$uid/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1; then
+            "$LAUNCHCTL" bootout "gui/$uid/$LAUNCH_AGENT_LABEL" || return 1
+        fi
+    done <<EOF_SESSIONS
+$sessions
+EOF_SESSIONS
+}
+
 log() { echo "arize-mdm: $*"; }
 fail() { log "error: $2" >&2; exit "$1"; }
 
@@ -121,6 +154,7 @@ main() {
     preflight
     FAILED=0
     FAILED_USERS=""
+    stop_launch_agent || fail 1 "cannot stop the LaunchAgent; kept shared configuration and runtime"
     uninstall_users
     # The system config lists the harnesses a re-run must retry, so it goes with the install.
     if [ -n "$FAILED_USERS" ] && [ "$FORCE" != 1 ]; then

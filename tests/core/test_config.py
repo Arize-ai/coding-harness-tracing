@@ -426,6 +426,36 @@ class TestParseYamlConfig:
 
 
 class TestMigrateYamlConfig:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("{}\n", {}),
+            ("harnesses: {}\n", {"harnesses": {}}),
+            ("harnesses:\n  claude-code: {}\n", {"harnesses": {"claude-code": {}}}),
+        ],
+    )
+    def test_empty_mappings_from_legacy_writer_are_preserved(self, tmp_path, text, expected):
+        yaml_path = tmp_path / "config.yaml"
+        json_path = tmp_path / "config.json"
+        yaml_path.write_text(text)
+        assert migrate_yaml_config(yaml_path, json_path) is True
+        assert json.loads(json_path.read_text()) == expected
+        assert yaml_path.with_name("config.yaml.bak").read_text() == text
+
+    @pytest.mark.parametrize("text", ["not yaml", "harnesses: [claude-code]\n"])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_invalid_legacy_inventory_is_not_migrated(self, tmp_path, text, strict):
+        yaml_path = tmp_path / "config.yaml"
+        json_path = tmp_path / "config.json"
+        yaml_path.write_text(text)
+        if strict:
+            with pytest.raises(ValueError):
+                migrate_yaml_config(yaml_path, json_path, strict=True)
+        else:
+            assert migrate_yaml_config(yaml_path, json_path) is False
+        assert yaml_path.read_text() == text
+        assert not json_path.exists()
+
     def test_happy_path(self, tmp_path, monkeypatch):
         yaml_path = tmp_path / "config.yaml"
         json_path = tmp_path / "config.json"
@@ -524,3 +554,49 @@ class TestMainMigrate:
             main()
         assert exc.value.code == 0
         assert not json_path.exists()
+
+
+class TestReadJsonFile:
+    def test_ok(self, tmp_path):
+        from core.config import read_json_file
+
+        path = tmp_path / "a.json"
+        path.write_text('{"a": 1}')
+        assert read_json_file(path) == ({"a": 1}, "ok")
+
+    def test_missing(self, tmp_path):
+        from core.config import read_json_file
+
+        assert read_json_file(tmp_path / "nope.json") == (None, "missing")
+
+    @pytest.mark.parametrize("text", ["{broken", "\xff"])
+    def test_unreadable(self, tmp_path, text):
+        from core.config import read_json_file
+
+        path = tmp_path / "a.json"
+        path.write_bytes(text.encode("latin-1"))
+        assert read_json_file(path) == (None, "unreadable")
+
+    def test_directory_is_unreadable(self, tmp_path):
+        from core.config import read_json_file
+
+        assert read_json_file(tmp_path) == (None, "unreadable")
+
+
+class TestJsonField:
+    @pytest.mark.parametrize(
+        "data, keys, expected",
+        [
+            ({"a": {"b": 2}}, ("a", "b"), (2, "ok")),
+            ({"a": {"b": None}}, ("a", "b"), (None, "ok")),
+            ({"a": {}}, ("a", "b"), (None, "missing")),
+            ({}, ("a", "b"), (None, "missing")),
+            ({"a": []}, ("a", "b"), (None, "unreadable")),
+            ([], ("a",), (None, "unreadable")),
+            ({"a": 1}, (), ({"a": 1}, "ok")),
+        ],
+    )
+    def test_walk(self, data, keys, expected):
+        from core.config import json_field
+
+        assert json_field(data, *keys) == expected

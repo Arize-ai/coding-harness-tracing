@@ -643,8 +643,8 @@ class TestAgainstWheels:
             tmp_path / "w",
             replace={
                 "core/setup/commands.py": (
-                    "        install_table.load(key).uninstall()\n        _refresh_files()\n",
-                    "        _refresh_files()\n",
+                    "            install_table.load(key).uninstall()\n        except (OSError, ValueError) as e:\n",
+                    "            pass\n        except (OSError, ValueError) as e:\n",
                 )
             },
         )
@@ -673,8 +673,8 @@ class TestAgainstWheels:
             replace={
                 "core/common.py": ('log(f"[dry-run] would send span:', 'log(f"[dry-run] skipped span:'),
                 "core/setup/commands.py": (
-                    "        install_table.load(key).uninstall()\n        _refresh_files()\n",
-                    "        _refresh_files()\n",
+                    "            install_table.load(key).uninstall()\n        except (OSError, ValueError) as e:\n",
+                    "            pass\n        except (OSError, ValueError) as e:\n",
                 ),
             },
         )

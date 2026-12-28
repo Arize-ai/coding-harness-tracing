@@ -30,8 +30,8 @@ POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="needs bash and a POSIX 
 
 ARIZE_CREDS = "ARIZE_API_KEY=test-key\nARIZE_SPACE_ID=test-space\n"
 # Answers for a fresh interactive install: backend menu, API key, space ID,
-# OTLP endpoint, user ID, project name, then three content-logging questions.
-INTERACTIVE_ARIZE = "2\ntest-key\ntest-space\n\n\n\n\n\n\n"
+# OTLP endpoint, user ID, project name, then five content-logging questions.
+INTERACTIVE_ARIZE = "2\ntest-key\ntest-space\n\n\n\n\n\n\n\n\n"
 # The same answers with --backend given, which skips the menu.
 INTERACTIVE_ARIZE_NO_MENU = INTERACTIVE_ARIZE[2:]
 BACKEND_MENU = "Which backend do you want to use?"
@@ -111,9 +111,11 @@ def _fake_venv(home: Path) -> None:
 
 
 def _snapshot(home: Path) -> Dict[str, str]:
-    """Every file under ``home``, with the HOME path itself normalized away so two homes compare equal."""
+    """Compare installed files, excluding the CLI's operation lock."""
     files = {}
     for path in sorted(home.rglob("*")):
+        if path == home / ".arize" / "tracing-setup.lock":
+            continue
         if path.is_file() and "__pycache__" not in path.parts:
             files[path.relative_to(home).as_posix()] = path.read_text(errors="replace").replace(str(home), "<HOME>")
     return files
@@ -329,7 +331,7 @@ class TestPromptBackend:
 
 
 @pytest.fixture
-def fake_installers(monkeypatch):
+def fake_installers(monkeypatch, tmp_path):
     """Replace every installer with a recorder; returns {key: [calls]}.
 
     claude-code takes with_skills, gemini takes nothing, kiro also takes
@@ -360,6 +362,7 @@ def fake_installers(monkeypatch):
         monkeypatch.setitem(sys.modules, module.__name__, module)
         installers[key] = install_table.Installer(module.__name__, None)
     monkeypatch.setattr(install_table, "INSTALLERS", installers)
+    monkeypatch.setattr(commands, "INSTALL_DIR", tmp_path / ".arize" / "harness")
     monkeypatch.setattr(commands, "migrate_yaml_config", lambda: False)
     monkeypatch.setattr(commands, "load_config", lambda: {})
     monkeypatch.setattr(commands, "preflight_backend_replacement", lambda key, quiet=False: None)
@@ -557,6 +560,51 @@ class TestUninstall:
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize(
+    "harness,relative_path,failure",
+    [
+        ("cursor", ".cursor/hooks.json", "malformed"),
+        ("claude-code", ".claude/settings.json", "malformed"),
+        ("cursor", ".cursor/hooks.json", "unreadable"),
+    ],
+)
+def test_single_uninstall_reports_file_error_and_can_retry(tmp_path, harness, relative_path, failure):
+    home = _home(tmp_path)
+    result = _cli(home, "setup", harness, "-y", **creds_env())
+    assert result.returncode == 0, result.stdout + result.stderr
+    registration = home / relative_path
+    original = registration.read_bytes()
+    runtime_dir = home / ".arize/harness"
+    before = _snapshot(runtime_dir)
+    if failure == "malformed":
+        registration.write_text("not valid JSON")
+        result = _cli(home, "uninstall", harness)
+        assert registration.read_text() == "not valid JSON"
+    else:
+        code = f"""
+from pathlib import Path
+original = Path.read_text
+def read_text(path, *args, **kwargs):
+    if path == Path.home() / {relative_path!r}:
+        raise PermissionError("injected unreadable hook file")
+    return original(path, *args, **kwargs)
+Path.read_text = read_text
+from core import cli
+raise SystemExit(cli.main(["uninstall", {harness!r}]))
+"""
+        result = _run(home, [sys.executable, "-c", code])
+        assert registration.read_bytes() == original
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"Cannot uninstall {harness}:" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert _snapshot(runtime_dir) == before
+    registration.write_bytes(original)
+    result = _cli(home, "uninstall", harness)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "arize-harness" not in registration.read_text()
+
+
+@POSIX_ONLY
 class TestUninstallMatchesInstallSh:
     def _setup_both(self, tmp_path):
         homes = []
@@ -627,6 +675,96 @@ class TestStatusMatchesInstallSh:
 # ---------------------------------------------------------------------------
 # --version
 # ---------------------------------------------------------------------------
+
+
+class TestTracingSwitch:
+    @staticmethod
+    def _installed(home):
+        runtime = home / ".arize" / "harness"
+        settings = runtime / "settings"
+        settings.mkdir(parents=True)
+        (runtime / "config.json").write_text(
+            json.dumps({"harnesses": {key: {} for key in ("claude-code", "codex", "gemini")}})
+        )
+        (home / ".claude" / "settings.json").write_text(
+            json.dumps(
+                {"hooks": {"SessionStart": [{"hooks": [{"command": "/test/arize-harness hook claude session-start"}]}]}}
+            )
+        )
+        (home / ".codex" / "config.toml").write_text('notify = ["/test/arize-harness", "hook", "codex", "notify"]\n')
+        return settings
+
+    def test_tracing_switch_named_then_all(self, tmp_path):
+        home = _home(tmp_path)
+        settings = self._installed(home)
+        claude = settings / "claude-code.json"
+        claude.write_text(json.dumps({"env": {"ARIZE_VERBOSE": "true"}, "custom": {"example": 1}}))
+
+        result = _cli(home, "disable-tracing", "claude-code")
+        assert result.returncode == 0, result.stderr
+        assert "claude-code: tracing disabled" in result.stdout
+        disabled = json.loads(claude.read_text())
+        assert disabled["env"] == {"ARIZE_VERBOSE": "true", "ARIZE_TRACE_ENABLED": "false"}
+        assert disabled["custom"] == {"example": 1}
+        assert not (settings / "codex.json").exists()
+        assert _cli(home, "disable-tracing", "claude-code").returncode == 0
+        assert json.loads(claude.read_text()) == disabled
+
+        result = _cli(home, "enable-tracing", "--all")
+        assert result.returncode == 0, result.stderr
+        for name in ("claude-code", "codex"):
+            assert f"{name}: tracing enabled" in result.stdout
+            assert json.loads((settings / f"{name}.json").read_text())["env"]["ARIZE_TRACE_ENABLED"] == "true"
+        assert not (settings / "gemini.json").exists()
+
+    def test_tracing_switch_reports_partial_failure(self, tmp_path):
+        home = _home(tmp_path)
+        settings = self._installed(home)
+        malformed = settings / "codex.json"
+        malformed.write_text("broken")
+        result = _cli(home, "disable-tracing", "--all")
+        assert result.returncode == 1
+        assert "claude-code: tracing disabled" in result.stdout
+        assert "codex: could not update tracing settings" in result.stderr
+        assert malformed.read_text() == "broken"
+
+    def test_tracing_switch_reaches_claude_hooks_with_stale_environment(self, tmp_path):
+        home = _home(tmp_path)
+        self._installed(home)
+        runtime = home / ".arize" / "harness"
+        sessions = runtime / "state" / "claude-code"
+        assert _cli(home, "disable-tracing", "claude-code").returncode == 0
+        for session in ("one", "two"):
+            result = _cli(
+                home,
+                "hook",
+                "claude",
+                "session-start",
+                stdin=json.dumps({"session_id": session}),
+                ARIZE_TRACE_ENABLED="true",
+            )
+            assert result.returncode == 0 and not result.stdout
+        assert not list(sessions.glob("state_*.json"))
+
+        assert _cli(home, "enable-tracing", "claude-code").returncode == 0
+        result = _cli(
+            home,
+            "hook",
+            "claude",
+            "session-start",
+            stdin=json.dumps({"session_id": "two"}),
+            ARIZE_TRACE_ENABLED="false",
+        )
+        assert result.returncode == 0, result.stderr
+        assert len(list(sessions.glob("state_*.json"))) == 1
+
+    @pytest.mark.parametrize(
+        ("targets", "code"), [([], 2), (["claude-code", "--all"], 2), (["claude-code"], 1), (["--all"], 0)]
+    )
+    def test_tracing_switch_validates_selection(self, tmp_path, targets, code):
+        home = _home(tmp_path)
+        assert _cli(home, "enable-tracing", *targets).returncode == code
+        assert not (home / ".arize" / "harness" / "settings").exists()
 
 
 class TestVersion:

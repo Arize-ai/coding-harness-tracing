@@ -166,11 +166,15 @@ Values come from the environment.
 | `ARIZE_LOG_PROMPTS` | `false` | Set `true` to capture prompt text. |
 | `ARIZE_LOG_TOOL_DETAILS` | `false` | Set `true` to capture tool commands, file paths and URLs. |
 | `ARIZE_LOG_TOOL_CONTENT` | `false` | Set `true` to capture tool output. |
+| `ARIZE_LOG_SKILL_DETAILS` | `false` | Set `true` to capture skill arguments, output (including a loaded SKILL.md body), descriptions and error messages. |
+| `ARIZE_LOG_SKILL_NAMES` | `false` | Set `true` to send the skill name in `skill.name` and the span's input. When `false`, `skill.name` and the name in the input and descriptions read `<redacted (N chars)>`; output text that mentions it is covered only by `ARIZE_LOG_SKILL_DETAILS`. |
 | `ARIZE_WHEEL_DIR` | — | Install from local wheels in this directory, with no network and no remote code execution. Same as `--wheel-dir`. Supported by `install.sh` and `install.bat` alike; `install.sh` needs uv and Python 3.11+ already on the machine for it. |
 | `ARIZE_KIRO_AGENT` | `arize-traced` | Kiro only — which agent to install hooks into. |
 | `ARIZE_KIRO_SET_DEFAULT` | `false` | Kiro only — also make that agent Kiro's default. |
 
-Content logging is **off by default here**, unlike the interactive wizard where each question defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
+Content logging is **off by default here**, unlike the interactive wizard where each question except skill details defaults to yes. A `[Y/n]` default is a person declining to change an answer they were shown; the same default unattended would capture prompts, commands and file contents that nobody agreed to — and `update` runs non-interactively whenever there is no terminal. Set the `ARIZE_LOG_*` variables you want to `true`.
+
+Skill spans follow only `ARIZE_LOG_SKILL_DETAILS` and `ARIZE_LOG_SKILL_NAMES`, including Claude Code permission spans for the `Skill` tool; the tool flags no longer apply to them, and tools a skill calls are ordinary tool spans under the tool flags. Skill spans are identified for Claude Code, OpenCode and Gemini (`activate_skill`) only; in other harnesses, skill calls are ordinary tool spans under the tool flags.
 
 The API key is never echoed. The installer reports only that it found one and where it came from. Resolved settings include their source, such as `$VAR`, `saved project`, or `default`, so a wrong-credentials install is diagnosable:
 
@@ -234,7 +238,7 @@ Each user then runs, for example:
 arize-harness setup claude
 ```
 
-`status` and `uninstall` act on that user's own files only. `uninstall --all` removes that user's hooks and `~/.arize/harness`. It leaves the system install and other users' files alone.
+`status` and `uninstall` act on that user's own files only. `uninstall --all` removes that user's hooks and `~/.arize/harness`. It leaves the system install and other users' files alone. With a [system config](#system-config-macos), it keeps the user's personal `config.json`.
 
 `arize-harness update` on a system install changes nothing. It prints the upgrade command with the install's own folders filled in, and exits non-zero. For the install above, the command is:
 
@@ -246,7 +250,7 @@ Windows has no system-wide install.
 
 ### System config (macOS)
 
-On macOS, root can write one config for the machine instead of each user running the setup prompts. It lives at `/Library/Application Support/Arize/harness/config.json`, owned by `root:wheel` with mode `0400` and an ACL that lets one user read it. It has the same shape as `~/.arize/harness/config.json`. Top-level `target`, `endpoint`, `api_key`, `space_id` and `project_name` apply to every harness, and a `harnesses.<harness>` entry overrides them for that harness:
+On macOS, root can write one config for the machine instead of each user running the setup prompts. It lives at `/Library/Application Support/Arize/harness/config.json`, owned by `root:wheel` with mode `0644`. All local accounts can read it, including its export credential; only root can write it. It has the same shape as `~/.arize/harness/config.json`. Top-level `target`, `endpoint`, `api_key`, `space_id` and `project_name` apply to every harness, and a `harnesses.<harness>` entry overrides them for that harness:
 
 ```json
 {
@@ -255,30 +259,37 @@ On macOS, root can write one config for the machine instead of each user running
   "api_key": "...",
   "space_id": "...",
   "user_id": "dev@example.com",
-  "logging": {"prompts": false, "tool_details": false, "tool_content": false},
+  "logging": {"prompts": false, "tool_details": false, "tool_content": false, "skill_details": false, "skill_names": false},
   "harnesses": {"claude-code": {"project_name": "claude-code/dev@example.com"}}
 }
 ```
 
-**Hooks read one file.** If `~/.arize/harness/config.json` exists, it is used and the system config is ignored entirely. Otherwise the system config is used. Environment variables still override either file. Remove the user config to switch to the system config.
+**Hooks read one file.** The system config takes priority over
+`~/.arize/harness/config.json`. Personal config is preserved and ignored while
+system config exists. Environment variables keep their existing overrides.
+Per-harness settings override global defaults inside the selected file.
 
-Root writes the system config from the same environment variables as a non-interactive install, then the user registers hooks against it:
+Root writes system config; the user registers hooks against it:
 
 ```bash
 sudo env ARIZE_BACKEND=arize ARIZE_API_KEY=... ARIZE_SPACE_ID=... ARIZE_USER_ID=dev@example.com \
-  arize-harness setup claude -y --scope system --reader dev
-arize-harness setup claude -y --scope system
+  arize-harness setup -y --scope system --harnesses claude-code cursor
+arize-harness setup --scope system --sync -y
 ```
 
 | Command | Run as | Effect |
 |---------|--------|--------|
-| `setup [<harness>] --scope system --reader <user>` | root | Writes the backend, `user_id` and `logging` settings, plus the harness's `project_name`, to the system config. Registers no hooks. |
-| `setup <harness> --scope system` | the user | Registers hooks. Checks the system config is readable. Writes no `config.json`. |
-| `setup <harness>` (`--scope user`, the default) | the user | Writes `~/.arize/harness/config.json`. Interactive setup asks first if that would hide an existing system config; non-interactive setup warns. |
+| `setup [<harness>] --scope system` | root | Writes system settings and the optional harness's project. Registers no hooks. |
+| `setup --scope system --harnesses <names...>` | root | Replaces the complete managed harness list in one config write. |
+| `setup --scope system --sync -y` | user | Registers or repairs enabled hooks, removes disabled managed hooks, and records retryable results. |
+| `setup <harness>` | user | Uses system configuration when present; otherwise configures the personal installation. |
 | `uninstall --scope system` | root | Removes the system config. |
-| `uninstall <harness>` or `--all`, with `--scope system` | the user | Removes hooks and runtime files, keeping `~/.arize/harness/config.json`. |
+| `uninstall <harness>` or `--all`, with `--scope system` | user | Removes hooks and runtime files while preserving personal config. |
 
-`status` names the system config and says whether it is in use or ignored.
+`status` identifies the active config and reports per-user managed setup state.
+Each user can turn off tracing for the managed harnesses with `disable-tracing`; see [Toggling tracing](#toggling-tracing).
+For automatic GUI login setup with MDM, see the
+[macOS deployment guide](scripts/mdm/macos/README.md).
 
 ### Checking what's installed
 
@@ -295,7 +306,7 @@ arize-harness setup claude -y --scope system
 |------|---------|
 | `0` | every configured harness is wired up |
 | `1` | nothing configured |
-| `2` | configured, but at least one harness's hooks are missing |
+| `2` | configured, but at least one harness's hooks are missing; or the config can't be read, or managed setup failed |
 
 The JSON payload carries the same verdict as `"healthy"`, plus `"unregistered"` listing any harness whose hooks are missing. It contains no secrets — an API key appears only as `"api_key_present": true` — so it is safe to paste into a bug report.
 
@@ -325,13 +336,60 @@ Claude Code, Codex, Copilot, Gemini, and Antigravity take an event name. Cursor,
 
 A mistyped harness or event exits 0, so it never blocks the harness, and is written to the log described under `ARIZE_LOG_FILE` below.
 
+### Toggling tracing
+
+Use `arize-harness disable-tracing claude-code` to turn off tracing for Claude Code.
+Run `arize-harness enable-tracing claude-code` to resume tracing. Use `--all` in place of the harness name to change all tracing integrations installed for your user.
+
+**MDM and system-scope installs.** Users can turn off tracing that an administrator deployed. The switch is a per-user file, `~/.arize/harness/settings/<harness>.json`, so `disable-tracing` needs no root access and changes nothing in the administrator's system config. It applies to that user only. `setup --scope system --sync` and MDM re-runs keep an existing `ARIZE_TRACE_ENABLED` value, so a user's choice survives later syncs. Administrators can't turn tracing back on for a user who has disabled it. The command doesn't tell the administrator. `status` shows `tracing: off (file: …)` for that user.
+
+Each harness reads its tracing switch from its own settings file, `~/.arize/harness/settings/<harness>.json`, where `<harness>` is the name `arize-harness status` lists (`claude-code`, `codex`, `cursor`, …). Every file has the same format:
+
+```json
+{"env": {"ARIZE_TRACE_ENABLED": "false"}}
+```
+
+Hooks read the file on every call, so manual edits can take effect in running sessions. The CLI also marks a cutoff for exports after a tracing change so hooks can omit older spans when tracing resumes. Spans already in transmission can still arrive.
+After a CLI tracing change, Codex needs a rollout record with a reliable start time to determine whether a turn falls after the cutoff.
+
+Precedence, highest first:
+
+1. `ARIZE_TRACE_ENABLED` in `<harness>.json`
+2. The `ARIZE_TRACE_ENABLED` environment variable (only while the file doesn't set it)
+3. On
+
+If the file exists but can't be read or parsed, or an `env` value isn't a string, tracing is off for that harness.
+
+For every harness except Claude Code and Codex, the first hook run, setup or install creates a missing `<harness>.json` with `ARIZE_TRACE_ENABLED` copied from the environment that process sees, or `"true"`. From then on the file is the source of truth: change it there to switch tracing. Setup and install never overwrite an existing value. Hooks only see the environment of the app that launched them, so a variable exported in a terminal doesn't reach an app opened from the Dock.
+
+**Claude Code and Codex.** The `env` block holds every Arize env var for their hooks, not just the toggle, and overrides the shell environment. For Claude Code it also overrides Arize env vars in any `.claude/settings*.json`, so set them in `claude-code.json`.
+
+Earlier releases kept these values in `~/.claude/settings.json` (`env`) and `~/.codex/arize-env.sh`. They move to `claude-code.json` and `codex.json` like this:
+
+- Setup, or the first hook run after an upgrade, copies the Arize keys into the new file.
+- A hook run then removes `arize-env.sh`, keeping any lines it didn't move. Setup removes the copied keys from `settings.json`, since Claude Code may be writing that file during a session. The leftovers have no effect.
+- If the copy fails, nothing is removed and the old file is still read.
+- `arize-harness status` reads the old file until the new one exists, and never moves anything.
+
+Re-running setup or MDM sync keeps an existing `ARIZE_TRACE_ENABLED` value. It refuses to overwrite a settings file it can't read. For Codex, it sets `ARIZE_USER_ID` to the configured user ID, or removes it when none is set.
+
+`arize-harness status` shows each harness's value and where it came from:
+
+```text
+tracing:  off (file: ~/.arize/harness/settings/codex.json)
+tracing:  off (file: ~/.codex/arize-env.sh)
+tracing:  on (env: ARIZE_TRACE_ENABLED)
+tracing:  on (default)
+tracing:  unknown, could not read settings (~/.arize/harness/settings/gemini.json)
+```
+
 ### Environment variables
 
 Most settings live in `.arize/harness/config.json`, but a small set of env vars affect runtime behavior on every harness. The installers wire most of these for you; set them yourself when you want to override behavior for a single session or debug locally.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ARIZE_TRACE_ENABLED` | `true` | Master toggle. Set to `false` to disable hooks without uninstalling. |
+| `ARIZE_TRACE_ENABLED` | `true` | Fallback when a harness's settings file doesn't set it. See [Toggling tracing](#toggling-tracing). |
 | `ARIZE_VERBOSE` | `false` | Enables `[arize] ...` log lines in `~/.arize/harness/logs/<harness>.log`. Errors are always logged; verbose adds routine activity (hook fires, span emits, state transitions). |
 | `ARIZE_DRY_RUN` | `false` | Build spans but skip the backend send. Useful for confirming hook wiring without writing data. |
 | `ARIZE_USER_ID` | — | Attached to every span as `user.id`. Mirrors the `user_id` field in `config.json`; env wins if both are set. |
@@ -348,7 +406,7 @@ Most settings live in `.arize/harness/config.json`, but a small set of env vars 
 | `PHOENIX_ENDPOINT`, `PHOENIX_API_KEY` | Phoenix endpoint and (optional) API key. |
 | `PHOENIX_PROJECT`, `PHOENIX_PROJECT_NAME` | Project override on the **Phoenix backend** (mirrors `ARIZE_PROJECT_NAME` for Arize). `PHOENIX_PROJECT` wins if both are set; both override `harnesses.<name>.project_name`. |
 
-> Claude Code plugin reads env vars from `~/.claude/settings.json` under the `env` block
+> Claude Code and Codex hooks also read env vars from the `env` block of `~/.arize/harness/settings/<harness>.json`, which overrides the shell environment.
 
 ## Links
 

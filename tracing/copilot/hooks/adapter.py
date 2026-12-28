@@ -155,7 +155,7 @@ def check_requirements() -> bool:
 
     Returns False (and the hook should exit 0) if tracing is disabled.
     """
-    if not env.trace_enabled:
+    if not env.trace_enabled(SERVICE_NAME):
         return False
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     return True

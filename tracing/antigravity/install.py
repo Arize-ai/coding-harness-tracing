@@ -18,12 +18,13 @@ from __future__ import annotations
 import json
 import sys
 
-from core.config import load_config, write_text_if_changed
+from core.config import write_text_if_changed
 from core.setup import configure_harness_backend, dry_run, ensure_shared_runtime
 from core.setup import err as _err
 from core.setup import (
     hook_command_for,
     info,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -143,7 +144,7 @@ def install() -> None:
     backend = preflight_backend_replacement(_c.HARNESS_NAME)
     ensure_shared_runtime()
 
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(_c.HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet.

@@ -25,7 +25,7 @@ import json5
 
 import core.config as _config
 import core.setup as _setup
-from core.common import harness_settings
+from core.common import harness_settings, resolve_trace
 from core.config import load_config
 from core.setup import CONFIG_FILE, INSTALL_DIR, is_our_hook_command, registered_command_path
 from core.setup.runner import arize_harness_path
@@ -231,11 +231,14 @@ def _registration_state(harness: str) -> tuple:
 def collect_status() -> dict:
     """Build the full status payload. Contains no secrets."""
     system_file = Path(_config.SYSTEM_CONFIG_FILE)
-    in_use = CONFIG_FILE if CONFIG_FILE.exists() else system_file if system_file.exists() else None
+    selected = _config.effective_config_path()
+    in_use = Path(selected) if selected else None
+    config_error = None
     try:
         config = (load_config(str(in_use)) or {}) if in_use else {}
-    except PermissionError:
+    except (OSError, ValueError) as e:
         config = {}
+        config_error = str(e)
     harnesses = config.get("harnesses")
     if not isinstance(harnesses, dict):
         harnesses = {}
@@ -253,6 +256,7 @@ def collect_status() -> dict:
                 (f for p in _registration_paths(name) if p.exists() and (f := _unparsable_file(p))),
                 None,
             )
+        tracing = resolve_trace(name, migrate=False)
         item = {
             "name": name,
             "project_name": entry.get("project_name") or name,
@@ -263,6 +267,7 @@ def collect_status() -> dict:
             "registration_path": path,
             "missing_command": missing,
             "unparsable_file": unparsable,
+            "tracing": {**tracing, "enabled": None} if tracing["source"] == "unreadable" else tracing,
         }
         if entry.get("target") == "arize":
             item["space_id"] = entry.get("space_id")
@@ -272,6 +277,10 @@ def collect_status() -> dict:
     # guessing in the other direction. Only an explicit False counts.
     unregistered = [item["name"] for item in entries if item["registered"] is False]
 
+    from core.setup.managed import status as managed_status
+
+    managed = in_use == system_file
+    managed_setup = managed_status(config) if managed else None
     return {
         "install_dir": str(INSTALL_DIR),
         "installed": INSTALL_DIR.exists(),
@@ -281,11 +290,17 @@ def collect_status() -> dict:
         "system_config_file": str(system_file),
         "system_config_exists": system_file.exists(),
         "config_in_use": str(in_use) if in_use else None,
+        "config_source": "system" if managed else "user" if in_use else None,
+        "config_error": config_error,
+        "managed_setup": managed_setup,
         "user_id": config.get("user_id") or "",
         "logging": config.get("logging"),
         "harnesses": entries,
         "unregistered": unregistered,
-        "healthy": bool(entries) and not unregistered,
+        "healthy": bool(entries)
+        and not unregistered
+        and not config_error
+        and not (managed_setup and managed_setup["status"] == "failed"),
     }
 
 
@@ -300,14 +315,21 @@ def _format_human(status: dict) -> str:
         in_use = status["config_in_use"] == status["system_config_file"]
         lines.append(f"System config: {status['system_config_file']}" f"{' (in use)' if in_use else ' (ignored)'}")
         if not in_use:
-            lines.append(f"  Remove {status['config_file']} to use the system config.")
+            lines.append("  System configuration could not be selected.")
+        elif status["config_exists"]:
+            lines.append("  Personal configuration is preserved and ignored while managed configuration is present.")
+        lines.append(f"Managed user setup: {status['managed_setup']['status']}")
+    if status["config_error"]:
+        lines.append(f"Config error: {status['config_error']}")
 
     if status["user_id"]:
         lines.append(f"User ID:      {status['user_id']}")
 
     logging_block = status["logging"]
     if isinstance(logging_block, dict):
-        flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(logging_block.items()))
+        # Configs written before the skill flags existed still resolve them to off.
+        shown = {"skill_details": False, "skill_names": False, **logging_block}
+        flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(shown.items()))
         lines.append(f"Logging:      {flags}")
 
     if not status["harnesses"]:
@@ -338,6 +360,18 @@ def _format_human(status: dict) -> str:
             lines.append(f"    space:    {item['space_id']}")
         lines.append(f"    API key:  {'present' if item['api_key_present'] else 'MISSING'}")
         lines.append(f"    hooks:    {reg}" + (f" ({item['registration_path']})" if item["registration_path"] else ""))
+        tracing = item.get("tracing")
+        if tracing:
+            state = "on" if tracing["enabled"] else "off"
+            source = tracing["source"]
+            if source == "file":
+                lines.append(f"    tracing:  {state} (file: {tracing['path']})")
+            elif source == "env":
+                lines.append(f"    tracing:  {state} (env: ARIZE_TRACE_ENABLED)")
+            elif source == "default":
+                lines.append(f"    tracing:  {state} (default)")
+            else:
+                lines.append(f"    tracing:  unknown, could not read settings ({tracing['path']})")
         if item.get("missing_command"):
             lines.append(f"    missing:  {item['missing_command']} does not exist")
         if item.get("unparsable_file"):
@@ -379,6 +413,8 @@ def main(argv: Optional[list] = None) -> int:
     else:
         print(_format_human(status))
 
+    if status["config_error"] or (status["managed_setup"] and status["managed_setup"]["status"] == "failed"):
+        return 2
     if not status["harnesses"]:
         return 1
     return 2 if status["unregistered"] else 0

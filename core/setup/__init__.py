@@ -32,7 +32,7 @@ STATE_DIR = INSTALL_DIR / "state"
 # Legacy collector artefacts to clean up
 _LEGACY_ARTEFACTS = ("bin/arize-collector", "run/collector.pid", "logs/collector.log")
 
-# "user": setup writes ~/.arize/harness/config.json. "system": it uses the system config and writes no config.
+# "user": setup writes personal config. "system": system policy applies; personal values are preserved.
 _scope = "user"
 
 
@@ -45,8 +45,19 @@ def set_config_scope(scope: str) -> None:
 
 
 def uses_system_config() -> bool:
-    """True when this run registers hooks against the system config and never writes a config file."""
+    """True when this run registers hooks against system policy and preserves personal settings."""
     return _scope == "system"
+
+
+def load_setup_config(config_path: Optional[str] = None) -> dict:
+    """Read setup's selected source without inspecting an ignored personal file."""
+    return load_config(str(_config.SYSTEM_CONFIG_FILE) if uses_system_config() else config_path)
+
+
+def migrate_personal_config(*, strict: bool = False) -> None:
+    """Convert legacy personal settings once, without applying managed policy to them."""
+    if not dry_run() and _config.migrate_yaml_config(strict=strict):
+        info("Migrated personal config.yaml to config.json; kept config.yaml.bak")
 
 
 # ---------------------------------------------------------------------------
@@ -539,12 +550,16 @@ def ask_content_logging() -> dict:
             "prompts": env_flag("ARIZE_LOG_PROMPTS", default=False),
             "tool_details": env_flag("ARIZE_LOG_TOOL_DETAILS", default=False),
             "tool_content": env_flag("ARIZE_LOG_TOOL_CONTENT", default=False),
+            "skill_details": env_flag("ARIZE_LOG_SKILL_DETAILS", default=False),
+            "skill_names": env_flag("ARIZE_LOG_SKILL_NAMES", default=False),
         }
         enabled = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in block.items())
         info(f"Content logging: {enabled}")
         if not any(block.values()):
             info("No ARIZE_LOG_* settings given, so no content is captured — span structure only.")
-            info("Set ARIZE_LOG_PROMPTS, ARIZE_LOG_TOOL_DETAILS or ARIZE_LOG_TOOL_CONTENT to true to capture it.")
+            info(
+                "Set ARIZE_LOG_PROMPTS, ARIZE_LOG_TOOL_DETAILS, ARIZE_LOG_TOOL_CONTENT, ARIZE_LOG_SKILL_DETAILS or ARIZE_LOG_SKILL_NAMES to true to capture it."
+            )
         return block
 
     print("")
@@ -552,17 +567,22 @@ def ask_content_logging() -> dict:
         print("\033[1;33mSecurity:\033[0m Traces can contain sensitive data — credentials, PII, file contents.")
     else:
         print("Security: Traces can contain sensitive data — credentials, PII, file contents.")
-    print("All content is logged by default. Opt out per category to match your security needs.")
+    print("Prompts and tool content are logged by default; skill names, arguments and output are not.")
+    print("Choose per category to match your security needs.")
     print("")
 
     log_prompts = input("  Log user prompts? [Y/n]: ").strip().lower()
     log_tool_details = input("  Log what tools were asked to do (commands, file paths, URLs)? [Y/n]: ").strip().lower()
     log_tool_content = input("  Log what tools returned (file contents, command output)? [Y/n]: ").strip().lower()
+    log_skill_details = input("  Log skill arguments and output? [y/N]: ").strip().lower()
+    log_skill_names = input("  Log skill names? [y/N]: ").strip().lower()
 
     return {
         "prompts": log_prompts not in ("n", "no"),
         "tool_details": log_tool_details not in ("n", "no"),
         "tool_content": log_tool_content not in ("n", "no"),
+        "skill_details": log_skill_details in ("y", "yes"),
+        "skill_names": log_skill_names in ("y", "yes"),
     }
 
 
@@ -676,6 +696,7 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     A saved entry keeps its backend, except that a non-interactive run replaces it from the environment,
     or with ``backend`` from ``preflight_backend_replacement``. With the system scope, writes nothing.
     """
+    _write_trace_setting(harness_name)
     if uses_system_config():
         return _system_user_id(harness_name)
     config = config if isinstance(config, dict) else {}
@@ -707,6 +728,18 @@ def configure_harness_backend(harness_name: str, config: dict, backend: Optional
     return user_id
 
 
+def _write_trace_setting(harness_name: str) -> None:
+    """Add ARIZE_TRACE_ENABLED to settings/<harness>.json if missing; Claude Code and Codex installers do their own."""
+    from core.common import LEGACY_ENV_HARNESSES, initial_trace_value, trace_settings_path, update_harness_env
+
+    if harness_name in LEGACY_ENV_HARNESSES:
+        return
+    if dry_run():
+        info(f"would write {trace_settings_path(harness_name)}")
+        return
+    update_harness_env(harness_name, defaults={"ARIZE_TRACE_ENABLED": initial_trace_value()})
+
+
 def _system_user_id(harness_name: str) -> str:
     """Check the system config is readable and return its user ID for ``harness_name``; exits 1 if it isn't."""
     path = Path(_config.SYSTEM_CONFIG_FILE)
@@ -720,7 +753,7 @@ def _system_user_id(harness_name: str) -> str:
         sys.exit(1)
     info(f"Using the system config {path}")
     if CONFIG_FILE.exists():
-        warn(f"{CONFIG_FILE} exists, so hooks ignore the system config; remove it to use the system config.")
+        info(f"Preserved {CONFIG_FILE}; the system config takes priority.")
     harnesses = config.get("harnesses")
     entry = harnesses.get(harness_name) if isinstance(harnesses, dict) else None
     user_id = entry.get("user_id") if isinstance(entry, dict) else None
@@ -1094,10 +1127,16 @@ def merge_harness_entry(
 
 
 def remove_harness_entry(name: str) -> None:
-    """Read config.json, remove harnesses.<name> if present, write back.
+    """Remove user tracing settings and remove harnesses.<name> from personal config.
 
-    No-op if the file doesn't exist or the key isn't present, or with the system scope.
+    Managed configuration stays in place.
     """
+    if not dry_run():
+        from core.common import remove_harness_env
+
+        # The tracing switch lives outside config.json. Clear the user's
+        # previous choice so a later installation starts with a fresh default.
+        remove_harness_env(name)
     if uses_system_config():
         return
     config_path = str(CONFIG_FILE)

@@ -6,7 +6,8 @@ import json
 import sys
 from typing import Optional
 
-from core.config import load_config, write_text_if_changed
+from core.common import trace_settings_path, update_harness_env
+from core.config import write_text_if_changed
 from core.setup import (
     configure_harness_backend,
     dry_run,
@@ -18,6 +19,7 @@ from core.setup import (
     info,
     install_skills,
     is_our_hook_command,
+    load_setup_config,
     preflight_backend_replacement,
     prompt_content_logging,
     remove_harness_entry,
@@ -45,7 +47,7 @@ def install(with_skills: bool = False) -> None:
 
     ensure_shared_runtime()
 
-    config = load_config()
+    config = load_setup_config()
     configure_harness_backend(HARNESS_NAME, config, backend=backend)
 
     # Logging settings are global. Prompt only if no `logging:` block exists yet —
@@ -57,6 +59,7 @@ def install(with_skills: bool = False) -> None:
         info("Using existing logging settings from config.json")
 
     install_claude_plugin()
+    _write_harness_env()
     _register_claude_hooks()
     if with_skills:
         install_skills(HARNESS_NAME)
@@ -66,18 +69,35 @@ def install(with_skills: bool = False) -> None:
 def uninstall() -> None:
     """Remove Claude Code tracing hooks, harness entry, plugin folder and skills."""
     _unregister_claude_hooks()
+    if dry_run():
+        info(f"would remove {trace_settings_path(HARNESS_NAME)}")
     remove_harness_entry(HARNESS_NAME)
     remove_harness_files(HARNESS_NAME)
     info("Claude Code tracing uninstalled")
 
 
-def _load_settings() -> dict:
-    """Load SETTINGS_FILE as JSON, returning {} if missing or malformed."""
-    if not SETTINGS_FILE.exists():
+def _write_harness_env() -> None:
+    """Move legacy env vars into settings/claude-code.json; keep an existing toggle."""
+    if dry_run():
+        info(f"would write {trace_settings_path(HARNESS_NAME)}")
+        return
+    update_harness_env(HARNESS_NAME, defaults={"ARIZE_TRACE_ENABLED": "true"})
+
+
+def _load_settings(*, strict: bool = False) -> dict:
+    """Load settings; removal must fail on unreadable or malformed files."""
+    if not strict and not SETTINGS_FILE.exists():
         return {}
     try:
-        return json.loads(SETTINGS_FILE.read_text())
+        data = json.loads(SETTINGS_FILE.read_text())
+        if strict and not isinstance(data, dict):
+            raise ValueError(f"Expected a JSON mapping in {SETTINGS_FILE}")
+        return data
+    except FileNotFoundError:
+        return {}
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         return {}
 
 
@@ -118,14 +138,6 @@ def _register_claude_hooks() -> None:
     if not any(_is_our_plugin(p, {plugin_dir}) for p in plugins):
         plugins.append({"type": "local", "path": plugin_dir})
 
-    # Set env vars (only if absent). We deliberately do NOT bake
-    # ARIZE_PROJECT_NAME here: the project name lives in config.json
-    # (harnesses.claude-code.project_name) so edits there take effect, and a
-    # baked env var would otherwise shadow config and leak into the Phoenix
-    # backend (which honors PHOENIX_PROJECT instead) — see issue #74.
-    env_block = settings.setdefault("env", {})
-    env_block.setdefault("ARIZE_TRACE_ENABLED", "true")
-
     # Clear our old entries from events we no longer register.
     hooks = settings.setdefault("hooks", {})
     for event in list(hooks):
@@ -159,10 +171,7 @@ def _unregister_claude_hooks() -> None:
     Keeps other hooks, plugins, and env vars intact. No-op if file doesn't
     exist. Honors dry_run().
     """
-    if not SETTINGS_FILE.exists():
-        return
-
-    settings = _load_settings()
+    settings = _load_settings(strict=True)
     if not settings:
         return
 
@@ -189,7 +198,7 @@ def _unregister_claude_hooks() -> None:
         if not hooks:
             del settings["hooks"]
 
-    # Remove our env keys so stale values don't linger post-uninstall.
+    # Remove env keys older installs wrote here.
     if "env" in settings and isinstance(settings["env"], dict):
         env_block = settings["env"]
         for key in ARIZE_ENV_KEYS:

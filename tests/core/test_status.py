@@ -19,6 +19,7 @@ def status_paths(tmp_path, monkeypatch):
 
     monkeypatch.setattr(status, "INSTALL_DIR", install_dir)
     monkeypatch.setattr(status, "CONFIG_FILE", config_file)
+    monkeypatch.setattr("core.config.CONFIG_FILE", config_file)
     monkeypatch.setattr(setup, "INSTALL_DIR", install_dir)
     monkeypatch.setattr(setup, "VENV_DIR", install_dir / "venv")
 
@@ -503,3 +504,83 @@ class TestCli:
         out = capsys.readouterr().out
         assert "super-secret-key" not in out
         assert "API key:  present" in out
+
+
+class TestTracingToggle:
+    """The settings/<harness>.json toggle in status output."""
+
+    @pytest.fixture
+    def settings_dir(self, status_paths, tmp_path, monkeypatch):
+        import core.constants as c
+
+        _write_config(status_paths, {"harnesses": {"cursor": {"target": "phoenix", "endpoint": "http://x"}}})
+        monkeypatch.setattr(c, "SETTINGS_DIR", tmp_path / "settings")
+        return tmp_path / "settings"
+
+    def _report(self):
+        import core.setup.status as status_mod
+
+        status = status_mod.collect_status()
+        return status["harnesses"][0]["tracing"], status_mod._format_human(status)
+
+    def test_missing_file_reports_default(self, settings_dir, monkeypatch):
+        monkeypatch.delenv("ARIZE_TRACE_ENABLED", raising=False)
+        tracing, text = self._report()
+        assert tracing == {"enabled": True, "source": "default", "path": str(settings_dir / "cursor.json")}
+        assert "tracing:  on (default)" in text
+        assert not settings_dir.exists()
+
+    def test_missing_file_reports_env(self, settings_dir, monkeypatch):
+        monkeypatch.setenv("ARIZE_TRACE_ENABLED", "false")
+        tracing, text = self._report()
+        assert (tracing["enabled"], tracing["source"]) == (False, "env")
+        assert "tracing:  off (env: ARIZE_TRACE_ENABLED)" in text
+
+    @pytest.mark.parametrize("harness", ["claude-code", "codex"])
+    def test_legacy_setting_is_reported_without_moving_it(self, status_paths, settings_dir, harness):
+        import core.setup.status as status_mod
+        from core import common
+
+        _write_config(status_paths, {"harnesses": {harness: {"target": "phoenix", "endpoint": "http://x"}}})
+        if harness == "claude-code":
+            legacy = common._claude_settings_file()
+            legacy.write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": "false"}}))
+        else:
+            legacy = common._codex_env_file()
+            legacy.write_text("export ARIZE_TRACE_ENABLED=false\n")
+        before = legacy.read_text()
+        text = status_mod._format_human(status_mod.collect_status())
+        assert f"tracing:  off (file: {legacy})" in text
+        assert legacy.read_text() == before
+        assert not settings_dir.exists()
+
+    @pytest.mark.parametrize("raw, word", [("true", "on"), ("false", "off")])
+    def test_file_value_reported(self, settings_dir, raw, word):
+        settings_dir.mkdir()
+        (settings_dir / "cursor.json").write_text(json.dumps({"env": {"ARIZE_TRACE_ENABLED": raw}}))
+        tracing, text = self._report()
+        assert (tracing["source"], tracing["enabled"]) == ("file", raw == "true")
+        assert f"tracing:  {word} (file: {settings_dir / 'cursor.json'})" in text
+
+    def test_unreadable_file_is_unknown(self, settings_dir):
+        settings_dir.mkdir()
+        (settings_dir / "cursor.json").write_text("{broken")
+        tracing, text = self._report()
+        assert (tracing["source"], tracing["enabled"]) == ("unreadable", None)
+        assert "tracing:  unknown, could not read settings" in text
+
+
+class TestLoggingLine:
+    def test_missing_skill_flags_shown_off(self, status_paths):
+        import core.setup.status as status_mod
+
+        _write_config(status_paths, {"logging": {"prompts": True, "tool_details": True, "tool_content": True}})
+        text = status_mod._format_human(status_mod.collect_status())
+        assert "Logging:      prompts=on, skill_details=off, skill_names=off, tool_content=on, tool_details=on" in text
+
+    def test_skill_details_on(self, status_paths):
+        import core.setup.status as status_mod
+
+        _write_config(status_paths, {"logging": {"prompts": False, "skill_details": True}})
+        text = status_mod._format_human(status_mod.collect_status())
+        assert "Logging:      prompts=off, skill_details=on" in text
