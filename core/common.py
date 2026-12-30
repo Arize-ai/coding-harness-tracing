@@ -25,6 +25,7 @@ from core.otlp_proto import otlp_json_to_protobuf
 
 if TYPE_CHECKING:
     from core.config import ReadState
+    from core.extract import Findings
 
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
@@ -269,6 +270,43 @@ class _Env:
     @property
     def log_skill_names(self) -> bool:
         return self._resolve_log_flag("ARIZE_LOG_SKILL_NAMES", "skill_names", False)
+
+    @property
+    def _extract_config(self) -> dict:
+        block = self._top_level_config.get("extract")
+        return block if isinstance(block, dict) else {}
+
+    def _resolve_names(self, env_key: str, config_key: str, default: Iterable[str]) -> tuple[str, ...]:
+        """env var (comma list) > config.json `extract.<key>` (list or comma string) > default; empty lists are skipped."""
+        for raw in (os.environ.get(env_key), self._extract_config.get(config_key)):
+            if isinstance(raw, str):
+                raw = raw.split(",")
+            if isinstance(raw, list):
+                names = tuple(dict.fromkeys(n.strip() for n in raw if isinstance(n, str) and n.strip()))
+                if names:
+                    return names
+        return tuple(default)
+
+    @property
+    def extract_enabled(self) -> bool:
+        """``ARIZE_EXTRACT`` > config.json `extract.enabled` > False."""
+        raw = os.environ.get("ARIZE_EXTRACT")
+        if raw is not None:
+            return raw.lower() == "true"
+        val = self._extract_config.get("enabled")
+        return val if isinstance(val, bool) else False
+
+    @property
+    def extractors(self) -> frozenset[str]:
+        """Extractor names to run: ``ARIZE_EXTRACTORS`` > config.json `extract.extractors` > git and notion."""
+        from core.extract import DEFAULT_EXTRACTORS
+
+        return frozenset(n.lower() for n in self._resolve_names("ARIZE_EXTRACTORS", "extractors", DEFAULT_EXTRACTORS))
+
+    @property
+    def extract_sources(self) -> tuple[str, ...]:
+        """Span attribute globs to scan: ``ARIZE_EXTRACT_SOURCES`` > config.json `extract.sources` > all."""
+        return self._resolve_names("ARIZE_EXTRACT_SOURCES", "sources", ("*",))
 
 
 env = _Env()
@@ -1615,13 +1653,32 @@ def _attrs_to_otlp(attrs: dict) -> list:
 _METADATA_KEY = "coding-harness-tracing"
 
 
-def _with_package_metadata(attrs: dict, service_name: str) -> dict:
-    """Return attrs with ``metadata`` carrying this package's version and user ID. Never raises."""
+def _links_metadata(links: "Findings | None") -> "dict | None":
+    """Return the span's extracted links for metadata, or None when off, empty or unserializable."""
+    if links is None:
+        return None
     try:
-        ours = {"version": core.version()}
+        if not env.extract_enabled:
+            return None
+        found = links.to_metadata()
+        if not found:
+            return None
+        json.dumps(found, allow_nan=False)
+        return found
+    except Exception:
+        return None
+
+
+def _with_package_metadata(attrs: dict, service_name: str, links: "Findings | None" = None) -> dict:
+    """Return attrs with ``metadata`` carrying this package's version, user ID and extracted links. Never raises."""
+    try:
+        ours: dict = {"version": core.version()}
         user_id = env.get_user_id(service_name) or attrs.get("user.id")
         if user_id:
             ours["user_id"] = str(user_id)
+        found = _links_metadata(links)
+        if found:
+            ours["links"] = found
 
         existing = attrs.get("metadata")
         if existing is None:
@@ -1656,6 +1713,7 @@ def build_span(
     scope_name: str = "coding-harness-tracing",
     status_code: int = 1,
     status_message: str = "",
+    links: "Findings | None" = None,
 ) -> dict:
     """Build an OTLP JSON span payload.
 
@@ -1667,11 +1725,14 @@ def build_span(
     Python does the same: f"{int(start_ms)}000000"
 
     If end_ms is empty/None/0, defaults to start_ms (matches bash: end="${7:-$start}").
+
+    ``links`` holds links found in this span's own text; they go under ``links`` in the metadata
+    object only while ``ARIZE_EXTRACT`` is on.
     """
     attrs = {} if attrs is None else dict(attrs)
     for k, v in env.custom_attributes(service_name).items():
         attrs.setdefault(k, v)
-    attrs = _with_package_metadata(attrs, service_name)
+    attrs = _with_package_metadata(attrs, service_name, links)
 
     start = int(start_ms) if start_ms else 0
     end = int(end_ms) if end_ms else start
