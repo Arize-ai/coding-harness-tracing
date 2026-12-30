@@ -207,6 +207,8 @@ An old `~/.arize/harness/venv` install is moved over by `install.sh update` or a
 
 `install.sh` doesn't save a copy of itself, and moving an old install over removes the old tree's `~/.arize/harness/install.sh`. Afterwards, use `arize-harness status` and `arize-harness uninstall`, and the curl command for `update`. `install.sh` refuses to touch an `arize-harness` installed another way, such as with pipx, as a binary, or system-wide.
 
+Full uninstall stops if the old venv is still present: Copilot hooks in other repositories, or other old hooks, may still use it. Run `arize-harness uninstall copilot` in each repository where Copilot tracing was installed, and remove any other hooks that still use the old venv. Once those hooks are cleaned up, run `arize-harness uninstall --all --confirm-legacy-hooks-cleaned`, or add `--confirm-legacy-hooks-cleaned` to `install.sh uninstall`. The confirmation is needed even if Copilot is no longer listed in the shared config, because the installer does not track every repository.
+
 With no terminal to answer on — CI, a cron job, a script — it takes the stored values instead of failing. Credentials aren't re-read on that path, even though a non-interactive `setup` replaces them; only the project name is confirmed, and it keeps whatever is in `config.json`.
 
 `arize-harness update` changes nothing: it prints the command that updates the install it runs from (`uv tool upgrade coding-harness-tracing`, `pipx upgrade coding-harness-tracing`, `install.bat update`, re-running `install.sh`, or downloading a new binary) and exits non-zero. Hooks run the command link, so no re-setup is needed after an upgrade.

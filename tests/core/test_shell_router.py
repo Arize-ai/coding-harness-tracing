@@ -512,7 +512,7 @@ class TestUninstall:
 
     def test_old_install_full_wipe_uninstalls_each_harness_first(self, box):
         box.make_old_install("claude-code", "codex")
-        assert box.run("uninstall").returncode == 0
+        assert box.run("uninstall", "--confirm-legacy-hooks-cleaned").returncode == 0
         venv_calls = [c for c in box.calls() if c.startswith("venv-python -m")]
         assert venv_calls == [
             "venv-python -m tracing.claude_code.install uninstall",
@@ -520,6 +520,40 @@ class TestUninstall:
             "venv-python -m core.setup.wipe",
         ]
         assert not box.install_dir.exists()
+
+    def test_retained_venv_blocks_full_uninstall_until_hooks_are_cleaned(self, box):
+        box.make_old_install("claude-code", "copilot")
+        assert box.run("claude").returncode == 0
+        repo = box.root / "other-repo" / ".github" / "hooks"
+        repo.mkdir(parents=True)
+        hooks = repo / "hooks.json"
+        hooks.write_text(json.dumps({"command": str(box.install_dir / "venv/bin/arize-hook-copilot-stop")}))
+        before_config = (box.install_dir / "config.json").read_bytes()
+        box.log.write_text("")
+
+        result = box.run("uninstall")
+        assert result.returncode == 1
+        assert "uninstall copilot" in result.stderr
+        assert "--confirm-legacy-hooks-cleaned" in result.stderr
+        assert (box.install_dir / "config.json").read_bytes() == before_config
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert box.tool_link.exists()
+        assert hooks.exists()
+        assert not any(" uninstall" in call for call in box.calls())
+
+        # A per-repo cleanup may remove the shared Copilot inventory entry.
+        box.configure("claude-code")
+        assert box.run("uninstall").returncode == 1
+        assert (box.install_dir / "venv/bin/python").exists()
+        hooks.unlink()
+        result = box.run("uninstall", "--confirm-legacy-hooks-cleaned")
+        assert result.returncode == 0, result.stderr
+        assert not box.install_dir.exists()
+        assert not box.tool_link.exists()
+
+    @pytest.mark.parametrize("args", [("status",), ("update",), ("uninstall", "copilot")])
+    def test_cleanup_confirmation_only_applies_to_full_uninstall(self, box, args):
+        assert box.run(*args, "--confirm-legacy-hooks-cleaned").returncode == 2
 
     @pytest.mark.parametrize("args", [("uninstall",), ("uninstall", "claude")])
     def test_nothing_installed_exits_1(self, box, args):

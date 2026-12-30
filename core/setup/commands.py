@@ -353,6 +353,8 @@ def _full_uninstall_harnesses() -> list[str]:
 def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.harness is not None and args.all:
         parser.error("give a harness name or --all, not both")
+    if args.confirm_legacy_hooks_cleaned and not args.all:
+        parser.error("--confirm-legacy-hooks-cleaned requires --all")
     if args.scope == "system":
         rc = _uninstall_system_scope(args)
         if rc is not None:
@@ -372,6 +374,15 @@ def _cmd_uninstall(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if not args.all:
         err("uninstall needs a harness name, or --all to remove everything. Nothing was changed.")
         return 2
+
+    if VENV_DIR.is_dir() and not args.confirm_legacy_hooks_cleaned:
+        err(
+            "Kept the installation: an old venv may still be used by hooks, including Copilot hooks in other "
+            "repositories. Remove the hooks from each repository with `arize-harness uninstall copilot`, "
+            "clean up any other hooks using the old venv, then run "
+            "`arize-harness uninstall --all --confirm-legacy-hooks-cleaned`."
+        )
+        return 1
 
     from core.setup.wipe import wipe_shared_runtime
 
@@ -519,6 +530,11 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("harness", nargs="?", help="harness to remove")
     uninstall.add_argument(
         "--all", action="store_true", help="remove every harness, then ~/.arize/harness config, state and logs"
+    )
+    uninstall.add_argument(
+        "--confirm-legacy-hooks-cleaned",
+        action="store_true",
+        help="confirm hooks in all repositories that use the old venv have been removed before full uninstall",
     )
     uninstall.add_argument(
         "--scope",

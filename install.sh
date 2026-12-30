@@ -427,10 +427,20 @@ cmd_uninstall() {
     if [[ -n "$harness" ]]; then
         harness_dir "$harness" >/dev/null || { err "Unknown harness: ${harness}"; usage; exit 1; }
     fi
+    if [[ -z "$harness" && -d "$VENV_DIR" && -z "$CONFIRM_LEGACY_HOOKS_CLEANED" ]]; then
+        err "Kept the installation: an old venv may still be used by hooks, including Copilot hooks in other repositories."
+        err "Run 'arize-harness uninstall copilot' in each affected repository (or 'install.sh uninstall copilot' for an old install), and remove any other hooks using the old venv."
+        err "Then run 'install.sh uninstall --confirm-legacy-hooks-cleaned'."
+        exit 1
+    fi
     find_uv || true
     if uv_tool_installed; then
         if [[ -n "$harness" ]]; then "$(tool_harness)" uninstall "$harness"; return; fi
-        "$(tool_harness)" uninstall --all
+        if [[ -n "$CONFIRM_LEGACY_HOOKS_CLEANED" ]]; then
+            "$(tool_harness)" uninstall --all --confirm-legacy-hooks-cleaned
+        else
+            "$(tool_harness)" uninstall --all
+        fi
         if [[ -n "$UV" ]]; then "$UV" tool uninstall "$PACKAGE"
         else warn "uv not found; remove the ${PACKAGE} uv tool with \`uv tool uninstall ${PACKAGE}\`"; fi
         # Left by a migration that stopped before removing it.
@@ -522,6 +532,7 @@ Flags:
                         (ARIZE_WHEEL_DIR). Needs uv and Python 3.11+ already
                         on the machine.
   --with-skills         Copy harness skills into .agents/skills/
+  --confirm-legacy-hooks-cleaned  With full uninstall: confirm hooks using the old venv were removed
   --json                With `status`: emit machine-readable JSON. Exit code is
                         0 all wired up, 1 nothing configured, 2 hooks missing.
   --non-interactive, -y Ask nothing; use defaults, saved values, and settings
@@ -550,6 +561,7 @@ EOF
 
 # -- Main dispatch -----------------------------------------------------------
 JSON=""
+CONFIRM_LEGACY_HOOKS_CLEANED=""
 main() {
     local cmd="${1:-}"; shift || true
     local subcmd=""
@@ -558,6 +570,7 @@ main() {
             --non-interactive|-y) export ARIZE_NONINTERACTIVE=1 ;;
             --json) JSON="--json" ;;
             --with-skills) SETUP_ARGS+=(--with-skills) ;;
+            --confirm-legacy-hooks-cleaned) CONFIRM_LEGACY_HOOKS_CLEANED=1 ;;
             --version|--branch|--wheel-dir|--backend)
                 [[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a value"
                 case "$1" in
@@ -576,6 +589,9 @@ main() {
 
     [[ -n "$INSTALL_BRANCH" && -n "$INSTALL_VERSION" ]] && usage_error "--branch and --version can't be used together"
     [[ -n "$INSTALL_BRANCH" && -n "$WHEEL_DIR" ]] && usage_error "--branch and --wheel-dir can't be used together"
+    if [[ -n "$CONFIRM_LEGACY_HOOKS_CLEANED" && ( "$cmd" != uninstall || -n "$subcmd" ) ]]; then
+        usage_error "--confirm-legacy-hooks-cleaned is only for full uninstall"
+    fi
     if [[ -n "$WHEEL_DIR" ]]; then
         [[ -d "$WHEEL_DIR" ]] || { err "--wheel-dir needs a directory; got '${WHEEL_DIR}'"; exit 1; }
         WHEEL_DIR="$(cd "$WHEEL_DIR" && pwd)"
