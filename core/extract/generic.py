@@ -11,6 +11,7 @@ from core.extract.urls import ParsedUrl
 class GenericUrlExtractor:
     name = "url"
     sources: tuple[str, ...] = ("*",)
+    samples: tuple[str, ...] = ("https://example.com/doc",)
 
     def extract(self, text: str, urls: Sequence[ParsedUrl], ctx: Context) -> Iterable[Finding]:
         for url in urls:

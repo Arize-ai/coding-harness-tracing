@@ -4,24 +4,22 @@ import time
 
 import pytest
 
-from core.extract import Context, all_extractors
+from core.extract import Context, Finding, all_extractors
 from core.extract.urls import find_urls, sanitize
 
 CTX = Context(harness="claude-code", source="output.value", tool_name="Bash")
 SECRET = "zzSECRETzz"
 
-# URL shapes every built-in extractor recognizes, each carrying the secret where sanitizing must drop it.
-_SHAPES = [
-    "https://github.com/o/r/pull/1",
-    "https://gitlab.com/g/p/-/merge_requests/2",
-    "https://github.com/o/r/commit/abcdef1",
-    "https://www.notion.so/Page-0123456789abcdef0123456789abcdef",
-    "https://acme.notion.site/0123456789abcdef0123456789abcdee",
-    "https://example.com/doc",
-]
-SECRET_TEXT = " ".join(
-    f"{u.replace('https://', f'https://user:{SECRET}@')}?token={SECRET}&a=1#{SECRET} ({u}?k={SECRET})" for u in _SHAPES
-)
+
+def _with_secrets(url):
+    """The URL with the secret in userinfo, path params, query and fragment, bare and in parentheses."""
+    planted = url.replace("://", f"://user:{SECRET}@", 1) + f";s={SECRET}?token={SECRET}&a=1#{SECRET}"
+    return f"{planted} ({url}?k={SECRET})"
+
+
+def _secret_text(extractor):
+    return " ".join(_with_secrets(u) for u in extractor.samples)
+
 
 PATHOLOGICAL = [
     "",
@@ -50,6 +48,7 @@ def extractor(request):
 def test_name_and_sources(extractor):
     assert isinstance(extractor.name, str) and extractor.name.isidentifier()
     assert isinstance(extractor.sources, tuple) and all(isinstance(p, str) for p in extractor.sources)
+    assert extractor.samples and all(sanitize(u) is not None for u in extractor.samples)
 
 
 def test_names_unique():
@@ -64,21 +63,45 @@ def test_pathological_input(extractor, text):
     assert time.monotonic() - start < 2.0
 
 
-def test_finds_something(extractor):
-    assert _run(extractor, SECRET_TEXT)
+def test_matches_each_sample_with_secrets(extractor):
+    for url in extractor.samples:
+        assert _run(extractor, _with_secrets(url)), url
 
 
 def test_kinds_are_namespaced(extractor):
-    for f in _run(extractor, SECRET_TEXT):
+    for f in _run(extractor, _secret_text(extractor)):
         assert f.kind == extractor.name or f.kind.startswith(extractor.name + ".")
 
 
 def test_deterministic(extractor):
-    assert _run(extractor, SECRET_TEXT) == _run(extractor, SECRET_TEXT)
+    text = _secret_text(extractor)
+    assert _run(extractor, text) == _run(extractor, text)
 
 
 def test_values_sanitized(extractor):
-    for f in _run(extractor, SECRET_TEXT):
+    for f in _run(extractor, _secret_text(extractor)):
         parsed = sanitize(f.value)
         assert parsed is not None and parsed.value == f.value
         assert SECRET not in f.value and SECRET not in repr(dict(f.attrs))
+
+
+class _Linear:
+    name = "linear"
+    sources = ("*",)
+    samples = ("https://linear.app/acme/issue/ENG-1",)
+
+    def extract(self, text, urls, ctx):
+        for u in urls:
+            if u.host == "linear.app":
+                yield Finding("linear.issue", u.value, {"host": u.host}, origin=u.value)
+
+
+def test_contract_runs_unchanged_on_a_new_extractor():
+    new = _Linear()
+    test_name_and_sources(new)
+    test_matches_each_sample_with_secrets(new)
+    test_kinds_are_namespaced(new)
+    test_deterministic(new)
+    test_values_sanitized(new)
+    for text in PATHOLOGICAL:
+        test_pathological_input(new, text)

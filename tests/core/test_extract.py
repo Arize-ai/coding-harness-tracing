@@ -6,7 +6,7 @@ import pytest
 
 import core.extract as extract
 from core.extract import Context, Finding, Findings, scan, scan_value
-from core.extract.urls import MAX_URL_CHARS, MAX_URLS, find_urls, sanitize
+from core.extract.urls import MAX_URL_CHARS, MAX_URLS, clip, find_urls, sanitize
 
 CTX = Context(harness="claude-code", source="output.value", tool_name="Bash")
 PR = "https://github.com/o/r/pull/1"
@@ -63,6 +63,20 @@ class TestUrls:
 
     def test_strips_userinfo_query_fragment(self):
         assert _values("https://user:SECRET1@a.com/p?token=SECRET2#SECRET3") == ["https://a.com/p"]
+
+    def test_strips_path_params(self):
+        assert _values("https://a.com/x;jsessionid=SECRET1/y;v=SECRET2") == ["https://a.com/x/y"]
+
+    @pytest.mark.parametrize("limit", [0, 5, 13, 14, 15, 40])
+    def test_clip_never_splits_a_url(self, limit):
+        text = "see https://a.com/long/path done"
+        clipped = clip(text, limit)
+        assert len(clipped) <= limit
+        assert _values(clipped) in ([], ["https://a.com/long/path"])
+        assert text.startswith(clipped)
+
+    def test_clip_keeps_text_ending_at_a_stop(self):
+        assert clip("https://a.com/x rest", 15) == "https://a.com/x"
 
     @pytest.mark.parametrize(
         "raw",
@@ -178,6 +192,11 @@ class TestScan:
         assert _scan(inside + " https://github.com/o/r/pull/2")["git.pr"][-1]["number"] == 1
         assert _scan(" " + inside) == {}
 
+    def test_url_straddling_the_cap_is_dropped(self):
+        long_pr = "https://github.com/o/r/pull/12345"
+        text = " " * (extract.MAX_SCAN_CHARS - len(long_pr) + 3) + long_pr
+        assert _scan(text) == {}
+
     def test_raising_extractor_drops_only_its_own(self, monkeypatch):
         monkeypatch.setattr(extract, "REGISTRY", (_Spy(raises=True), *extract.REGISTRY))
         assert set(_scan(PR, extractors={"spy", "git"})) == {"git.pr"}
@@ -201,6 +220,7 @@ class TestScan:
         class Linear:
             name = "linear"
             sources = ("*",)
+            samples = ("https://linear.app/t/issue/ENG-1",)
 
             def extract(self, text, urls, ctx):
                 for u in urls:
@@ -243,9 +263,13 @@ class TestScanValue:
         spy = _Spy()
         monkeypatch.setattr(extract, "REGISTRY", (spy,))
         big = "a" * (extract.MAX_SCAN_CHARS - 10)
-        self._run([big, "b" * 20, "c"], extractors={"spy"})
+        self._run([big, "b " * 10, "c"], extractors={"spy"})
         assert sum(len(c[0]) for c in spy.calls) == extract.MAX_SCAN_CHARS
         assert len(spy.calls) == 2
+
+    def test_url_straddling_the_budget_is_dropped(self):
+        long_pr = "https://github.com/o/r/pull/12345"
+        assert self._run(["x " * ((extract.MAX_SCAN_CHARS - 30) // 2), long_pr]) == {}
 
     def test_deep_nesting_does_not_raise(self):
         value: object = PR

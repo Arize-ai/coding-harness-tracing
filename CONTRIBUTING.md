@@ -204,9 +204,9 @@ uv run pytest tests/core/test_status.py tests/core/test_wire_entry_points.py tes
 
 `core/extract/` finds links (pull requests, Notion pages and so on) in span text before it is redacted. To add a kind of link:
 
-1. Add a module under `core/extract/` with a class that has a `name`, a `sources` tuple of glob patterns over span attribute names, and an `extract(text, urls, ctx)` method that yields `Finding`s. Each `kind` is the `name` or starts with `<name>.`, each `value` is a sanitized URL, and `origin` is the URL it came from.
+1. Add a module under `core/extract/` with a class that has a `name`, a `sources` tuple of glob patterns over span attribute names, a `samples` tuple of URLs it must match, and an `extract(text, urls, ctx)` method that yields `Finding`s. Each `kind` is the `name` or starts with `<name>.`, each `value` is a sanitized URL, and `origin` is the URL it came from.
 2. Append an instance to `REGISTRY` in `core/extract/__init__.py`.
-3. Add positive and negative cases to `tests/core/test_extract_extractors.py`. `tests/core/test_extract_contract.py` runs the shared checks (pathological input, determinism, sanitized values) on every registered extractor without changes.
+3. Add positive and negative cases to `tests/core/test_extract_extractors.py`. `tests/core/test_extract_contract.py` runs the shared checks on every registered extractor without changes: pathological input, determinism, and a secret planted in each sample's userinfo, path parameters, query and fragment never reaching a finding.
 
 Extractors must use only the standard library and must not run subprocesses, touch the network or read files.
 

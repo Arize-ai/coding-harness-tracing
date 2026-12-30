@@ -57,6 +57,11 @@ def _finding(kind: str, url: ParsedUrl, repo: Sequence[str], suffix: str, **attr
 class GitExtractor:
     name = "git"
     sources: tuple[str, ...] = ("*",)
+    samples: tuple[str, ...] = (
+        "https://github.com/o/r/pull/1",
+        "https://gitlab.com/g/p/-/merge_requests/2",
+        "https://github.com/o/r/commit/abcdef1",
+    )
 
     def extract(self, text: str, urls: Sequence[ParsedUrl], ctx: Context) -> Iterable[Finding]:
         for url in urls:

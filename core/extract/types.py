@@ -34,5 +34,6 @@ class Finding:
 class Extractor(Protocol):
     name: str
     sources: tuple[str, ...]  # fnmatch patterns over Context.source
+    samples: tuple[str, ...]  # URLs it must match; the contract tests plant secrets in them
 
     def extract(self, text: str, urls: Sequence[ParsedUrl], ctx: Context) -> Iterable[Finding]: ...

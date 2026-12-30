@@ -16,7 +16,7 @@ from core.extract.generic import GenericUrlExtractor
 from core.extract.git import GitExtractor
 from core.extract.notion import NotionExtractor
 from core.extract.types import Context, Extractor, Finding
-from core.extract.urls import MAX_URL_CHARS, ParsedUrl, find_urls
+from core.extract.urls import MAX_URL_CHARS, ParsedUrl, clip, find_urls
 
 __all__ = [
     "Context",
@@ -111,7 +111,7 @@ def scan(
     try:
         if not isinstance(text, str) or not text or not _allowed(ctx.source, sources):
             return
-        text = text[:MAX_SCAN_CHARS]
+        text = clip(text, MAX_SCAN_CHARS)
         urls = find_urls(text)
         for extractor in all_extractors():
             if extractor.name not in extractors or not _allowed(ctx.source, extractor.sources):
@@ -166,8 +166,9 @@ def scan_value(
         for path, leaf in _leaves(value, ctx.path, 0):
             if budget <= 0:
                 return
-            leaf = leaf[:budget]
-            budget -= len(leaf)
+            used = min(len(leaf), budget)
+            leaf = clip(leaf, budget)
+            budget -= used
             leaf_ctx = Context(ctx.harness, ctx.source, ctx.tool_name, path)
             scan(leaf, leaf_ctx, sink, extractors=extractors, sources=sources)
     except Exception:

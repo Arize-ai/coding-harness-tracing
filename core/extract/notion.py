@@ -31,6 +31,10 @@ def _page_id(url: ParsedUrl) -> str | None:
 class NotionExtractor:
     name = "notion"
     sources: tuple[str, ...] = ("*",)
+    samples: tuple[str, ...] = (
+        "https://www.notion.so/Page-0123456789abcdef0123456789abcdef",
+        "https://acme.notion.site/0123456789abcdef0123456789abcdee",
+    )
 
     def extract(self, text: str, urls: Sequence[ParsedUrl], ctx: Context) -> Iterable[Finding]:
         for url in urls:

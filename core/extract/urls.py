@@ -10,7 +10,8 @@ MAX_URL_CHARS = 2048
 MAX_URLS = 200
 
 # Stops at whitespace, quotes, angle brackets, backslashes (escaped JSON) and table pipes.
-_URL_RE = re.compile(r"https?://[^\s<>\"'`\\|]+", re.IGNORECASE)
+_STOP = "<>\"'`\\|"
+_URL_RE = re.compile(rf"https?://[^\s{re.escape(_STOP)}]+", re.IGNORECASE)
 _TRAILING = ".,;:!?*_~"
 _PAIRS = {")": "(", "]": "[", "}": "{"}
 _HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
@@ -61,8 +62,25 @@ def sanitize(raw: str) -> ParsedUrl | None:
     if scheme not in ("http", "https") or not _HOST_RE.fullmatch(host):
         return None
     netloc = f"{host}:{port}" if port is not None else host
-    path = parts.path
+    # ;params (e.g. jsessionid) carry session tokens.
+    path = "/".join(seg.split(";", 1)[0] for seg in parts.path.split("/"))
     return ParsedUrl(value=f"{scheme}://{netloc}{path}", scheme=scheme, host=host, path=path)
+
+
+def _stops(ch: str) -> bool:
+    return ch.isspace() or ch in _STOP
+
+
+def clip(text: str, limit: int) -> str:
+    """Return at most ``limit`` chars of text, dropping a URL the cut would split."""
+    if len(text) <= limit:
+        return text
+    if _stops(text[limit]):
+        return text[:limit]
+    end = limit
+    while end and not _stops(text[end - 1]):
+        end -= 1
+    return text[:end]
 
 
 def find_urls(text: str) -> list[ParsedUrl]:
