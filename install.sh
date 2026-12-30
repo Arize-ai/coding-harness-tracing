@@ -312,7 +312,7 @@ reregister() {
     for key in $keys; do
         [[ "$key" == "$skip" || "$key" == copilot ]] && continue
         info "Re-registering ${key}..." >&2
-        ARIZE_KEEP_SAVED_BACKEND=1 run_with_tty "$AH" setup "$key" "$@" >&2 || failed="${failed} ${key}"
+        ARIZE_KEEP_SAVED_BACKEND=1 ARIZE_SKIP_SKILL_REFRESH=1 run_with_tty "$AH" setup "$key" "$@" >&2 || failed="${failed} ${key}"
     done
     echo "$failed"
 }
@@ -324,21 +324,24 @@ reregister_kiro_agents() {
         [[ "$file" == */.kiro/agents/*.json ]] || continue
         name=$(basename "$file" .json)
         info "Re-registering kiro agent ${name}..." >&2
-        ARIZE_KIRO_AGENT="$name" ARIZE_KIRO_SET_DEFAULT=false ARIZE_KEEP_SAVED_BACKEND=1 \
+        ARIZE_KIRO_AGENT="$name" ARIZE_KIRO_SET_DEFAULT=false ARIZE_KEEP_SAVED_BACKEND=1 ARIZE_SKIP_SKILL_REFRESH=1 \
             run_with_tty "$AH" setup kiro --non-interactive >&2 || failed="${failed} kiro:${name}"
     done <<< "$1"
     echo "$failed"
 }
 
-# Removes the old venv and source tree; config, state, logs, manifest and plugin folder stay.
+# Removes the old venv and source tree, retaining skill targets and user state.
 remove_old_install() {
     local name
+    local keep_tracing=""
     if compgen -G "${INSTALL_DIR}/tracing/*/skills" >/dev/null; then
-        warn "Skill links older installs made into ${INSTALL_DIR}/tracing will stop working; re-run setup with --with-skills where you used them."
+        keep_tracing=1
+        info "Keeping ${INSTALL_DIR}/tracing for existing skill links."
     fi
     local had_script=""
     [[ -f "${INSTALL_DIR}/install.sh" ]] && had_script=1
     for name in "${OLD_TREE_NAMES[@]}"; do
+        [[ "$name" != tracing || -z "$keep_tracing" ]] || continue
         rm -rf "${INSTALL_DIR:?}/${name}"
     done
     rm -rf "${INSTALL_DIR}"/*.egg-info
@@ -518,7 +521,7 @@ Flags:
   --wheel-dir DIR       Install from local wheels in DIR with no network
                         (ARIZE_WHEEL_DIR). Needs uv and Python 3.11+ already
                         on the machine.
-  --with-skills         Symlink harness skills into .agents/skills/
+  --with-skills         Copy harness skills into .agents/skills/
   --json                With `status`: emit machine-readable JSON. Exit code is
                         0 all wired up, 1 nothing configured, 2 hooks missing.
   --non-interactive, -y Ask nothing; use defaults, saved values, and settings

@@ -33,6 +33,8 @@ The installer prompts for your backend (Phoenix or Arize AX) and project name, w
 
 Pass `--with-skills` to also copy the `manage-claude-code-tracing` skill into the current directory's `.agents/skills/` so Claude can help you manage the configuration interactively.
 
+If this project already has a skill installed by setup, running setup again for that harness refreshes it without requiring `--with-skills`. Older installations may have linked skills into the old checkout; those links remain usable until setup replaces them in each project.
+
 ### Claude Code marketplace
 
 The marketplace flow registers the hooks but skips the interactive wizard, so backend credentials and content-logging preferences must be set directly in `~/.arize/harness/settings/claude-code.json` under `env`:

@@ -372,10 +372,20 @@ class TestMigration:
         assert _setups(box) == ["setup claude --non-interactive", "setup codex --non-interactive"]
         assert not (box.install_dir / "venv").exists()
         for rel in OLD_TREE:
-            assert not (box.install_dir / rel).exists(), rel
+            assert (box.install_dir / rel).exists() == rel.startswith("tracing/"), rel
         for rel in KEPT + ["config.json"]:
             assert (box.install_dir / rel).exists(), rel
-        assert "Skill links" in result.stdout + result.stderr
+        assert "Keeping" in result.stdout
+
+    def test_old_skill_links_in_other_projects_survive_migration(self, box):
+        box.make_old_install("claude-code", "codex")
+        target = box.install_dir / "tracing" / "claude_code" / "skills" / "x"
+        link = box.root / "other-project" / ".agents" / "skills" / "x"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        result = box.run("codex")
+        assert result.returncode == 0, result.stderr
+        assert (link / "SKILL.md").read_text() == "x"
 
     @pytest.mark.parametrize("failing", ["claude", "codex"])
     def test_failed_setup_leaves_the_old_install_intact(self, box, failing):

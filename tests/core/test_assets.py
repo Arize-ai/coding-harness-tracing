@@ -306,6 +306,62 @@ class TestWrite:
 
 
 class TestSkills:
+    @POSIX_ONLY
+    def test_setup_without_flag_migrates_only_selected_harness_link(self, tmp_path, install_dir, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        dest = tmp_path / ".agents" / "skills"
+        dest.mkdir(parents=True)
+        for harness in ("cursor", "codex"):
+            old = install_dir / "tracing" / harness / "skills" / f"manage-{harness}-tracing"
+            old.mkdir(parents=True)
+            (old / "SKILL.md").write_text("old")
+            (dest / old.name).symlink_to(old)
+        monkeypatch.setattr(commands, "preflight_backend_replacement", lambda *a, **kw: None)
+        monkeypatch.setattr(commands, "migrate_yaml_config", lambda: False)
+        monkeypatch.setattr(
+            commands.install_table, "load", lambda key: type("Installer", (), {"install": lambda: None})
+        )
+
+        assert commands._setup_one("cursor", False, None)
+        cursor = dest / "manage-cursor-tracing"
+        assert not cursor.is_symlink()
+        assert (cursor / "SKILL.md").read_bytes() == (
+            TRACING / "cursor/skills/manage-cursor-tracing/SKILL.md"
+        ).read_bytes()
+        assert (dest / "manage-codex-tracing").is_symlink()
+        assert (dest / "manage-codex-tracing" / "SKILL.md").read_text() == "old"
+
+    def test_setup_without_flag_does_not_create_skills(self, tmp_path):
+        assets.refresh_existing_skills("cursor", tmp_path)
+        assert not (tmp_path / ".agents").exists()
+
+    def test_setup_without_flag_refreshes_owned_copy(self, tmp_path):
+        assets.install_skills("cursor", tmp_path)
+        skill = tmp_path / ".agents/skills/manage-cursor-tracing/SKILL.md"
+        skill.write_text("old")
+        assets.refresh_existing_skills("cursor", tmp_path)
+        assert skill.read_bytes() == (TRACING / "cursor/skills/manage-cursor-tracing/SKILL.md").read_bytes()
+
+    @POSIX_ONLY
+    def test_failed_replacement_restores_old_link(self, tmp_path, install_dir, monkeypatch):
+        old = install_dir / "tracing/cursor/skills/manage-cursor-tracing"
+        old.mkdir(parents=True)
+        (old / "SKILL.md").write_text("old")
+        link = tmp_path / ".agents/skills/manage-cursor-tracing"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(old)
+
+        def fail_write(target, data):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("partial")
+            raise OSError("injected write failure")
+
+        monkeypatch.setattr(assets, "_write_bytes", fail_write)
+        with pytest.raises(OSError, match="injected write failure"):
+            assets.refresh_existing_skills("cursor", tmp_path)
+        assert link.is_symlink()
+        assert (link / "SKILL.md").read_text() == "old"
+
     def test_copies_not_symlinks(self, tmp_path):
         assets.install_skills("cursor", tmp_path)
         skill = tmp_path / ".agents" / "skills" / "manage-cursor-tracing"

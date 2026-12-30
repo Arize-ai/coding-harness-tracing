@@ -169,6 +169,10 @@ def _setup_one(key: str, with_skills: bool, backend: Optional[str]) -> bool:
             if with_skills:
                 warn(f"{key} has no skills to install; ignoring --with-skills")
             installer.install()
+        if not with_skills and os.environ.get("ARIZE_SKIP_SKILL_REFRESH") != "1":
+            from core.setup.assets import refresh_existing_skills
+
+            refresh_existing_skills(key)
     except NotRegistered as e:
         err(str(e))
         return False

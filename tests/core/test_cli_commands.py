@@ -370,6 +370,43 @@ def fake_installers(monkeypatch, tmp_path):
 
 
 class TestWithSkills:
+    @POSIX_ONLY
+    def test_real_setup_migrates_existing_link_without_flag(self, tmp_path) -> None:
+        home = _home(tmp_path)
+        old = home / ".arize/harness/tracing/claude_code/skills/manage-claude-code-tracing"
+        old.mkdir(parents=True)
+        (old / "SKILL.md").write_text("old skill")
+        link = home / ".agents/skills/manage-claude-code-tracing"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(old)
+        result = _cli(home, "setup", "claude", "-y", **creds_env())
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not link.is_symlink()
+        assert (link / "SKILL.md").read_bytes() == (
+            REPO_ROOT / "tracing/claude_code/skills/manage-claude-code-tracing/SKILL.md"
+        ).read_bytes()
+        assert (old / "SKILL.md").read_text() == "old skill"
+
+    @POSIX_ONLY
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_real_setup_failure_preserves_existing_link(self, tmp_path) -> None:
+        home = _home(tmp_path)
+        old = home / ".arize/harness/tracing/claude_code/skills/manage-claude-code-tracing"
+        old.mkdir(parents=True)
+        (old / "SKILL.md").write_text("old skill")
+        link = home / ".agents/skills/manage-claude-code-tracing"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(old)
+        link.parent.chmod(0o555)
+        try:
+            result = _cli(home, "setup", "claude", "-y", **creds_env())
+        finally:
+            link.parent.chmod(0o755)
+        assert result.returncode != 0
+        assert "cannot replace" in result.stderr
+        assert link.is_symlink()
+        assert (link / "SKILL.md").read_text() == "old skill"
+
     def test_reaches_an_installer_that_takes_it(self, fake_installers) -> None:
         assert cli.main(["setup", "claude", "--with-skills", "-y"]) == 0
         assert fake_installers["claude-code"] == [("install", {"with_skills": True})]
