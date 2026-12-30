@@ -636,6 +636,29 @@ def install_skills(harness: str, target_dir: Optional[Path] = None) -> None:
         _install_skills_locked(harness, skills, _skills_dest(target_dir))
 
 
+def refresh_existing_skills(harness: str, target_dir: Optional[Path] = None) -> None:
+    """Refresh skills previously installed for this harness in the current project."""
+    skills = skill_files(harness)
+    if not skills:
+        return
+    dest = _skills_dest(target_dir)
+    with _operation_lock():
+        old_root = _old_skills_root(harness)
+        ours = recorded(harness)
+        existing = [
+            (name, rel)
+            for name, rel in skills
+            if ((dest / name).is_symlink() and _points_into(dest / name, old_root))
+            or (
+                not (dest / name).is_symlink()
+                and (dest / name / rel.split("/", 2)[2]).is_file()
+                and str(dest / name / rel.split("/", 2)[2]) in ours
+            )
+        ]
+        if existing:
+            _install_skills_locked(harness, existing, dest)
+
+
 def _install_skills_locked(harness: str, skills: List[Tuple[str, str]], dest: Path) -> None:
     old_root = _old_skills_root(harness)
     ours = recorded(harness)
@@ -655,7 +678,23 @@ def _install_skills_locked(harness: str, skills: List[Tuple[str, str]], dest: Pa
             continue
         specs.append((rel, target, "copy", skill_dir))
     if specs:
-        write_files(harness, specs, unlink_first=old_links)
+        old_targets = {link: os.readlink(link) for link in old_links}
+        try:
+            write_files(harness, specs, unlink_first=old_links)
+        except BaseException:
+            for link, target in old_targets.items():
+                if link.is_symlink():
+                    continue
+                try:
+                    for _rel, path, _kind, root in specs:
+                        if root == link and path.is_file() and not path.is_symlink():
+                            path.unlink()
+                    if link.is_dir():
+                        link.rmdir()
+                    link.symlink_to(target, target_is_directory=True)
+                except OSError as e:
+                    _setup.err(f"could not restore skill link {link} -> {target}: {e}")
+            raise
 
 
 def remove_old_skill_links(harness: str, target_dir: Optional[Path] = None) -> None:

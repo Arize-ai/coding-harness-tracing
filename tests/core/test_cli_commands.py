@@ -370,6 +370,43 @@ def fake_installers(monkeypatch, tmp_path):
 
 
 class TestWithSkills:
+    @POSIX_ONLY
+    def test_real_setup_migrates_existing_link_without_flag(self, tmp_path) -> None:
+        home = _home(tmp_path)
+        old = home / ".arize/harness/tracing/claude_code/skills/manage-claude-code-tracing"
+        old.mkdir(parents=True)
+        (old / "SKILL.md").write_text("old skill")
+        link = home / ".agents/skills/manage-claude-code-tracing"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(old)
+        result = _cli(home, "setup", "claude", "-y", **creds_env())
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not link.is_symlink()
+        assert (link / "SKILL.md").read_bytes() == (
+            REPO_ROOT / "tracing/claude_code/skills/manage-claude-code-tracing/SKILL.md"
+        ).read_bytes()
+        assert (old / "SKILL.md").read_text() == "old skill"
+
+    @POSIX_ONLY
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_real_setup_failure_preserves_existing_link(self, tmp_path) -> None:
+        home = _home(tmp_path)
+        old = home / ".arize/harness/tracing/claude_code/skills/manage-claude-code-tracing"
+        old.mkdir(parents=True)
+        (old / "SKILL.md").write_text("old skill")
+        link = home / ".agents/skills/manage-claude-code-tracing"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(old)
+        link.parent.chmod(0o555)
+        try:
+            result = _cli(home, "setup", "claude", "-y", **creds_env())
+        finally:
+            link.parent.chmod(0o755)
+        assert result.returncode != 0
+        assert "cannot replace" in result.stderr
+        assert link.is_symlink()
+        assert (link / "SKILL.md").read_text() == "old skill"
+
     def test_reaches_an_installer_that_takes_it(self, fake_installers) -> None:
         assert cli.main(["setup", "claude", "--with-skills", "-y"]) == 0
         assert fake_installers["claude-code"] == [("install", {"with_skills": True})]
@@ -532,6 +569,25 @@ class TestUninstall:
         assert wipe == [True]
         assert "Unknown harness: bogus (skipping)" in capsys.readouterr().err
 
+    def test_old_venv_requires_cleanup_confirmation_before_full_uninstall(
+        self, wipe, fake_installers, install_state, monkeypatch, tmp_path, capsys
+    ) -> None:
+        old_venv = tmp_path / "venv"
+        old_venv.mkdir()
+        monkeypatch.setattr(commands, "VENV_DIR", old_venv)
+        assert cli.main(["uninstall", "--all"]) == 1
+        assert "--confirm-legacy-hooks-cleaned" in capsys.readouterr().err
+        assert old_venv.is_dir()
+        assert not wipe and all(not calls for calls in fake_installers.values())
+        assert cli.main(["uninstall", "--all", "--confirm-legacy-hooks-cleaned"]) == 0
+        assert wipe == [True]
+
+    def test_confirmation_is_only_valid_for_full_uninstall(self, wipe, fake_installers, install_state) -> None:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["uninstall", "copilot", "--confirm-legacy-hooks-cleaned"])
+        assert exc.value.code == 2
+        assert not wipe and all(not calls for calls in fake_installers.values())
+
     @pytest.mark.parametrize("error", [SystemExit(1), PermissionError("hooks.json")])
     def test_all_failing_harness_keeps_state_and_fails(
         self, error, wipe, fake_installers, install_state, monkeypatch, capsys
@@ -557,6 +613,62 @@ class TestUninstall:
     def test_all_keeps_the_running_package(self, wipe, fake_installers, install_state) -> None:
         assert cli.main(["uninstall", "--all"]) == 0
         assert wipe.kwargs == [{"keep_running_package": True, "keep_config": False}]
+
+
+@POSIX_ONLY
+def test_full_uninstall_waits_for_copilot_cleanup_in_each_repo(tmp_path):
+    home = _home(tmp_path)
+    install = home / ".arize/harness"
+    venv = install / "venv"
+    venv.mkdir(parents=True)
+    config = install / "config.json"
+    config.write_text(json.dumps({"harnesses": {"copilot": {"project_name": "copilot"}}}))
+    other = {"type": "command", "command": "echo unrelated"}
+    old = {"type": "command", "command": str(venv / "bin/arize-hook-copilot-stop")}
+    repos = [home / "repo-a", home / "repo-b"]
+    for repo in repos:
+        hooks = repo / ".github/hooks/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text(json.dumps({"hooks": {"Stop": [other, old]}}))
+
+    # Prevent the machine-wide macOS config from influencing this subprocess.
+    entry = (
+        "import sys; from pathlib import Path; import core.config; "
+        "core.config.SYSTEM_CONFIG_FILE = Path(sys.argv[1]); "
+        "sys.argv = ['arize-harness', *sys.argv[2:]]; "
+        "from core.cli import main; raise SystemExit(main())"
+    )
+
+    def run(repo, *args):
+        return subprocess.run(
+            [sys.executable, "-c", entry, str(home / "no-system-config"), *args],
+            cwd=repo,
+            env=_env(home),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    refused = run(repos[0], "uninstall", "--all")
+    assert refused.returncode == 1
+    assert "--confirm-legacy-hooks-cleaned" in refused.stderr
+    assert config.exists() and venv.exists()
+
+    for index, repo in enumerate(repos):
+        result = run(repo, "uninstall", "copilot")
+        assert result.returncode == 0, result.stdout + result.stderr
+        hooks = json.loads((repo / ".github/hooks/hooks.json").read_text())
+        assert hooks["hooks"]["Stop"] == [other]
+        if index == 0:
+            assert run(repo, "uninstall", "--all").returncode == 1
+            assert venv.exists()
+            assert old in json.loads((repos[1] / ".github/hooks/hooks.json").read_text())["hooks"]["Stop"]
+
+    result = run(repos[0], "uninstall", "--all", "--confirm-legacy-hooks-cleaned")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not install.exists()
+    for repo in repos:
+        assert json.loads((repo / ".github/hooks/hooks.json").read_text())["hooks"]["Stop"] == [other]
 
 
 @POSIX_ONLY

@@ -372,10 +372,20 @@ class TestMigration:
         assert _setups(box) == ["setup claude --non-interactive", "setup codex --non-interactive"]
         assert not (box.install_dir / "venv").exists()
         for rel in OLD_TREE:
-            assert not (box.install_dir / rel).exists(), rel
+            assert (box.install_dir / rel).exists() == rel.startswith("tracing/"), rel
         for rel in KEPT + ["config.json"]:
             assert (box.install_dir / rel).exists(), rel
-        assert "Skill links" in result.stdout + result.stderr
+        assert "Keeping" in result.stdout
+
+    def test_old_skill_links_in_other_projects_survive_migration(self, box):
+        box.make_old_install("claude-code", "codex")
+        target = box.install_dir / "tracing" / "claude_code" / "skills" / "x"
+        link = box.root / "other-project" / ".agents" / "skills" / "x"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        result = box.run("codex")
+        assert result.returncode == 0, result.stderr
+        assert (link / "SKILL.md").read_text() == "x"
 
     @pytest.mark.parametrize("failing", ["claude", "codex"])
     def test_failed_setup_leaves_the_old_install_intact(self, box, failing):
@@ -398,6 +408,88 @@ class TestMigration:
         box.make_old_install()
         assert box.run("claude", STUB_LIST_FAIL="1").returncode == 1
         assert (box.install_dir / "venv" / "bin" / "python").exists()
+
+    def test_malformed_registration_keeps_venv_until_it_can_be_checked(self, box):
+        box.make_old_install("claude-code")
+        hooks = box.home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        secret = "private-prompt-and-credential-example"
+        malformed = '{"command": "' + box.old_hook.replace("kiro", "cursor") + '", "secret": "' + secret
+        hooks.write_text(malformed)
+        config = (box.install_dir / "config.json").read_bytes()
+
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(hooks) in result.stderr
+        assert secret not in result.stdout + result.stderr
+        assert hooks.read_text() == malformed
+        assert (box.install_dir / "config.json").read_bytes() == config
+        assert (box.install_dir / "venv/bin/python").exists()
+
+        unrelated = {"command": "echo user-hook"}
+        hooks.write_text(json.dumps({"hooks": {"stop": [unrelated]}}))
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert not (box.install_dir / "venv").exists()
+        assert json.loads(hooks.read_text())["hooks"]["stop"] == [unrelated]
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses file permissions")
+    @pytest.mark.parametrize("unreadable", ["file", "directory"])
+    def test_unreadable_registration_keeps_old_venv(self, box, unreadable):
+        box.make_old_install("claude-code")
+        agents = box.home / ".kiro" / "agents"
+        agents.mkdir(parents=True)
+        hooks = agents / "custom.json"
+        hooks.write_text(json.dumps({"command": box.old_hook}))
+        blocked = hooks if unreadable == "file" else agents
+        blocked.chmod(0)
+        try:
+            result = box.run("update")
+        finally:
+            blocked.chmod(0o600 if unreadable == "file" else 0o700)
+        assert result.returncode == 1
+        assert str(blocked) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert json.loads(hooks.read_text())["command"] == box.old_hook
+
+    def test_invalid_utf8_registration_keeps_old_venv(self, box):
+        box.make_old_install("claude-code")
+        hooks = box.home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        hooks.write_bytes(b'{"hooks": "\xff"}')
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(hooks) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+
+    def test_unrecognized_plugin_keeps_old_venv(self, box):
+        box.make_old_install("claude-code")
+        plugin = box.home / ".config/opencode/plugin/arize-tracing.ts"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("export const customPlugin = true;\n")
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(plugin) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert plugin.read_text() == "export const customPlugin = true;\n"
+
+    def test_old_plugin_keeps_venv_and_current_plugin_allows_retry(self, box):
+        box.make_old_install("claude-code")
+        plugin = box.home / ".config/opencode/plugin/arize-tracing.ts"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text((REPO / "tracing/opencode/plugin/arize-tracing.ts").read_text())
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert str(plugin) in result.stdout
+        assert (box.install_dir / "venv/bin/python").exists()
+
+        plugin.write_text(
+            'function binaryPath(): string {\n  return "/tmp/arize-harness"\n}\n'
+            'spawn(binaryPath(), ["hook", "opencode", "stop"])\n'
+        )
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert not (box.install_dir / "venv").exists()
 
     def test_legacy_yaml_config_is_converted_before_listing(self, box):
         """Without this, update lists no harnesses and deletes the venv their hooks run."""
@@ -502,7 +594,7 @@ class TestUninstall:
 
     def test_old_install_full_wipe_uninstalls_each_harness_first(self, box):
         box.make_old_install("claude-code", "codex")
-        assert box.run("uninstall").returncode == 0
+        assert box.run("uninstall", "--confirm-legacy-hooks-cleaned").returncode == 0
         venv_calls = [c for c in box.calls() if c.startswith("venv-python -m")]
         assert venv_calls == [
             "venv-python -m tracing.claude_code.install uninstall",
@@ -510,6 +602,40 @@ class TestUninstall:
             "venv-python -m core.setup.wipe",
         ]
         assert not box.install_dir.exists()
+
+    def test_retained_venv_blocks_full_uninstall_until_hooks_are_cleaned(self, box):
+        box.make_old_install("claude-code", "copilot")
+        assert box.run("claude").returncode == 0
+        repo = box.root / "other-repo" / ".github" / "hooks"
+        repo.mkdir(parents=True)
+        hooks = repo / "hooks.json"
+        hooks.write_text(json.dumps({"command": str(box.install_dir / "venv/bin/arize-hook-copilot-stop")}))
+        before_config = (box.install_dir / "config.json").read_bytes()
+        box.log.write_text("")
+
+        result = box.run("uninstall")
+        assert result.returncode == 1
+        assert "uninstall copilot" in result.stderr
+        assert "--confirm-legacy-hooks-cleaned" in result.stderr
+        assert (box.install_dir / "config.json").read_bytes() == before_config
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert box.tool_link.exists()
+        assert hooks.exists()
+        assert not any(" uninstall" in call for call in box.calls())
+
+        # A per-repo cleanup may remove the shared Copilot inventory entry.
+        box.configure("claude-code")
+        assert box.run("uninstall").returncode == 1
+        assert (box.install_dir / "venv/bin/python").exists()
+        hooks.unlink()
+        result = box.run("uninstall", "--confirm-legacy-hooks-cleaned")
+        assert result.returncode == 0, result.stderr
+        assert not box.install_dir.exists()
+        assert not box.tool_link.exists()
+
+    @pytest.mark.parametrize("args", [("status",), ("update",), ("uninstall", "copilot")])
+    def test_cleanup_confirmation_only_applies_to_full_uninstall(self, box, args):
+        assert box.run(*args, "--confirm-legacy-hooks-cleaned").returncode == 2
 
     @pytest.mark.parametrize("args", [("uninstall",), ("uninstall", "claude")])
     def test_nothing_installed_exits_1(self, box, args):

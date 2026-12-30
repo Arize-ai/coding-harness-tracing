@@ -294,13 +294,28 @@ migrate_yaml_config()
 print("\n".join(list_installed_harnesses()))'
 }
 
-# Prints each hook file, Copilot's per-repo ones aside, that still runs the old venv.
+# Prints old hook files; fails if any candidate registration cannot be inspected.
 old_hook_files() {
     "$(tool_dir)/${PACKAGE}/bin/python" -I -c '
 from core.setup import is_old_venv_hook
 from core.setup.status import _REGISTRATION, registration_values
-files = {str(f) for h in _REGISTRATION if h != "copilot"
-         for f, values in registration_values(h) if any(is_old_venv_hook(v) for v in values or [])}
+import sys
+files = set()
+for harness in _REGISTRATION:
+    if harness == "copilot":
+        continue
+    try:
+        registrations = registration_values(harness, strict=True)
+    except (OSError, ValueError) as exc:
+        path = getattr(exc, "filename", None)
+        print(f"Cannot inspect registration for {harness}" + (f": {path}" if path else ""), file=sys.stderr)
+        sys.exit(1)
+    for path, values in registrations:
+        if values is None:
+            print(f"Cannot inspect registration file: {path}", file=sys.stderr)
+            sys.exit(1)
+        if any(is_old_venv_hook(value) for value in values):
+            files.add(str(path))
 print("\n".join(sorted(files)))'
 }
 
@@ -312,7 +327,7 @@ reregister() {
     for key in $keys; do
         [[ "$key" == "$skip" || "$key" == copilot ]] && continue
         info "Re-registering ${key}..." >&2
-        ARIZE_KEEP_SAVED_BACKEND=1 run_with_tty "$AH" setup "$key" "$@" >&2 || failed="${failed} ${key}"
+        ARIZE_KEEP_SAVED_BACKEND=1 ARIZE_SKIP_SKILL_REFRESH=1 run_with_tty "$AH" setup "$key" "$@" >&2 || failed="${failed} ${key}"
     done
     echo "$failed"
 }
@@ -324,21 +339,24 @@ reregister_kiro_agents() {
         [[ "$file" == */.kiro/agents/*.json ]] || continue
         name=$(basename "$file" .json)
         info "Re-registering kiro agent ${name}..." >&2
-        ARIZE_KIRO_AGENT="$name" ARIZE_KIRO_SET_DEFAULT=false ARIZE_KEEP_SAVED_BACKEND=1 \
+        ARIZE_KIRO_AGENT="$name" ARIZE_KIRO_SET_DEFAULT=false ARIZE_KEEP_SAVED_BACKEND=1 ARIZE_SKIP_SKILL_REFRESH=1 \
             run_with_tty "$AH" setup kiro --non-interactive >&2 || failed="${failed} kiro:${name}"
     done <<< "$1"
     echo "$failed"
 }
 
-# Removes the old venv and source tree; config, state, logs, manifest and plugin folder stay.
+# Removes the old venv and source tree, retaining skill targets and user state.
 remove_old_install() {
     local name
+    local keep_tracing=""
     if compgen -G "${INSTALL_DIR}/tracing/*/skills" >/dev/null; then
-        warn "Skill links older installs made into ${INSTALL_DIR}/tracing will stop working; re-run setup with --with-skills where you used them."
+        keep_tracing=1
+        info "Keeping ${INSTALL_DIR}/tracing for existing skill links."
     fi
     local had_script=""
     [[ -f "${INSTALL_DIR}/install.sh" ]] && had_script=1
     for name in "${OLD_TREE_NAMES[@]}"; do
+        [[ "$name" != tracing || -z "$keep_tracing" ]] || continue
         rm -rf "${INSTALL_DIR:?}/${name}"
     done
     rm -rf "${INSTALL_DIR}"/*.egg-info
@@ -424,10 +442,20 @@ cmd_uninstall() {
     if [[ -n "$harness" ]]; then
         harness_dir "$harness" >/dev/null || { err "Unknown harness: ${harness}"; usage; exit 1; }
     fi
+    if [[ -z "$harness" && -d "$VENV_DIR" && -z "$CONFIRM_LEGACY_HOOKS_CLEANED" ]]; then
+        err "Kept the installation: an old venv may still be used by hooks, including Copilot hooks in other repositories."
+        err "Run 'arize-harness uninstall copilot' in each affected repository (or 'install.sh uninstall copilot' for an old install), and remove any other hooks using the old venv."
+        err "Then run 'install.sh uninstall --confirm-legacy-hooks-cleaned'."
+        exit 1
+    fi
     find_uv || true
     if uv_tool_installed; then
         if [[ -n "$harness" ]]; then "$(tool_harness)" uninstall "$harness"; return; fi
-        "$(tool_harness)" uninstall --all
+        if [[ -n "$CONFIRM_LEGACY_HOOKS_CLEANED" ]]; then
+            "$(tool_harness)" uninstall --all --confirm-legacy-hooks-cleaned
+        else
+            "$(tool_harness)" uninstall --all
+        fi
         if [[ -n "$UV" ]]; then "$UV" tool uninstall "$PACKAGE"
         else warn "uv not found; remove the ${PACKAGE} uv tool with \`uv tool uninstall ${PACKAGE}\`"; fi
         # Left by a migration that stopped before removing it.
@@ -518,7 +546,8 @@ Flags:
   --wheel-dir DIR       Install from local wheels in DIR with no network
                         (ARIZE_WHEEL_DIR). Needs uv and Python 3.11+ already
                         on the machine.
-  --with-skills         Symlink harness skills into .agents/skills/
+  --with-skills         Copy harness skills into .agents/skills/
+  --confirm-legacy-hooks-cleaned  With full uninstall: confirm hooks using the old venv were removed
   --json                With `status`: emit machine-readable JSON. Exit code is
                         0 all wired up, 1 nothing configured, 2 hooks missing.
   --non-interactive, -y Ask nothing; use defaults, saved values, and settings
@@ -547,6 +576,7 @@ EOF
 
 # -- Main dispatch -----------------------------------------------------------
 JSON=""
+CONFIRM_LEGACY_HOOKS_CLEANED=""
 main() {
     local cmd="${1:-}"; shift || true
     local subcmd=""
@@ -555,6 +585,7 @@ main() {
             --non-interactive|-y) export ARIZE_NONINTERACTIVE=1 ;;
             --json) JSON="--json" ;;
             --with-skills) SETUP_ARGS+=(--with-skills) ;;
+            --confirm-legacy-hooks-cleaned) CONFIRM_LEGACY_HOOKS_CLEANED=1 ;;
             --version|--branch|--wheel-dir|--backend)
                 [[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a value"
                 case "$1" in
@@ -573,6 +604,9 @@ main() {
 
     [[ -n "$INSTALL_BRANCH" && -n "$INSTALL_VERSION" ]] && usage_error "--branch and --version can't be used together"
     [[ -n "$INSTALL_BRANCH" && -n "$WHEEL_DIR" ]] && usage_error "--branch and --wheel-dir can't be used together"
+    if [[ -n "$CONFIRM_LEGACY_HOOKS_CLEANED" && ( "$cmd" != uninstall || -n "$subcmd" ) ]]; then
+        usage_error "--confirm-legacy-hooks-cleaned is only for full uninstall"
+    fi
     if [[ -n "$WHEEL_DIR" ]]; then
         [[ -d "$WHEEL_DIR" ]] || { err "--wheel-dir needs a directory; got '${WHEEL_DIR}'"; exit 1; }
         WHEEL_DIR="$(cd "$WHEEL_DIR" && pwd)"

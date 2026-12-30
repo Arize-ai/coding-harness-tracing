@@ -148,6 +148,33 @@ class TestCollectStatus:
 
 
 class TestRegistrationDetection:
+    def test_strict_registration_scan_fails_when_path_resolution_fails(self, monkeypatch):
+        from core.setup import status
+
+        def missing_module(name):
+            raise ImportError("private detail")
+
+        monkeypatch.setattr(status.importlib, "import_module", missing_module)
+        with pytest.raises(ValueError, match="Cannot resolve registration paths for cursor") as error:
+            status.registration_values("cursor", strict=True)
+        assert "private detail" not in str(error.value)
+
+    def test_strict_registration_scan_propagates_directory_errors(self, tmp_path, monkeypatch):
+        from core.setup import status
+
+        original = Path.iterdir
+
+        def denied(path):
+            if path == tmp_path:
+                raise PermissionError(13, "injected", str(path))
+            return original(path)
+
+        monkeypatch.setattr(Path, "iterdir", denied)
+        monkeypatch.setattr(status, "_registration_paths", lambda harness, strict=False: [tmp_path])
+        with pytest.raises(PermissionError) as error:
+            status.registration_values("cursor", strict=True)
+        assert error.value.filename == str(tmp_path)
+
     """Tests for whether a harness's hooks are actually wired up.
 
     Ours: an ``arize-harness hook <harness>`` command (from any arize-harness)

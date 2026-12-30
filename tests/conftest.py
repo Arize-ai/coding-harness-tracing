@@ -72,6 +72,9 @@ def isolate_setup_files(tmp_path, monkeypatch):
     import core.setup
 
     monkeypatch.setattr(core.setup, "INSTALL_DIR", tmp_path / "isolated-home" / ".arize" / "harness")
+    commands = sys.modules.get("core.setup.commands")
+    if commands is not None:
+        monkeypatch.setattr(commands, "VENV_DIR", core.setup.INSTALL_DIR / "venv")
 
 
 @pytest.fixture(autouse=True)

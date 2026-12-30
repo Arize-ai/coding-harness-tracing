@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 import re
+import stat
 import sys
 import tomllib
 from contextlib import nullcontext, redirect_stdout
@@ -50,7 +51,7 @@ _REGISTRATION = {
 }
 
 
-def _registration_paths(harness: str) -> list:
+def _registration_paths(harness: str, *, strict: bool = False) -> list:
     """Resolve the candidate registration paths for a harness.
 
     A name may be a ``Path`` constant or a zero-argument callable returning one,
@@ -58,19 +59,21 @@ def _registration_paths(harness: str) -> list:
     ``CODEX_HOME`` — cannot express it as a module constant.
 
     Returns [] when the harness is unknown, its constants can't be imported, or
-    an accessor refuses to resolve. All three are reported as an unknown
-    registration rather than a crash: `status` exists to describe the install, so
-    it must not be the thing that fails. An invalid ``CODEX_HOME`` raises here,
-    and saying "cannot tell" beats taking the command down.
+    an accessor refuses to resolve. Status reports these as unknown. With
+    ``strict=True``, raise instead so migration cannot treat them as safe.
     """
     entry = _REGISTRATION.get(harness)
     if not entry:
+        if strict:
+            raise ValueError(f"Cannot resolve registration paths for {harness}")
         return []
 
     module_name, names = entry
     try:
         module = importlib.import_module(module_name)
     except ImportError:
+        if strict:
+            raise ValueError(f"Cannot resolve registration paths for {harness}") from None
         return []
 
     paths = []
@@ -80,9 +83,13 @@ def _registration_paths(harness: str) -> list:
             try:
                 value = value()
             except Exception:
+                if strict:
+                    raise ValueError(f"Cannot resolve registration paths for {harness}") from None
                 continue
         if isinstance(value, Path):
             paths.append(value)
+        elif strict:
+            raise ValueError(f"Cannot resolve registration paths for {harness}")
     return paths
 
 
@@ -144,14 +151,16 @@ def _parse_config(path: Path, text: str) -> object:
         raise _Unparsable(str(e)) from e
 
 
-def _config_values(path: Path) -> Optional[List[object]]:
+def _config_values(path: Path, *, strict: bool = False) -> Optional[List[object]]:
     """Every string (and string list) in ``path`` that could be a hook command; None if unreadable or unparsable."""
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+        text = path.read_text(encoding="utf-8", errors="strict" if strict else "ignore")
+    except (OSError, UnicodeError):
         return None
     if path.suffix == ".ts":
-        return _ts_commands(text)
+        commands = _ts_commands(text)
+        # An unrecognized plugin cannot prove that it no longer uses the venv.
+        return commands if commands or not strict else None
     try:
         return list(_strings(_parse_config(path, text)))
     except _Unparsable:
@@ -177,19 +186,38 @@ def _unparsable_file(path: Path) -> Optional[str]:
     return None
 
 
-def _candidate_files(path: Path) -> List[Path]:
+def _candidate_files(path: Path, *, strict: bool = False) -> List[Path]:
+    if strict:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return []
+        mode = path.stat().st_mode
+        if stat.S_ISDIR(mode):
+            return [
+                child
+                for child in sorted(path.iterdir())
+                if child.suffix in _CONFIG_SUFFIXES and stat.S_ISREG(child.stat().st_mode)
+            ]
+        return [path] if stat.S_ISREG(mode) else []
     if path.is_dir():
         return [child for child in sorted(path.iterdir()) if child.is_file() and child.suffix in _CONFIG_SUFFIXES]
     return [path] if path.is_file() else []
 
 
-def registration_values(harness: str, extra: Sequence[Path] = ()) -> List[Tuple[Path, Optional[List[object]]]]:
+def registration_values(
+    harness: str, extra: Sequence[Path] = (), *, strict: bool = False
+) -> List[Tuple[Path, Optional[List[object]]]]:
     """``(file, values)`` for each registration file of ``harness`` and each file under ``extra``, as status reads.
 
-    ``values`` is None for a file that can't be read or parsed.
+    ``values`` is None for a file that can't be read or parsed. In strict mode,
+    also propagate errors resolving or listing paths and reject invalid UTF-8.
     """
-    paths = [*_registration_paths(harness), *extra]
-    return [(file, _config_values(file)) for path in paths for file in _candidate_files(path)]
+    registered = _registration_paths(harness, strict=True) if strict else _registration_paths(harness)
+    paths = [*registered, *extra]
+    return [
+        (file, _config_values(file, strict=strict)) for path in paths for file in _candidate_files(path, strict=strict)
+    ]
 
 
 def _our_commands(harness: str, path: Path) -> List[Tuple[Path, str]]:
