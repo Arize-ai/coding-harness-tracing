@@ -28,6 +28,7 @@ __all__ = [
     "REGISTRY",
     "all_extractors",
     "ParsedUrl",
+    "extract_links",
     "scan",
     "scan_value",
 ]
@@ -171,5 +172,19 @@ def scan_value(
             budget -= used
             leaf_ctx = Context(ctx.harness, ctx.source, ctx.tool_name, path)
             scan(leaf, leaf_ctx, sink, extractors=extractors, sources=sources)
+    except Exception:
+        return
+
+
+def extract_links(value: object, ctx: Context, sink: Findings) -> None:
+    """Scan value into sink when ``ARIZE_EXTRACT`` is on, with the configured extractors and sources. Never raises.
+
+    Callers skip skill spans.
+    """
+    try:
+        from core.common import env
+
+        if env.extract_enabled:
+            scan_value(value, ctx, sink, extractors=env.extractors, sources=env.extract_sources)
     except Exception:
         return
