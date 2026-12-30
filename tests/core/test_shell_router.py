@@ -409,6 +409,88 @@ class TestMigration:
         assert box.run("claude", STUB_LIST_FAIL="1").returncode == 1
         assert (box.install_dir / "venv" / "bin" / "python").exists()
 
+    def test_malformed_registration_keeps_venv_until_it_can_be_checked(self, box):
+        box.make_old_install("claude-code")
+        hooks = box.home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        secret = "private-prompt-and-credential-example"
+        malformed = '{"command": "' + box.old_hook.replace("kiro", "cursor") + '", "secret": "' + secret
+        hooks.write_text(malformed)
+        config = (box.install_dir / "config.json").read_bytes()
+
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(hooks) in result.stderr
+        assert secret not in result.stdout + result.stderr
+        assert hooks.read_text() == malformed
+        assert (box.install_dir / "config.json").read_bytes() == config
+        assert (box.install_dir / "venv/bin/python").exists()
+
+        unrelated = {"command": "echo user-hook"}
+        hooks.write_text(json.dumps({"hooks": {"stop": [unrelated]}}))
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert not (box.install_dir / "venv").exists()
+        assert json.loads(hooks.read_text())["hooks"]["stop"] == [unrelated]
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses file permissions")
+    @pytest.mark.parametrize("unreadable", ["file", "directory"])
+    def test_unreadable_registration_keeps_old_venv(self, box, unreadable):
+        box.make_old_install("claude-code")
+        agents = box.home / ".kiro" / "agents"
+        agents.mkdir(parents=True)
+        hooks = agents / "custom.json"
+        hooks.write_text(json.dumps({"command": box.old_hook}))
+        blocked = hooks if unreadable == "file" else agents
+        blocked.chmod(0)
+        try:
+            result = box.run("update")
+        finally:
+            blocked.chmod(0o600 if unreadable == "file" else 0o700)
+        assert result.returncode == 1
+        assert str(blocked) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert json.loads(hooks.read_text())["command"] == box.old_hook
+
+    def test_invalid_utf8_registration_keeps_old_venv(self, box):
+        box.make_old_install("claude-code")
+        hooks = box.home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        hooks.write_bytes(b'{"hooks": "\xff"}')
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(hooks) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+
+    def test_unrecognized_plugin_keeps_old_venv(self, box):
+        box.make_old_install("claude-code")
+        plugin = box.home / ".config/opencode/plugin/arize-tracing.ts"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("export const customPlugin = true;\n")
+        result = box.run("update")
+        assert result.returncode == 1
+        assert str(plugin) in result.stderr
+        assert (box.install_dir / "venv/bin/python").exists()
+        assert plugin.read_text() == "export const customPlugin = true;\n"
+
+    def test_old_plugin_keeps_venv_and_current_plugin_allows_retry(self, box):
+        box.make_old_install("claude-code")
+        plugin = box.home / ".config/opencode/plugin/arize-tracing.ts"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text((REPO / "tracing/opencode/plugin/arize-tracing.ts").read_text())
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert str(plugin) in result.stdout
+        assert (box.install_dir / "venv/bin/python").exists()
+
+        plugin.write_text(
+            'function binaryPath(): string {\n  return "/tmp/arize-harness"\n}\n'
+            'spawn(binaryPath(), ["hook", "opencode", "stop"])\n'
+        )
+        result = box.run("update")
+        assert result.returncode == 0, result.stderr
+        assert not (box.install_dir / "venv").exists()
+
     def test_legacy_yaml_config_is_converted_before_listing(self, box):
         """Without this, update lists no harnesses and deletes the venv their hooks run."""
         box.make_old_install()

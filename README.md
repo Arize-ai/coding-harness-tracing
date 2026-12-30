@@ -203,6 +203,8 @@ If a required value is missing, setup exits non-zero and changes nothing. Intera
 
 An old `~/.arize/harness/venv` install is moved over by `install.sh update` or any `install.sh <harness>`: every configured harness, and each Kiro agent with hooks on the venv, is set up from the `uv tool` install first, and only then are the venv and old source files removed. `config.json`, `state/`, `logs/`, `manifest.json` and `claude_plugin/` stay. If the old tree contains skills, `tracing/` also stays so links in other projects keep working. If any setup fails, the old install is left as it was. If a hook file still runs the venv after that, the venv is kept and the file is named.
 
+Migration also keeps the old install and exits with an error if it cannot inspect a registration file or directory. Fix its permissions or format, then retry the update.
+
 `--with-skills` copies a harness's skills to `.agents/skills/` in the current directory. When setup runs again for that harness, it refreshes skills previously installed there even without the flag, including replacing old links with copies. Skills belonging to other projects remain in place.
 
 `install.sh` doesn't save a copy of itself, and moving an old install over removes the old tree's `~/.arize/harness/install.sh`. Afterwards, use `arize-harness status` and `arize-harness uninstall`, and the curl command for `update`. `install.sh` refuses to touch an `arize-harness` installed another way, such as with pipx, as a binary, or system-wide.

@@ -294,13 +294,28 @@ migrate_yaml_config()
 print("\n".join(list_installed_harnesses()))'
 }
 
-# Prints each hook file, Copilot's per-repo ones aside, that still runs the old venv.
+# Prints old hook files; fails if any candidate registration cannot be inspected.
 old_hook_files() {
     "$(tool_dir)/${PACKAGE}/bin/python" -I -c '
 from core.setup import is_old_venv_hook
 from core.setup.status import _REGISTRATION, registration_values
-files = {str(f) for h in _REGISTRATION if h != "copilot"
-         for f, values in registration_values(h) if any(is_old_venv_hook(v) for v in values or [])}
+import sys
+files = set()
+for harness in _REGISTRATION:
+    if harness == "copilot":
+        continue
+    try:
+        registrations = registration_values(harness, strict=True)
+    except (OSError, ValueError) as exc:
+        path = getattr(exc, "filename", None)
+        print(f"Cannot inspect registration for {harness}" + (f": {path}" if path else ""), file=sys.stderr)
+        sys.exit(1)
+    for path, values in registrations:
+        if values is None:
+            print(f"Cannot inspect registration file: {path}", file=sys.stderr)
+            sys.exit(1)
+        if any(is_old_venv_hook(value) for value in values):
+            files.add(str(path))
 print("\n".join(sorted(files)))'
 }
 
